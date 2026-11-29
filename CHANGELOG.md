@@ -3,6 +3,18 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.24] - 2026-11-29
+
+### 修复：res_db_upgrade 回退机型 db_project_name，并分离 URL 定位与设备短名
+- 来源 feedback `fb_57c19ed83d40`（review t1202）：有 `device_id` 时不再只用
+  `source`+相对 `project_path` 拼 Daily URL（如 qm10xd_full → 404），改为回退机型
+  `db_project_name`（如 `…/SDKbuild-xos-sdk-DB/10xd_ld/`）。
+- 解析优先级：绝对 http(s)/UNC `project_path` 显式覆盖 → 机型 `db_project_name`
+  （path 空或相对）→ `normalize_source`；无 `project_url` → `MISSING_PROJECT`。
+- URL 定位（find_versions / list_packages / download）用 `project_url`；
+  label 与 `device_db_version` 的 `project` 只用叶名（basename）；
+  使用 `_resolve_addr` 解析出的 `adb_port`。
+
 ## [0.54.23] - 2026-11-28
 
 ### 功能：Web 能力卡短租 UX + 布局三列铺满 + shell WS 验租约

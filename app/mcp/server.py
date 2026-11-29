@@ -830,6 +830,46 @@ def _safe_prune_for_upgrade() -> dict:
         return {"deleted_count": 0, "freed_bytes": 0, "warning": str(e)}
 
 
+def _is_absolute_project_path(path: str) -> bool:
+    """project_path 是否为显式绝对规格（http(s):// 或 UNC）。"""
+    raw = (path or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return True
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return True
+    return False
+
+
+def _project_leaf_name(spec: str | None) -> str:
+    """从工程规格取叶名（basename），供 label / device_db_version 短名过滤。"""
+    raw = (spec or "").strip().rstrip("/\\")
+    if not raw:
+        return ""
+    raw = raw.replace("\\", "/")
+    leaf = raw.rsplit("/", 1)[-1]
+    leaf = leaf.split("?", 1)[0].split("#", 1)[0]
+    return leaf.strip()
+
+
+def _lookup_device_db_project_name(session, device_id: str | None) -> str | None:
+    """读设备所属机型的 db_project_name；无则 None。"""
+    if not device_id:
+        return None
+    from app.models import ProductType
+
+    dev = session.get(Device, device_id)
+    if not dev:
+        return None
+    pt = getattr(dev, "product_type", None)
+    if pt is None and getattr(dev, "model_class", None):
+        pt = session.get(ProductType, dev.model_class)
+    raw = getattr(pt, "db_project_name", None) if pt is not None else None
+    text = (raw or "").strip()
+    return text or None
+
+
 @mcp.tool()
 def res_db_upgrade(device_id: str | None = None, ip: str | None = None, port: int = 5555,
                    source: str = "daily", project_path: str = "",
@@ -839,27 +879,54 @@ def res_db_upgrade(device_id: str | None = None, ip: str | None = None, port: in
 
     需有效凭据；同步执行（数分钟），默认保留 data（-f -a -e data）。可指定 device_id 或 ip。
     v0.28.3：升级结束（无论成败）立即删掉本次下载的包与解压目录，不留在 var/db_source。
+
+    工程解析优先级：
+    1) project_path 为绝对 http(s)/UNC → normalize_project_spec（显式覆盖）
+    2) 有 device_id 且机型有 db_project_name，且 project_path 空或相对
+       → normalize_project_spec(db_project_name)
+    3) 否则 normalize_source(source, project_path)；无 project_url → MISSING_PROJECT
+
+    URL 定位用 project_url；label 与 device_db_version 的 project 只用叶名。
     """
     try:
         require_auth()
         session = SessionLocal()
         try:
-            addr, _ = _resolve_addr(session, device_id, ip, port)
+            addr, adb_port = _resolve_addr(session, device_id, ip, port)
+            db_project_name = _lookup_device_db_project_name(session, device_id)
         finally:
             session.close()
-        norm = db_source.normalize_source(source, project_path)
-        if not norm["project_url"]:
+
+        path = (project_path or "").strip()
+        if _is_absolute_project_path(path):
+            norm = db_source.normalize_project_spec(path)
+            leaf_src = path
+        elif device_id and db_project_name and (
+            not path or not _is_absolute_project_path(path)
+        ):
+            # 空或相对：回退机型 db_project_name（显式绝对 URL 已在上一分支处理）
+            norm = db_source.normalize_project_spec(db_project_name)
+            leaf_src = db_project_name
+        else:
+            norm = db_source.normalize_source(source, path)
+            leaf_src = path
+
+        if not norm.get("project_url"):
             raise DomainError("MISSING_PROJECT", "需提供 project_path")
-        before = db_source.device_db_version(addr, port, project_path or None)
+
+        project_short = _project_leaf_name(leaf_src) or _project_leaf_name(
+            norm.get("project_url")
+        )
+        before = db_source.device_db_version(addr, adb_port, project_short or None)
         cleaned = _safe_prune_for_upgrade()
         fv = db_source.find_versions(norm["project_url"], version)
         pkg = db_source.list_packages(fv["version_url"])[0]
-        label = project_path.replace("/", "_") + f"_{fv['selected']}"
+        label = f"{project_short}_{fv['selected']}" if project_short else str(fv["selected"])
         dl = db_source.download_package(pkg["url"], label)
         ex = db_source.extract_and_find_ini(dl["package"])
         try:
             up = db_source.upgrade(addr, ex["script_ini"], update_args)
-            after = db_source.device_db_version(addr, port, project_path or None)
+            after = db_source.device_db_version(addr, adb_port, project_short or None)
             return {"before": before, "target_version": fv["selected"], "package": dl["name"],
                     "upgrade": up, "after": after, "cache_pruned": cleaned}
         finally:
