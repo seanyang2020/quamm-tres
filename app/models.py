@@ -725,6 +725,12 @@ class WireLogPortBinding(Base):
     # t981：standalone 设备指纹（fp.v1 JSON；无上报时保留旧值）
     fingerprint_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # t1203：连续探测失败计数（open_failed/no_response 累计，probed 归零）；
+    # 达到阈值且非真实租用 → 自动解绑（唯一串口例外保留）
+    probe_fail_streak: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+
     __table_args__ = (
         Index("uq_wl_port", "node_id", "slot", unique=True),
         # COMRes Q5：同 node 下 ip:tcp_port 唯一；不同 node 可共存。SQLite 允许多 NULL。

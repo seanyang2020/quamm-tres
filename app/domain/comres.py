@@ -977,6 +977,70 @@ def _is_comres_placeholder(session, device_id: str | None) -> bool:
     return channel.startswith("comres") or name.startswith("comres-")
 
 
+# t1203：探测失败状态集合（累计 streak）；成功集合（归零）只含 probed
+_PROBE_FAIL_STATES = frozenset({"open_failed", "no_response"})
+_PROBE_OK_STATES = frozenset({"probed"})
+
+
+def _history_identity_port(binding: WireLogPortBinding) -> dict | None:
+    """从 binding.fingerprint_json 取历史 identity.mac/sn 合成匹配 port（不含 ip）。"""
+    fp = _parse_fingerprint_json(binding.fingerprint_json)
+    if not isinstance(fp, dict):
+        return None
+    ident = fp.get("identity")
+    if not isinstance(ident, dict):
+        return None
+    mac = (ident.get("mac") or "").strip()
+    sn = (ident.get("sn") or "").strip()
+    if not mac and not sn:
+        return None
+    synthetic: dict = {"fingerprint": {"identity": {}}}
+    if mac:
+        synthetic["fingerprint"]["identity"]["mac"] = mac
+    if sn:
+        synthetic["fingerprint"]["identity"]["sn"] = sn
+    return synthetic
+
+
+def _history_identity_match(session: Session, binding: WireLogPortBinding,
+                            local_ip: str | None):
+    """历史指纹回退 B：仅按历史 mac/sn 重跑匹配；命中返回 (device, basis)。
+
+    历史 IP 不采用（避免把旧网络位置当身份）；basis 用 fp_history_mac / fp_history_sn。
+    """
+    port = _history_identity_port(binding)
+    if port is None:
+        return None
+    device, h_basis = _match_device(session, port, local_ip)
+    if device is None:
+        return None
+    if h_basis in ("fp_mac", "mac"):
+        return device, "fp_history_mac"
+    if h_basis in ("fp_sn", "sn"):
+        return device, "fp_history_sn"
+    return None
+
+
+def _probe_fail_keep_bound(session: Session, binding: WireLogPortBinding) -> bool:
+    """唯一串口例外：设备无 ip / 无 adb_port，且没有被其它端口绑定时保留绑定。
+
+    adb_port 非空（含 0 以外任意值）即视为有 ADB；其余情况照常解绑。
+    """
+    device_id = binding.bound_device_id
+    if not device_id:
+        return False
+    if _other_binding_for_device(session, device_id, binding.id) is not None:
+        return False
+    dev = session.get(Device, device_id)
+    if dev is None:
+        return False
+    if (dev.ip or "").strip():
+        return False
+    if dev.adb_port:
+        return False
+    return True
+
+
 def _retire_orphan_placeholders(session, usb_serial: str | None) -> None:
     """清掉历史上以适配器 SN 造出来的孤儿占位（无任何端口绑定）。"""
     serial = str(usb_serial or "").rsplit(":", 1)[-1].strip()
@@ -1005,7 +1069,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
 
     F6：auto 绑定响应 ``allocated=false, bound=true``，避免 registrar 误跳探活。
     """
-    # 真实租用：不抢占
+    # 真实租用：不抢占（也不累计 probe_fail_streak）
     if _is_allocated(binding):
         return {
             "basis": "keep_allocated",
@@ -1013,6 +1077,45 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "allocated": True,
             "bound": True,
         }
+
+    # t1203：探测失败连续计数；probed 归零；其余状态（online/offline/skipped/
+    # pending/unknown/None）不动计数。达到阈值且不满足唯一串口例外 → 自动解绑。
+    unbind_done = False
+    hs_now = (binding.health_state or "").lower()
+    streak = int(getattr(binding, "probe_fail_streak", 0) or 0)
+    if hs_now in _PROBE_FAIL_STATES:
+        streak += 1
+        binding.probe_fail_streak = streak
+    elif hs_now in _PROBE_OK_STATES:
+        streak = 0
+        binding.probe_fail_streak = 0
+    threshold = int(getattr(settings, "comres_probe_fail_unbind_streak", 3) or 3)
+    if hs_now in _PROBE_FAIL_STATES and streak >= threshold:
+        if _probe_fail_keep_bound(session, binding):
+            # 唯一串口例外：设备无 ip/adb_port 且唯一绑定 → 保留，走正常匹配流程
+            _audit(session, binding.node_id, "comres_probe_fail_keep", result="ok",
+                   detail={"com": binding.com_name, "com_key": binding.com_key,
+                           "device_id": binding.bound_device_id,
+                           "streak": streak, "health_state": binding.health_state})
+        elif binding.bound_device_id:
+            prev_unbind_id = binding.bound_device_id
+            binding.bound_device_id = None
+            binding.allocated_by = None
+            binding.allocated_expire = None
+            binding.probe_fail_streak = 0
+            unbind_done = True
+            _audit(session, binding.node_id, "comres_probe_fail_unbind",
+                   result="ok", detail={
+                       "com": binding.com_name, "com_key": binding.com_key,
+                       "endpoint": binding.endpoint,
+                       "device_id": prev_unbind_id,
+                       "streak": streak, "threshold": threshold,
+                       "health_state": binding.health_state,
+                   })
+            # 本轮结束：不再做历史指纹回退 / 重绑
+            return {"basis": "probe_fail_unbind", "device_id": None,
+                    "allocated": False, "bound": False}
+
     _enrich_port_from_fingerprint(port)
 
     # 已有 auto 占位：身份没变才 keep_bound；探到更准的身份（MAC/IP）或换了设备，
@@ -1081,26 +1184,35 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             return {"basis": "unknown_device", "device_id": None,
                     "allocated": False, "bound": False}
         if not sn and not mac:
-            # 无 mac/sn：不走 IP 复活（IP 回退已收紧），也不新建
-            _audit(session, binding.node_id, "comres_match",
-                   result="miss", detail={
-                       "com": binding.com_name, "com_key": binding.com_key,
-                       "basis": "miss", "sn": sn, "mac": mac,
-                       "ip": port.get("ip") or port.get("shell_ip") or local_ip,
-                   })
-            return {"basis": "miss", "device_id": None,
-                    "allocated": False, "bound": False}
+            # t1203 历史指纹回退 B：本次无 sn/mac 且本轮未发生探测失败解绑时，
+            # 用 binding.fingerprint_json 里的历史 identity.mac/sn 重跑匹配
+            # （不用历史 ip）；未发生解绑时 unbind_done 恒为 False。
+            if not unbind_done:
+                fb = _history_identity_match(session, binding, local_ip)
+                if fb is not None:
+                    device, basis = fb
+            if device is None:
+                # 无 mac/sn：不走 IP 复活（IP 回退已收紧），也不新建
+                _audit(session, binding.node_id, "comres_match",
+                       result="miss", detail={
+                           "com": binding.com_name, "com_key": binding.com_key,
+                           "basis": "miss", "sn": sn, "mac": mac,
+                           "ip": port.get("ip") or port.get("shell_ip") or local_ip,
+                       })
+                return {"basis": "miss", "device_id": None,
+                        "allocated": False, "bound": False}
 
         # 排除 retired 的 _match_device 未命中：先尝试复用唯一 retired
-        _, _, port_ip = _port_identity(port)
-        device = _reuse_retired_by_identity(
-            session, mac=mac, sn=sn, ip=port_ip,
-        )
-        if device is not None:
-            basis = "reused_retired"
-        else:
-            device = _create_device_from_port(session, port, actor=local_ip)
-            basis = "created"
+        if device is None:
+            _, _, port_ip = _port_identity(port)
+            device = _reuse_retired_by_identity(
+                session, mac=mac, sn=sn, ip=port_ip,
+            )
+            if device is not None:
+                basis = "reused_retired"
+            else:
+                device = _create_device_from_port(session, port, actor=local_ip)
+                basis = "created"
             binding.bound_device_id = device.device_id
             _mark_allocated(binding, by=f"auto:{basis}")
             _audit(session, binding.node_id, "comres_device_register",

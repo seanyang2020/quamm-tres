@@ -3,6 +3,20 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.25] - 2026-11-29
+
+### 修复：COMRes 探测失败连续解绑 + 历史指纹回退绑定
+- 来源 COMRes 串口绑定缺陷（COM21 未自动绑定 + COM4 探测失败仍显示绑定）。
+- `wl_port_binding` 新增 `probe_fail_streak`（INTEGER NOT NULL DEFAULT 0，迁移幂等）；
+  `open_failed`/`no_response` 连续累计，`probed` 归零，其余状态不动计数；
+  真实租用不累计、永不自动解绑。
+- 连续失败达 `comres_probe_fail_unbind_streak`（默认 3）且非真实租用 → 自动解绑
+  （清 bound_device_id / allocated_*，审计 `comres_probe_fail_unbind`，本轮不再重绑）；
+  设备无 ip、无 adb_port 且唯一串口绑定时保留（审计 `comres_probe_fail_keep`）。
+- 历史指纹回退：本次无 sn/mac 且匹配 miss 时，用 `fingerprint_json` 历史
+  identity.mac/sn 重跑匹配（不用历史 ip），basis 为 `fp_history_mac`/`fp_history_sn`；
+  命中仍走既有冲突检查，本次有 sn/mac 或当轮已解绑则不回退。
+
 ## [0.54.24] - 2026-11-29
 
 ### 修复：res_db_upgrade 回退机型 db_project_name，并分离 URL 定位与设备短名

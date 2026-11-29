@@ -153,6 +153,11 @@ _WL_FP_COLUMNS = {
     "fingerprint_json": "TEXT",
 }
 
+# t1203：连续探测失败计数（旧行默认 0；幂等补列）
+_WL_PROBE_STREAK_COLUMNS = {
+    "probe_fail_streak": "INTEGER NOT NULL DEFAULT 0",
+}
+
 # wl_node：管理面可复制 node_token（Fernet 密文，t942）
 _WL_NODE_COLUMNS = {
     "token_cipher": "TEXT",
@@ -200,6 +205,7 @@ def migrate(session: Session) -> None:
     _ensure_columns(session, "wl_port_binding", _WL_COMRES_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_REACH_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_FP_COLUMNS)
+    _ensure_columns(session, "wl_port_binding", _WL_PROBE_STREAK_COLUMNS)
     _ensure_columns(session, "wl_node", _WL_NODE_COLUMNS)
     _ensure_comres_unique_index(session)
     # t942：先清理历史重复，再补 (node_id, com_name) 唯一索引
