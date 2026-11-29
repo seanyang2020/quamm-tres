@@ -107,19 +107,24 @@ def test_adb_not_allowed_non_admin_no_lease(client, session, db):
     assert code == "ADB_NOT_ALLOWED"
 
 
-def test_adb_admin_no_lease_rejected_on_web(client, session, db):
-    """Web 路径 allow_admin_bypass=False：admin 无租约也被拒。"""
+def test_adb_admin_no_lease_auto_grants_on_web(client, session, db, monkeypatch):
+    """0.54.26：Web admin 无租约时自动短租后放行（allow_admin_bypass 仍为 False）。"""
     _add_device(session, "dev_adb_admin_nolease", ip="10.0.9.91")
     cookies, _ = _cookie(db, admin=True)
+
+    def fake_run(args, timeout_s):
+        if args[:1] == ["connect"]:
+            return 0, "connected", ""
+        return 0, "uid=0(root)", ""
+
+    monkeypatch.setattr(adb_exec_svc, "_run_adb", fake_run)
     r = client.post(
         "/api/devices/dev_adb_admin_nolease/adb/exec",
         cookies=cookies,
         json={"command": "id"},
     )
-    assert r.status_code == 403, r.text
-    detail = r.json().get("detail") or {}
-    code = detail.get("code") if isinstance(detail, dict) else None
-    assert code == "ADB_NOT_ALLOWED"
+    assert r.status_code == 200, r.text
+    assert r.json().get("result") == "ok"
 
 
 def test_adb_with_web_lease_ok(client, session, db, monkeypatch):

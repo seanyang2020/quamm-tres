@@ -553,6 +553,30 @@ def _grant_if_free(
     return lease
 
 
+def ensure_web_admin_lease(
+    session: Session,
+    auth: AuthContext,
+    device_id: str,
+    *,
+    ttl_minutes: int | None = None,
+    purpose: str = "web-admin-auto",
+) -> dict | None:
+    """Web admin 自动短租：非 admin 返回 None；admin 走 web_apply（幂等 / 不抢占）。
+
+    DEVICE_BUSY / ACCESS_DENIED / DEVICE_LOCKED / QUOTA_EXCEEDED 等 DomainError 向上抛。
+    返回 web_apply 结果 dict（含 state=GRANTED 与 lease.lease_id）。
+    """
+    if not auth.is_admin:
+        return None
+    if ttl_minutes is None:
+        ttl_minutes = int(
+            getattr(settings, "web_admin_auto_lease_ttl_minutes", 30) or 30
+        )
+    return web_apply(
+        session, auth, device_id, ttl_minutes=ttl_minutes, purpose=purpose
+    )
+
+
 def web_apply(
     session: Session,
     auth: AuthContext,

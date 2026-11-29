@@ -37,14 +37,16 @@ def _shell_write_access(session, node: WireLogNode) -> tuple[bool, str, str]:
 def _shell_lease_write_access(
     session, binding: WireLogPortBinding | None, ident: dict | None
 ) -> tuple[bool, str, str]:
-    """若 binding 绑了设备：必须持有该设备活跃租约才能写（admin 也不直通）。
+    """若 binding 绑了设备：必须持有该设备活跃租约才能写。
 
+    admin 无租约时自动短租（ensure_web_admin_lease）；BUSY/LOCKED/ACL 等不抢占，降级只读。
     未绑定设备时不做租约门禁（COMRes 节点页直开串口仍走节点授权口径）。
     """
     if binding is None or not (binding.bound_device_id or "").strip():
         return True, "rw", ""
     device_id = binding.bound_device_id
     email = (ident or {}).get("email") or ""
+    role = (ident or {}).get("role") or ""
     from app.constants import LeaseState
     from app.models import Lease
 
@@ -53,14 +55,33 @@ def _shell_lease_write_access(
         .filter(Lease.device_id == device_id, Lease.state.in_(LeaseState.ACTIVE))
         .first()
     )
-    if lease is None:
-        return False, "ro", (
-            f"设备 {device_id} 无活跃租约；请先在 Web 申请短租后再写串口"
+    if lease is not None:
+        holder = lease.principal.email if lease.principal else None
+        if holder and holder != email:
+            return False, "ro", f"设备已被 {holder} 租用，不可写串口"
+        return True, "rw", "持有设备租约，可写"
+
+    no_lease_msg = f"设备 {device_id} 无活跃租约；请先在 Web 申请短租后再写串口"
+    if role == "admin" and ident is not None:
+        from app.domain import leasing
+        from app.security import AuthContext
+
+        principal = session.get(Principal, ident.get("principal_id"))
+        credential = session.get(Credential, ident.get("credential_id"))
+        if principal is None or credential is None:
+            return False, "ro", no_lease_msg
+        auth = AuthContext(
+            principal=principal,
+            credential=credential,
+            email=email,
+            is_admin=True,
         )
-    holder = lease.principal.email if lease.principal else None
-    if holder and holder != email:
-        return False, "ro", f"设备已被 {holder} 租用，不可写串口"
-    return True, "rw", "持有设备租约，可写"
+        try:
+            leasing.ensure_web_admin_lease(session, auth, device_id)
+            return True, "rw", "admin 自动租约"
+        except DomainError as e:
+            return False, "ro", e.message or no_lease_msg
+    return False, "ro", no_lease_msg
 
 router = APIRouter(prefix="/wirelog")
 
@@ -273,7 +294,13 @@ def _ws_identity(session, ws):
     if principal is None or principal.status != "active":
         return None
     role = "admin" if (cred.role == "admin" or principal.is_admin) else "user"
-    return {"email": principal.email, "role": role, "credential_id": cred.id}
+    # principal_id = Principal.id（模型无 principal.principal_id；对齐 WebIdentity）
+    return {
+        "email": principal.email,
+        "role": role,
+        "credential_id": cred.id,
+        "principal_id": principal.id,
+    }
 
 
 @router.websocket("/nodes/{node_id}/ports/{slot}/shell")
@@ -299,7 +326,7 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
     write_mode = "ro"
     write_reason = ""
     bound_device_id = ""
-    shell_user_email = ""
+    shell_ident: dict | None = None
     session = SessionLocal()
     try:
         ident = _ws_identity(session, ws)
@@ -307,7 +334,12 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
             await send({"type": "error", "message": "未登录或会话已失效，请重新登录"})
             await ws.close(code=4401)
             return
-        shell_user_email = (ident or {}).get("email") or ""
+        shell_ident = {
+            "email": ident.get("email"),
+            "role": ident.get("role"),
+            "principal_id": ident.get("principal_id"),
+            "credential_id": ident.get("credential_id"),
+        }
         node = session.get(WireLogNode, node_id)
         if node is None or not node.ip:
             await send({"type": "error", "message": "日志机不存在或未上报 IP"})
@@ -467,7 +499,7 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
                             else (False, "ro", "节点不存在")
                         )
                         ok_lease, _, reason_lease = _shell_lease_write_access(
-                            s2, binding2, {"email": shell_user_email},
+                            s2, binding2, shell_ident,
                         )
                         allow = bool(ok_node and ok_lease)
                         deny_reason = (

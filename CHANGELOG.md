@@ -3,6 +3,17 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.26] - 2026-11-29
+
+### 功能：Web admin 自动短租（串口 shell / 串口动作 / ADB / 抓屏）
+- 新增 `settings.web_admin_auto_lease_ttl_minutes`（默认 30）与
+  `leasing.ensure_web_admin_lease`：仅 admin 自动 `web_apply`（purpose=`web-admin-auto`）；
+  幂等；他人持有不抢占（DEVICE_BUSY）；非 admin 返回 None。
+- 串口 shell WS：`_ws_identity` 补 `principal_id`；admin 无租约时自动短租后可写，
+  BUSY/LOCKED/ACL 降级只读并透传原因；非 admin 提示不变。
+- Web `_require_device_lease` / `post_adb_exec` / 抓屏：admin 先 ensure 再走原门禁
+  （`allow_admin_bypass=False` 语义不变）；MCP 路径不改。
+
 ## [0.54.25] - 2026-11-29
 
 ### 修复：COMRes 探测失败连续解绑 + 历史指纹回退绑定

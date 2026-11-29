@@ -566,12 +566,15 @@ def device_screenshot(
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="quality/rotate 须为整数")
     try:
+        # admin 自动短租门禁（仍 require_admin；BUSY 等走 _domain_http）
+        auth = _auth_from_web(session, identity)
+        leasing.ensure_web_admin_lease(session, auth, device_id)
         return screenshot.capture_screenshot(
             device_id=device_id, quality=quality, rotate=rotate,
             session=session, created_by=identity.email,
         )
     except catalog.DomainError as e:
-        raise HTTPException(status_code=400, detail=e.message)
+        raise _domain_http(e)
 
 
 @router.get("/screenshots/{file_name}")
@@ -2459,7 +2462,13 @@ def _require_device_lease(
     action_key=None,
     confirm=False,
 ):
-    """Web 执行路径租约门禁；默认关掉 admin 直通（force-release/配置类仍走 require_admin）。"""
+    """Web 执行路径租约门禁；默认关掉 admin 直通（force-release/配置类仍走 require_admin）。
+
+    admin 先 ensure_web_admin_lease 自动短租，再 check_access（仍要求持租约，不切直通）。
+    """
+    if identity.role == "admin":
+        auth = _auth_from_web(session, identity)
+        leasing.ensure_web_admin_lease(session, auth, device_id)
     serial_svc.check_access(
         session,
         device_id,
@@ -2566,6 +2575,9 @@ def post_adb_exec(
 
     command = str(payload.get("command") or "")
     try:
+        if identity.role == "admin":
+            auth = _auth_from_web(session, identity)
+            leasing.ensure_web_admin_lease(session, auth, device_id)
         return adb_exec_svc.exec_shell(
             session,
             device_id,
@@ -2575,7 +2587,7 @@ def post_adb_exec(
             by=f"web:{identity.email}",
             email=identity.email,
             is_admin=(identity.role == "admin"),
-            allow_admin_bypass=False,  # Web：admin 也必须持租约
+            allow_admin_bypass=False,  # Web：admin 也必须持租约（ensure 后持有）
         )
     except DomainError as e:
         raise _domain_http(e)

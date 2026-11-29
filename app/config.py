@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     offer_window_seconds: int = 60       # 队首 offer 确认窗口
     holder_concurrency_limit: int = 2    # 单人并发占用上限
     lease_scan_seconds: int = 10         # 租约到期扫描周期
+    # Web admin 自动短租 TTL（串口 shell / 串口动作 / ADB / 抓屏）
+    web_admin_auto_lease_ttl_minutes: int = 30
 
     # 心跳（v0.18）：Agent 必须周期性确认仍在使用，超时未心跳由 worker 强制回收
     heartbeat_required: bool = True
