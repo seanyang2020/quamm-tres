@@ -12,10 +12,12 @@ v0.28.2 入池口径：**adb 连得上且 shell 能执行即 L3**（用 ``echo _
 esl2 一类设备没有 eth0、wlan MAC 又是 ``fe:`` 本地管理地址，按旧口径会永久 L0 无法入池。
 连不上、或 shell 起不来（``adbd: exec '/bin/sh' failed``、``device offline``）仍判 L0。
 
-固定 mac 口径（仅作登记指纹，不再是入池条件）：eth0 有地址则取 eth0，否则取 wlan0，
-都没有为 None。v0.28.2 起 ``fe:``（local-admin 位）地址**也采信**——实测 esl2 的
-``fe:xx`` 地址跨会话稳定，属烧录固定值；仅排除全零地址。``extra`` 里同时记录
-``mac_source`` 与 ``mac_is_local_admin``，便于后续排错。
+固定 mac 口径（仅作登记指纹，不再是入池条件；v0.54.27）：
+读 eth0/wlan0 的 address + operstate；``is_usable_mac`` 排除占位/全零/全 F 等；
+选择序：UP 且可用（eth0→wlan0）→ 否则 DOWN/unknown 且可用（eth0→wlan0 降级非丢弃）。
+v0.28.2 起 ``fe:``（local-admin 位）地址**也采信**——实测 esl2 的 ``fe:xx`` 跨会话
+稳定，属烧录固定值。``extra`` 记录 ``mac_source`` / ``mac_is_local_admin`` /
+``eth_operstate`` / ``wlan_operstate``。
 
 所有 adb 命令同时用 GNU ``timeout`` 与 subprocess 超时双重包裹，绝不无限挂起。
 
@@ -38,6 +40,7 @@ import socket
 import subprocess
 
 from app.constants import HealthLevel
+from app.domain.identity import is_usable_mac
 
 logger = logging.getLogger(__name__)
 
@@ -285,14 +288,46 @@ def _parse_eng_config(out: str) -> dict:
 
 
 def _is_fixed(mac: str | None) -> bool:
-    """是否可作为设备指纹。
+    """是否可作为设备指纹（委托 ``is_usable_mac``；含占位启发式）。"""
+    return is_usable_mac(mac)
 
-    v0.28.2：**不再排除 fe: 前缀**。实测 esl2 类设备只有 wlan0，地址形如
-    ``fe:47:b5:cd:b5:0d``，跨多次 connect/disconnect 读取完全一致——它是烧录的
-    固定地址，只是带 local-admin 位；按前缀一刀切会把正常设备判成无指纹。
-    仅排除空值与全零地址。
-    """
-    return bool(mac) and mac.strip().lower() != "00:00:00:00:00:00"
+
+def _first_operstate(out: str) -> str | None:
+    """从 cat operstate 输出取 up/down/unknown 等单 token。"""
+    for line in (out or "").replace("\r", "\n").split("\n"):
+        s = line.strip().lower()
+        if s in ("up", "down", "unknown", "dormant", "lowerlayerdown", "notpresent"):
+            return s
+    # 兜底：首个短 token（挡横幅垃圾）
+    tok = _first_token(out or "")
+    return tok.lower() if tok else None
+
+
+def _select_fixed_mac(
+    eth_mac: str | None,
+    eth_operstate: str | None,
+    wlan_mac: str | None,
+    wlan_operstate: str | None,
+) -> tuple[str | None, str | None]:
+    """UP 且可用优先（eth0→wlan0）；否则 DOWN/unknown 可用降级（eth0→wlan0）。"""
+    ordered = (
+        (eth_mac, eth_operstate, "eth0"),
+        (wlan_mac, wlan_operstate, "wlan0"),
+    )
+    up: list[tuple[str, str]] = []
+    down: list[tuple[str, str]] = []
+    for mac, state, source in ordered:
+        if not is_usable_mac(mac):
+            continue
+        if (state or "").lower() == "up":
+            up.append((mac, source))  # type: ignore[arg-type]
+        else:
+            down.append((mac, source))  # type: ignore[arg-type]
+    if up:
+        return up[0]
+    if down:
+        return down[0]
+    return None, None
 
 
 # 交互式回退采集命令序（与常规 shell <cmd> 路径字段一一对应）。
@@ -300,7 +335,9 @@ def _is_fixed(mac: str | None) -> bool:
 _INTERACTIVE_CMDS: tuple[str, ...] = (
     "cat /etc/product_name",
     "cat /sys/class/net/eth0/address",
+    "cat /sys/class/net/eth0/operstate",
     "cat /sys/class/net/wlan0/address",
+    "cat /sys/class/net/wlan0/operstate",
     "cat /proc/cmdline",
     "test -d /sys/class/net/wlan0 && echo QUAMM_WIFI_OK",
     "cat /proc/device-tree/compatible",
@@ -422,25 +459,27 @@ def _fields_from_interactive_sections(sections: list[str]) -> dict:
 
     product_name = _first_token(sec(0))
     eth_mac = _first_mac(sec(1))
-    wlan_mac = _first_mac(sec(2))
-    cmd_out = sec(3)
+    eth_operstate = _first_operstate(sec(2))
+    wlan_mac = _first_mac(sec(3))
+    wlan_operstate = _first_operstate(sec(4))
+    cmd_out = sec(5)
     storage_type = "unknown"
     if "spi_nor" in cmd_out:
         storage_type = "nor"
     elif "spi_nfc" in cmd_out:
         storage_type = "nand"
     # 整行命中，避免命令回显 ``echo QUAMM_WIFI_OK`` 误判
-    has_wifi = _line_has_exact_mark(sec(4), "QUAMM_WIFI_OK")
-    dt_out = sec(5)
+    has_wifi = _line_has_exact_mark(sec(6), "QUAMM_WIFI_OK")
+    dt_out = sec(7)
     # compatible 常为 \0 分隔且无尾换行，prompt 会粘在同行；只抽取逗号对 token
     joined_dt = " ".join(dt_out.replace("\x00", " ").split())
     dt_pairs = re.findall(r"[a-z0-9_+.-]+(?:,[a-z0-9_+.-]+)+", joined_dt, re.I)
     board_dt = " ".join(dt_pairs) if dt_pairs else None
-    firmware_version = _first_version(sec(6))
+    firmware_version = _first_version(sec(8))
     if firmware_version is None:
-        firmware_version = _first_version(sec(7))
-    build_info = _parse_kv(sec(8))
-    eng_config = _parse_eng_config(sec(9))
+        firmware_version = _first_version(sec(9))
+    build_info = _parse_kv(sec(10))
+    eng_config = _parse_eng_config(sec(11))
     if product_name is None:
         product_name = (
             (build_info.get("project") or "").strip()
@@ -448,11 +487,13 @@ def _fields_from_interactive_sections(sections: list[str]) -> dict:
             or (eng_config.get("project_type") or "").strip()
             or None
         )
-    features, cpu_part, cpu_implementer, has_fpu = _parse_cpuinfo(sec(10))
+    features, cpu_part, cpu_implementer, has_fpu = _parse_cpuinfo(sec(12))
     return {
         "product_name": product_name,
         "eth_mac": eth_mac,
         "wlan_mac": wlan_mac,
+        "eth_operstate": eth_operstate,
+        "wlan_operstate": wlan_operstate,
         "storage_type": storage_type,
         "has_wifi": has_wifi,
         "board_dt": board_dt,
@@ -488,6 +529,8 @@ class RealXosProber:
         product_name: str | None = None
         eth_mac: str | None = None
         wlan_mac: str | None = None
+        eth_operstate: str | None = None
+        wlan_operstate: str | None = None
         storage_type = "unknown"
         has_wifi = False
         board_dt: str | None = None
@@ -537,6 +580,8 @@ class RealXosProber:
                     product_name = fields["product_name"]
                     eth_mac = fields["eth_mac"]
                     wlan_mac = fields["wlan_mac"]
+                    eth_operstate = fields.get("eth_operstate")
+                    wlan_operstate = fields.get("wlan_operstate")
                     storage_type = fields["storage_type"]
                     has_wifi = fields["has_wifi"]
                     board_dt = fields["board_dt"]
@@ -572,9 +617,17 @@ class RealXosProber:
 
                 _, eth_out = _run(["-s", address, "shell", "cat /sys/class/net/eth0/address"], timeout)
                 eth_mac = _first_mac(eth_out)  # 无 eth0 -> None（跳过）
+                _, eth_st_out = _run(
+                    ["-s", address, "shell", "cat /sys/class/net/eth0/operstate"], timeout
+                )
+                eth_operstate = _first_operstate(eth_st_out)
 
                 _, wlan_out = _run(["-s", address, "shell", "cat /sys/class/net/wlan0/address"], timeout)
                 wlan_mac = _first_mac(wlan_out)
+                _, wlan_st_out = _run(
+                    ["-s", address, "shell", "cat /sys/class/net/wlan0/operstate"], timeout
+                )
+                wlan_operstate = _first_operstate(wlan_st_out)
 
                 _, cmd_out = _run(["-s", address, "shell", "cat /proc/cmdline"], timeout)
                 if "spi_nor" in cmd_out:
@@ -624,13 +677,10 @@ class RealXosProber:
         finally:
             _run(["disconnect", address], timeout)
 
-        # 固定 mac：eth0 优先，否则 wlan0，都没有则 None（fe: 前缀不再排除）
-        if _is_fixed(eth_mac):
-            fixed_mac, mac_source = eth_mac, "eth0"
-        elif _is_fixed(wlan_mac):
-            fixed_mac, mac_source = wlan_mac, "wlan0"
-        else:
-            fixed_mac, mac_source = None, None
+        # 固定 mac：UP 可用优先（eth0→wlan0），否则 DOWN 可用降级；占位跳过
+        fixed_mac, mac_source = _select_fixed_mac(
+            eth_mac, eth_operstate, wlan_mac, wlan_operstate,
+        )
 
         # v0.28.2：判据只看「adb 连得上 + shell 能执行」；元数据缺失不影响入池
         level = HealthLevel.L3 if shell_ok else HealthLevel.L0
@@ -639,6 +689,7 @@ class RealXosProber:
             storage_type, has_wifi, board_dt, firmware_version,
             features, cpu_part, cpu_implementer, has_fpu, shell_ok=shell_ok,
             mac_source=mac_source, build_info=build_info, eng_config=eng_config,
+            eth_operstate=eth_operstate, wlan_operstate=wlan_operstate,
         )
 
     @staticmethod
@@ -647,6 +698,7 @@ class RealXosProber:
         storage_type, has_wifi, board_dt, firmware_version,
         features=None, cpu_part=None, cpu_implementer=None, has_fpu=False, shell_ok=False,
         mac_source=None, build_info=None, eng_config=None,
+        eth_operstate=None, wlan_operstate=None,
     ):
         return ProbeResult(
             level=level,
@@ -661,6 +713,8 @@ class RealXosProber:
                 "project_name": product_name,
                 "eth_mac": eth_mac,
                 "wlan_mac": wlan_mac,
+                "eth_operstate": eth_operstate,
+                "wlan_operstate": wlan_operstate,
                 "fixed_mac": fixed_mac,
                 "mac_source": mac_source,
                 "mac_is_local_admin": bool(fixed_mac) and fixed_mac.lower().startswith("fe:"),

@@ -23,7 +23,11 @@ from app.config import settings
 from app.constants import DeviceStatus, HealthLevel, RegisterChannel
 from app.domain.catalog import DomainError
 from app.domain import wirelog
+from app.domain.identity import is_usable_mac, mac_match_key
 from app.models import Device, WireLogNode, WireLogPortBinding
+
+# 兼容旧 import：tests / wirelog 曾从本模块取 _mac_match_key
+_mac_match_key = mac_match_key
 from app.serial_tcp import SerialConfigError, parse_endpoint
 from app.utils import new_device_id, utcnow
 
@@ -303,21 +307,11 @@ def _sn_variants(sn: str) -> list[str]:
     return out
 
 
-def _mac_match_key(value: str | None) -> str | None:
-    """MAC 匹配键：小写并去掉 ``:`` / ``-`` / 空白 → 12 位 hex。
-
-    与 ``serial_probe._norm_mac``（保留冒号）语义不同，专用于设备指纹比对。
-    """
-    if not value:
-        return None
-    key = re.sub(r"[:\-\s]", "", str(value).strip().lower())
-    if re.fullmatch(r"[0-9a-f]{12}", key):
-        return key
-    return None
-
-
 def _device_by_mac_key(session: Session, mac_key: str | None) -> "Device | None":
-    """按归一化 MAC 键命中非 retired 设备；多行时取首条（不抛 MultipleResultsFound）。"""
+    """按归一化 MAC 键命中非 retired 设备；多行时取首条（不抛 MultipleResultsFound）。
+
+    跳过库内占位 MAC 行（占位不作匹配键）。
+    """
     if not mac_key:
         return None
     rows = (
@@ -326,7 +320,9 @@ def _device_by_mac_key(session: Session, mac_key: str | None) -> "Device | None"
         .all()
     )
     for dev in rows:
-        if _mac_match_key(dev.mac) == mac_key:
+        if not is_usable_mac(dev.mac):
+            continue
+        if mac_match_key(dev.mac) == mac_key:
             return dev
     return None
 
@@ -381,20 +377,20 @@ def _reuse_retired_by_identity(
 ) -> "Device | None":
     """按 MAC / SN / IP 在含 retired 的全表中找唯一 retired 记录并复活。
 
-    - MAC：``_mac_match_key`` 归一化后比较；
+    - MAC：``mac_match_key`` 归一化后比较；占位 MAC 不作匹配键。
     - SN：精确匹配（strip）；
     - IP：仅在既无 mac 又无 sn 时才用，且要求唯一命中（多条不采用）。
       COMRes 心跳在无 sn/mac 时会提前 miss，不会走到本函数的 IP 分支；
       wirelog 建机可显式走 IP 唯一复活。
     命中唯一一条 retired → status=pending、retired_at=None；否则返回 None。
     """
-    mac_key = _mac_match_key(mac)
+    mac_key = mac_match_key(mac) if is_usable_mac(mac) else None
     if mac_key:
         hits = [
             d for d in session.query(Device)
             .filter(Device.mac.isnot(None), Device.status == DeviceStatus.RETIRED)
             .all()
-            if _mac_match_key(d.mac) == mac_key
+            if is_usable_mac(d.mac) and mac_match_key(d.mac) == mac_key
         ]
         if len(hits) == 1:
             return _revive_retired_device(hits[0])
@@ -430,19 +426,20 @@ def _match_device(session: Session, port: dict, local_ip: str | None):
     候选顺序：fingerprint.identity.mac → port.mac/shell_mac → identity.sn →
     port.sn → identity.ip / port.ip / shell_ip / local_ip / endpoint host。
     来自 fingerprint.identity 的命中 basis 为 fp_mac / fp_sn / fp_ip。
-    所有候选排除 status=retired；MAC 两侧统一 ``_mac_match_key`` 归一化。
+    所有候选排除 status=retired；MAC 两侧统一 ``mac_match_key`` 归一化；
+    占位 MAC 跳过。
     """
     ident = _fp_identity(port)
 
     fp_mac_raw = (ident.get("mac") or "").strip()
-    fp_mac_key = _mac_match_key(fp_mac_raw)
+    fp_mac_key = mac_match_key(fp_mac_raw) if is_usable_mac(fp_mac_raw) else None
     if fp_mac_key:
         device = _device_by_mac_key(session, fp_mac_key)
         if device is not None:
             return device, "fp_mac"
 
     mac_raw = (port.get("mac") or port.get("shell_mac") or "").strip()
-    mac_key = _mac_match_key(mac_raw)
+    mac_key = mac_match_key(mac_raw) if is_usable_mac(mac_raw) else None
     if mac_key and mac_key != fp_mac_key:
         device = _device_by_mac_key(session, mac_key)
         if device is not None:

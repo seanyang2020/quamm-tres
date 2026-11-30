@@ -78,7 +78,13 @@ def test_connect_failure_is_l0(monkeypatch):
     assert result.level == HealthLevel.L0
     assert result.reachable_l3 is False
 
-def _net_fake(eth_out: str, wlan_out: str, connect_out="connected to 172.16.20.212:5555"):
+def _net_fake(
+    eth_out: str,
+    wlan_out: str,
+    eth_state: str = "up",
+    wlan_state: str = "up",
+    connect_out="connected to 172.16.20.212:5555",
+):
     def fake_run(cmd, timeout=5):
         joined = " ".join(cmd)
         if cmd[0] == "connect":
@@ -87,6 +93,10 @@ def _net_fake(eth_out: str, wlan_out: str, connect_out="connected to 172.16.20.2
             return 0, ""
         if "echo __TRES_SHELL_OK__" in joined:
             return 0, "__TRES_SHELL_OK__"
+        if "eth0/operstate" in joined:
+            return 0, eth_state
+        if "wlan0/operstate" in joined:
+            return 0, wlan_state
         if "eth0/address" in joined:
             return 0, eth_out
         if "wlan0/address" in joined:
@@ -128,12 +138,70 @@ def test_all_zero_mac_is_rejected(monkeypatch):
 
 
 def test_eth0_preferred_over_wlan(monkeypatch):
+    """双 UP 非占位 → eth0 优先。"""
     monkeypatch.setattr(prober_real, "tcp_port_open", lambda *a, **k: True)
     monkeypatch.setattr(
         prober_real, "_run",
-        _net_fake("0c:c1:19:90:0b:eb", "fe:0f:e2:1e:1c:5f"),
+        _net_fake("0c:c1:19:90:0b:eb", "fe:0f:e2:1e:1c:5f",
+                  eth_state="up", wlan_state="up"),
     )
     r = prober_real.RealXosProber().probe("172.16.60.92", 5555, 5)
     assert r.mac == "0c:c1:19:90:0b:eb"
     assert r.extra["mac_source"] == "eth0"
     assert r.extra["mac_is_local_admin"] is False
+    assert r.extra["eth_operstate"] == "up"
+    assert r.extra["wlan_operstate"] == "up"
+
+
+def test_down_placeholder_eth0_prefers_up_wlan(monkeypatch):
+    """DOWN eth0 占位 + UP wlan → mac=wlan。"""
+    monkeypatch.setattr(prober_real, "tcp_port_open", lambda *a, **k: True)
+    monkeypatch.setattr(
+        prober_real, "_run",
+        _net_fake(
+            "04:a1:a2:a3:a4:a5",
+            "8c:87:d0:17:a0:d8",
+            eth_state="down",
+            wlan_state="up",
+        ),
+    )
+    r = prober_real.RealXosProber().probe("172.16.60.92", 5555, 5)
+    assert r.mac == "8c:87:d0:17:a0:d8"
+    assert r.extra["mac_source"] == "wlan0"
+    assert r.extra["eth_operstate"] == "down"
+    assert r.extra["wlan_operstate"] == "up"
+
+
+def test_down_usable_eth0_still_used(monkeypatch):
+    """仅 DOWN 非占位 eth0 → 降级采用 eth0。"""
+    monkeypatch.setattr(prober_real, "tcp_port_open", lambda *a, **k: True)
+    monkeypatch.setattr(
+        prober_real, "_run",
+        _net_fake(
+            "0c:c1:19:90:0b:eb",
+            "cat: can't open '/sys/class/net/wlan0/address': No such file",
+            eth_state="down",
+            wlan_state="unknown",
+        ),
+    )
+    r = prober_real.RealXosProber().probe("172.16.60.92", 5555, 5)
+    assert r.mac == "0c:c1:19:90:0b:eb"
+    assert r.extra["mac_source"] == "eth0"
+    assert r.extra["eth_operstate"] == "down"
+
+
+def test_placeholder_eth0_up_rejected_for_wlan(monkeypatch):
+    """即便 eth0 UP，占位仍跳过，改用可用 wlan。"""
+    monkeypatch.setattr(prober_real, "tcp_port_open", lambda *a, **k: True)
+    monkeypatch.setattr(
+        prober_real, "_run",
+        _net_fake(
+            "04:a1:a2:a3:a4:a5",
+            "8c:87:d0:17:a0:d8",
+            eth_state="up",
+            wlan_state="up",
+        ),
+    )
+    r = prober_real.RealXosProber().probe("172.16.60.92", 5555, 5)
+    assert r.mac == "8c:87:d0:17:a0:d8"
+    assert r.extra["mac_source"] == "wlan0"

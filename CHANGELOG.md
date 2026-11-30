@@ -3,6 +3,21 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.27] - 2026-11-30
+
+### 修复：设备身份识别 — 占位 MAC 不再合并单板 / 复活旧记录
+- 根因：eth0 工厂占位 `04:a1:a2:a3:a4:a5` 被当作唯一指纹；不同单板合并进同一
+  `device_id`；retire 后再 probe 会 `matched_by=mac` 复活旧行。
+- 新建 `app/domain/identity.py`：`mac_match_key` / `is_placeholder_mac` /
+  `is_usable_mac` / `match_device_by_identity`；comres 改用公共模块。
+- L1 `prober_real`：读 eth0/wlan0 `operstate`；UP 可用优先，DOWN 可用降级；
+  占位 MAC 不作 `fixed_mac`。
+- L3 catalog / wirelog bind / `register_real_fleet`：归一化命中、跳过占位、排除
+  retired；register existing 单向升级 MAC、空 SN 填充、唯一 retired 清 `retired_at`。
+- L4 `scripts/cleanup_placeholder_mac_devices.py`：默认 dry-run；
+  `--apply --clear-mac` 置 `mac=NULL`。
+- 本版仍不在 ADB 路径采集 SN；MCP 对外键集不变。
+
 ## [0.54.26] - 2026-11-29
 
 ### 功能：Web admin 自动短租（串口 shell / 串口动作 / ADB / 抓屏）

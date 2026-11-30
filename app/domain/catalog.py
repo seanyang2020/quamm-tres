@@ -26,6 +26,7 @@ from app.domain.device_naming import (
     SOURCE_EXPLICIT,
     resolve_device_display_name,
 )
+from app.domain.identity import is_placeholder_mac, is_usable_mac, match_device_by_identity
 from app.domain.notices import notify_device_unregistered
 from app.domain.probe import probe_device
 from app.models import Device, Lease, ProductType, QueueEntry, WireLogPortBinding
@@ -777,25 +778,12 @@ def device_probe_batch(
 # ---------- 注册 ----------
 
 def _match_existing(session: Session, probe: dict) -> Device | None:
-    """强锚比对：MAC / SN / asset_tag 任一唯一命中即认定为已有设备。
+    """强锚比对：委托 ``match_device_by_identity``（归一化 MAC、跳过占位、排除活体 retired）。
 
-    MAC/SN 都拿不到时（常见于仅串口接入的设备），用 IP 兜底命中
-    source=serial 的在册设备，避免同一个 IP 重复建机。
+    唯一 retired 命中时返回该行（调用方须清 retired_at）；多命中不复活。
     """
-    for key in ("mac", "sn", "asset_tag"):
-        value = probe.get(key)
-        if value:
-            found = session.query(Device).filter(getattr(Device, key) == value).first()
-            if found:
-                return found
-    ip = str(probe.get("ip") or "").strip()
-    if ip and not probe.get("mac") and not probe.get("sn"):
-        found = (session.query(Device)
-                 .filter(Device.ip == ip, Device.source == "serial",
-                         Device.status != DeviceStatus.RETIRED).first())
-        if found:
-            return found
-    return None
+    device, _matched_by = match_device_by_identity(session, probe)
+    return device
 
 
 def device_probe(
@@ -828,15 +816,14 @@ def device_probe(
 
     # 同 IP 幂等：30 分钟内重复 probe 返回同一个 form
     now = utcnow()
-    existing = _match_existing(session, probe)
+    existing, matched_by = match_device_by_identity(session, probe)
     match = {"result": "new", "matched_device_id": None, "matched_by": None}
     if existing is not None:
-        matched_by = "mac" if probe.get("mac") and existing.mac == probe["mac"] else None
-        matched_by = matched_by or ("sn" if probe.get("sn") and existing.sn == probe["sn"] else None)
-        matched_by = matched_by or (
-            "asset_tag" if probe.get("asset_tag") and existing.asset_tag == probe["asset_tag"] else None
-        )
-        match = {"result": "existing", "matched_device_id": existing.device_id, "matched_by": matched_by}
+        match = {
+            "result": "existing",
+            "matched_device_id": existing.device_id,
+            "matched_by": matched_by,
+        }
 
     form = _RegistrationForm(
         form_id=new_form_id(),
@@ -954,6 +941,17 @@ def device_register(
         device = existing
         device.ip = probe.get("ip") or device.ip
         device.adb_port = probe.get("adb_port") or device.adb_port
+        # MAC 单向升级：库内占位/空 + probe 可用才写（不降级）
+        probe_mac = probe.get("mac")
+        if (not device.mac or is_placeholder_mac(device.mac)) and is_usable_mac(probe_mac):
+            device.mac = probe_mac
+        # SN 仅空值填充
+        probe_sn = (probe.get("sn") or "").strip() or None
+        if not device.sn and probe_sn:
+            device.sn = probe_sn
+        # 唯一 retired 复活：必须清 retired_at（status 下方按 L3/pending 统一写）
+        if device.status == DeviceStatus.RETIRED or device.retired_at is not None:
+            device.retired_at = None
         # 已挂串口的设备保持 source=serial：巡检会先试 ADB，失败回落串口。
         has_serial = (
             session.query(WireLogPortBinding)
@@ -998,11 +996,12 @@ def device_register(
             model_class=final_model,
             position_code=position_code,
         )
+        new_mac = probe.get("mac") if is_usable_mac(probe.get("mac")) else None
         device = Device(
             device_id=new_device_id(),
             display_name=resolved_name,
             model_class=final_model if final_model != "unknown_model" else None,
-            mac=probe.get("mac"),
+            mac=new_mac,
             sn=probe.get("sn"),
             asset_tag=probe.get("asset_tag"),
             position_code=position_code,

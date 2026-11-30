@@ -84,14 +84,25 @@ def _ensure_product_type(session, type_code: str | None) -> str | None:
 
 
 def _match_existing(session, ip: str, mac: str | None) -> Device | None:
-    """强锚 mac 优先；否则按 (ip, source=real) 命中已登记的同一台设备。"""
-    if mac:
-        row = session.query(Device).filter(Device.mac == mac).first()
-        if row is not None:
-            return row
+    """强锚可用 mac 优先（归一化、跳过占位、排除 retired）；否则 (ip, source=real)。"""
+    from app.domain.identity import is_usable_mac, mac_match_key
+
+    if is_usable_mac(mac):
+        want = mac_match_key(mac)
+        for row in (
+            session.query(Device)
+            .filter(Device.mac.isnot(None), Device.status != DeviceStatus.RETIRED)
+            .all()
+        ):
+            if is_usable_mac(row.mac) and mac_match_key(row.mac) == want:
+                return row
     return (
         session.query(Device)
-        .filter(Device.ip == ip, Device.source == "real")
+        .filter(
+            Device.ip == ip,
+            Device.source == "real",
+            Device.status != DeviceStatus.RETIRED,
+        )
         .first()
     )
 
@@ -147,10 +158,13 @@ def main() -> int:
             now = utcnow()
 
             if existing is not None:
+                from app.domain.identity import is_placeholder_mac, is_usable_mac
                 d = existing
                 d.ip = ip
                 d.adb_port = PORT
-                d.mac = fixed_mac or d.mac
+                # MAC 单向升级：库内占位/空 + probe 可用才写
+                if (not d.mac or is_placeholder_mac(d.mac)) and is_usable_mac(fixed_mac):
+                    d.mac = fixed_mac
                 d.project_name = product_name or d.project_name
                 d.board_dt = board_dt or d.board_dt
                 d.storage_type = storage_type

@@ -530,12 +530,31 @@ def report_event(session, token, event):
 
 # ------------------------------------------------------------- MAC 闭环（R-3）
 
+def _device_by_usable_mac(session, mac: str | None):
+    """按归一化可用 MAC 命中非 retired 设备；占位 MAC 不绑。"""
+    from app.domain.identity import is_usable_mac, mac_match_key
+    if not is_usable_mac(mac):
+        return None
+    want = mac_match_key(mac)
+    for cand in (
+        session.query(Device)
+        .filter(Device.mac.isnot(None), Device.status != DeviceStatus.RETIRED)
+        .all()
+    ):
+        if is_usable_mac(cand.mac) and mac_match_key(cand.mac) == want:
+            return cand
+    return None
+
+
 def _maybe_auto_bind(session, binding, port):
-    """shell 实测 MAC 命中 device.mac 则建立绑定（未命中不动，待人工）。"""
+    """shell 实测 MAC 命中 device.mac 则建立绑定（未命中不动，待人工）。
+
+    归一化比较；排除 retired 与占位 MAC。
+    """
     mac = (port.get("shell_mac") or "").strip().lower()
     if not mac or binding.bound_device_id:
         return
-    device = session.query(Device).filter(Device.mac.ilike(mac)).one_or_none()
+    device = _device_by_usable_mac(session, mac)
     if device is not None:
         binding.bound_device_id = device.device_id
         binding.health_state = "ok"
@@ -551,8 +570,7 @@ def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False)
     if device_id is None:
         if not binding.shell_mac:
             raise DomainError("WL_NO_MAC", "该路无 shell MAC，无法自动匹配")
-        device = session.query(Device).filter(
-            Device.mac.ilike(binding.shell_mac.lower())).one_or_none()
+        device = _device_by_usable_mac(session, binding.shell_mac)
         if device is None:
             raise DomainError("WL_DEVICE_NOT_FOUND", "MAC 未匹配到注册设备")
         device_id = device.device_id
@@ -977,13 +995,13 @@ def create_device_from_binding(session, node_id, slot, owner=None,
                           "串口未取到 MAC/SN/IP，无法达到 L3；请先手动探测或补身份")
 
     # 同一台设备：按 MAC → SN → IP 命中非 retired 现有记录就只挂串口，不重复建机。
-    # MAC 与 comres._mac_match_key 对齐（去冒号/横线/空白 → 12 位 hex），
-    # 避免「a0:ac:…」与「A0-AC-…」在串口建机时又新建一条重复设备。
-    # 非 retired 未命中时，再按同款规则复用唯一 retired（MAC/SN/唯一 IP）。
-    from app.domain.comres import _mac_match_key, _reuse_retired_by_identity
+    # MAC 与 identity.mac_match_key 对齐（去冒号/横线/空白 → 12 位 hex），
+    # 占位 MAC 不作匹配键；非 retired 未命中时再复用唯一 retired。
+    from app.domain.comres import _reuse_retired_by_identity
+    from app.domain.identity import is_usable_mac, mac_match_key
     existing = None
-    if use_mac:
-        mac_key = _mac_match_key(use_mac)
+    if use_mac and is_usable_mac(use_mac):
+        mac_key = mac_match_key(use_mac)
         if mac_key:
             candidates = (
                 session.query(Device)
@@ -992,7 +1010,7 @@ def create_device_from_binding(session, node_id, slot, owner=None,
                 .all()
             )
             for cand in candidates:
-                if _mac_match_key(cand.mac) == mac_key:
+                if is_usable_mac(cand.mac) and mac_match_key(cand.mac) == mac_key:
                     existing = cand
                     break
     if existing is None and use_sn:
@@ -1013,7 +1031,8 @@ def create_device_from_binding(session, node_id, slot, owner=None,
         binding.bound_device_id = existing.device_id
         if existing.ip is None and use_ip:
             existing.ip = use_ip
-        if existing.mac is None and use_mac:
+        # MAC 单向：空/占位 + 可用 probe 才写
+        if (not existing.mac or not is_usable_mac(existing.mac)) and is_usable_mac(use_mac):
             existing.mac = use_mac
         if existing.sn is None and use_sn:
             existing.sn = use_sn
