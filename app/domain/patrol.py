@@ -107,7 +107,12 @@ def run_patrol_round(
         # 按 device.source 分流：mock 永远走 HTTP /probe，real 走 adb 读文件。
         elif d.source == "real" and port_open.get(d.device_id) is False:
             # 端口不通：直接用 L0 结果记账，跳过 adb（pending 的敲门恢复分支仍会照常尝试）。
-            result = ProbeResult(level=HealthLevel.L0)
+            # 端口不通：直接 L0，并带上可读原因（与 RealXosProber 口径一致）
+            port = d.adb_port or 5555
+            result = ProbeResult(
+                level=HealthLevel.L0,
+                error=f"ADB 端口 {port} 不可达（网络不通或 adbd 未监听）",
+            )
         else:
             result = probe_device(
                 d.ip, d.adb_port or 5555,
@@ -132,6 +137,7 @@ def run_patrol_round(
             was_pending = d.status == DeviceStatus.PENDING
             d.consecutive_failures = 0
             d.last_seen_at = utcnow()
+            d.last_probe_error = None  # 成功清空失败原因
             if d.status == DeviceStatus.PENDING:
                 d.status = DeviceStatus.AVAILABLE  # 转正（10 §5）
                 audit.record(session, actor="system", action="auto_promote", device_id=d.device_id)
@@ -146,6 +152,9 @@ def run_patrol_round(
         else:
             d.health_level = result.level
             d.consecutive_failures += 1
+            # v0.54.28：巡检失败也落库可读原因（与手动探测同源字段）
+            err = getattr(result, "error", None) or (result.extra or {}).get("error")
+            d.last_probe_error = (str(err).strip()[:512] if err else None)
             if d.status == DeviceStatus.PENDING:
                 # 仍探不到：对 real 且 ping 通的设备尝试端口敲门自动恢复（拉起 adbd）
                 if (

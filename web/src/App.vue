@@ -748,6 +748,10 @@ function cfgTooltip(cfg) {
 function canEditDevice(row) {
   return !!me.value && (me.value.role === 'admin' || row.registered_by === me.value.email)
 }
+/** v0.54.28：任意已登录用户可手动探测（与编辑/删除权限解耦） */
+function canProbeDevice() {
+  return !!me.value
+}
 function openDeviceEdit(row) {
   if (!contacts.value.length) loadContacts()
   deviceEditAgentInfo.value = {}
@@ -1197,11 +1201,16 @@ async function probeOne(row) {
   probeBusy.value = row.device_id
   try {
     const r = await api(`/api/devices/${row.device_id}/probe`, { method: 'POST' })
+    const why = r.last_probe_error ? ` — ${r.last_probe_error}` : ''
     if (r.promoted) ElMessage.success(`探测成功：${r.level}，已转正为可用`)
-    else if (r.demoted) ElMessage.warning(`探测失败：${r.level}，已置为不可用（${r.status}）`)
+    else if (r.demoted) ElMessage.warning(`探测失败：${r.level}，已置为不可用（${r.status}）${why}`)
     else if (r.level === 'L3') ElMessage.success(`探测成功：${r.level}，状态 ${r.status}`)
-    else ElMessage.warning(r.note || `探测完成：${r.level || '失败'}，仍为 ${r.status}`)
+    else ElMessage.warning((r.note || `探测完成：${r.level || '失败'}，仍为 ${r.status}`) + why)
     await loadDevices()
+    if (devicePage.value && devicePage.value.device_id === row.device_id) {
+      await refreshDevicePage()
+      await loadDeviceCaps()
+    }
   } catch (e) { ElMessage.error(e.message) } finally { probeBusy.value = '' }
 }
 async function probeBatch(scope) {
@@ -3383,6 +3392,11 @@ function capHealthText(item) {
   if (!h) return ''
   return h.state || ''
 }
+/** 能力卡健康失败原因（ADB 等；有值才显示） */
+function capHealthError(item) {
+  const h = item && item.health
+  return (h && h.error) || ''
+}
 
 function capMatchSerialPort(item) {
   const ports = deviceSerialPorts.value || []
@@ -5376,7 +5390,7 @@ const legendRole = [
           <el-table v-if="detailFilteredDevices.length" :data="detailDevices" border size="small" class="device-table" height="min(70vh, 640px)" style="min-width: 1600px" @sort-change="onDeviceSortChange">
             <el-table-column label="操作" width="200">
               <template #default="{ row }">
-                <el-button v-if="canEditDevice(row)" link type="primary" size="small"
+                <el-button v-if="canProbeDevice()" link type="primary" size="small"
                   :loading="probeBusy === row.device_id" @click="probeOne(row)">探测</el-button>
                 <el-button v-if="canEditDevice(row)" link type="primary" size="small" @click="openDeviceEdit(row)">编辑</el-button>
                 <el-tooltip
@@ -5632,7 +5646,7 @@ const legendRole = [
             </template>
           </div>
           <div v-if="devicePage" class="dev-head-actions">
-            <el-button v-if="canEditDevice(devicePage)" size="small" type="primary"
+            <el-button v-if="canProbeDevice()" size="small" type="primary"
               :loading="probeBusy === devicePage.device_id" @click="probeOne(devicePage)">探测</el-button>
             <el-button v-if="me.role === 'admin'" size="small"
               :loading="screenshotBusy === devicePage.device_id" @click="takeScreenshot(devicePage)">截图</el-button>
@@ -5677,6 +5691,9 @@ const legendRole = [
                   <span v-else>—</span>
                 </el-descriptions-item>
                 <el-descriptions-item label="最近探测">{{ devicePage.last_probe_at ? formatLocal(devicePage.last_probe_at) : '从未探测' }}</el-descriptions-item>
+                <el-descriptions-item v-if="devicePage.last_probe_error" label="上次探测失败原因">
+                  <span style="color:#f56c6c">{{ devicePage.last_probe_error }}</span>
+                </el-descriptions-item>
                 <el-descriptions-item label="配置指纹">
                   <el-tooltip v-if="devicePage.config && devicePage.config.state === 'fingerprinted'"
                     :content="cfgTooltip(devicePage.config)" placement="top">
@@ -5750,6 +5767,10 @@ const legendRole = [
                     <div v-if="it.kind === 'serial.io' && capHealthText(it)" class="cap-card-row">
                       <span class="comres-muted">健康</span>
                       <span>{{ capHealthText(it) }}</span>
+                    </div>
+                    <div v-if="capHealthError(it)" class="cap-card-row">
+                      <span class="comres-muted">上次探测失败原因</span>
+                      <span style="color:#f56c6c">{{ capHealthError(it) }}</span>
                     </div>
                     <div v-if="it.kind === 'serial.io'" class="cap-card-row">
                       <span class="comres-muted">占用</span>
@@ -6040,6 +6061,9 @@ const legendRole = [
                   <el-tag size="small" :type="statusTag[devicePage.status] || 'info'">{{ devicePage.status }}</el-tag>
                 </el-descriptions-item>
                 <el-descriptions-item label="最近探测">{{ devicePage.last_probe_at ? formatLocal(devicePage.last_probe_at) : '从未探测' }}</el-descriptions-item>
+                <el-descriptions-item v-if="devicePage.last_probe_error" label="上次探测失败原因">
+                  <span style="color:#f56c6c">{{ devicePage.last_probe_error }}</span>
+                </el-descriptions-item>
                 <el-descriptions-item label="最近在线">{{ devicePage.last_seen_at ? formatLocal(devicePage.last_seen_at) : '—' }}</el-descriptions-item>
                 <el-descriptions-item label="串口可用">{{ devicePage.serial_openable ? '是' : '否' }}（{{ devicePage.serial_ports || 0 }}）</el-descriptions-item>
                 <el-descriptions-item label="电源绑定">{{ (devicePowerBindings || []).length }} 路</el-descriptions-item>

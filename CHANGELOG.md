@@ -3,6 +3,15 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.28] - 2026-12-01
+
+### 功能：放开 usr 手动探测 + 探测失败原因可读
+- 任意已登录用户可对非 retired 设备执行手动探测（去掉注册人归属校验）；
+  批量探测仍需 admin。前端「探测」用 `canProbeDevice`，与编辑/删除解耦。
+- `RealXosProber` 把 TCP 不通 / unauthorized / shell 无响应写成可读 `ProbeResult.error`。
+- `device.last_probe_error`（迁移幂等）：失败写入、成功清空；列表/详情/API 与
+  capabilities ADB `health.error` / `reach_ok` 可见；Web 探测失败 ElMessage 与详情卡展示原因。
+
 ## [0.54.27] - 2026-11-30
 
 ### 修复：设备身份识别 — 占位 MAC 不再合并单板 / 复活旧记录

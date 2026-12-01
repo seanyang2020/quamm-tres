@@ -472,6 +472,7 @@ def _public_device(
         "project_name": d.project_name,
         "last_seen_at": d.last_seen_at.isoformat() if d.last_seen_at else None,
         "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
+        "last_probe_error": d.last_probe_error or None,
         "share_scope": d.share_scope or "shared",
         "locked": bool(d.locked),
         # Agent 视图脱敏：不暴露占用者 / 租约细节
@@ -619,6 +620,17 @@ def _has_active_lease(session: Session, device_id: str) -> bool:
     )
 
 
+def _probe_error_text(result) -> str | None:
+    """从 ProbeResult 取出可读失败原因；成功探测返回 None。"""
+    if getattr(result, "reachable_l3", False):
+        return None
+    err = getattr(result, "error", None)
+    if not err:
+        err = (getattr(result, "extra", None) or {}).get("error")
+    text = (err or "").strip()
+    return text[:512] if text else None
+
+
 def _apply_probe_result(
     device: Device, result, *, actor_email: str,
     session: Session | None = None, manual: bool = False,
@@ -644,6 +656,7 @@ def _apply_probe_result(
         device.health_level = HealthLevel.L3
         device.consecutive_failures = 0
         device.last_seen_at = utcnow()
+        device.last_probe_error = None  # 成功清空失败原因
         # 只有原本不可用、且没被锁定的设备才转正；occupied/维护中/锁定设备只更新健康度
         if (
             before_status in (DeviceStatus.PENDING, DeviceStatus.OFFLINE)
@@ -654,6 +667,7 @@ def _apply_probe_result(
     else:
         device.health_level = result.level
         device.consecutive_failures = (device.consecutive_failures or 0) + 1
+        device.last_probe_error = _probe_error_text(result)
         if manual and before_status == DeviceStatus.AVAILABLE:
             has_lease = _has_active_lease(session, device.device_id) if session is not None else False
             if not has_lease:
@@ -665,12 +679,17 @@ def _apply_probe_result(
 def device_probe_registered(
     session: Session, device_id: str, *, actor_email: str, is_admin: bool = False,
 ) -> dict:
-    """手动探测一台已注册设备（设备页「探测」按钮）。"""
+    """手动探测一台已注册设备（设备页「探测」按钮）。
+
+    v0.54.28：任意已登录用户可探测任意非 retired 设备；``is_admin`` 保留兼容调用方，
+    不再做注册人归属校验。审计仍记真实 ``actor_email``。
+    """
+    _ = is_admin  # 兼容旧调用签名；探测不再按角色/注册人门禁
     d = session.get(Device, device_id)
     if d is None:
         raise DomainError("NOT_FOUND", f"device {device_id} not found")
-    if not is_admin and d.registered_by != actor_email:
-        raise DomainError("FORBIDDEN", "只有注册人或管理员可以探测该设备")
+    if d.status == DeviceStatus.RETIRED:
+        raise DomainError("FORBIDDEN", f"设备 {device_id} 已注销，无法探测")
     if not d.ip:
         raise DomainError("NO_IP", f"设备 {device_id} 没有登记 IP，无法探测")
 
@@ -687,7 +706,8 @@ def device_probe_registered(
     audit.record(
         session, actor=actor_email, action="device_probe", device_id=d.device_id,
         detail={"level": result.level, "promoted": promoted, "demoted": demoted,
-                "held_by_lease": held_by_lease, "source": d.source, "manual": True},
+                "held_by_lease": held_by_lease, "source": d.source, "manual": True,
+                "error": d.last_probe_error},
     )
     session.commit()
     note = ""
@@ -702,6 +722,7 @@ def device_probe_registered(
         "note": note,
         "consecutive_failures": d.consecutive_failures,
         "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
+        "last_probe_error": d.last_probe_error,
     }
 
 

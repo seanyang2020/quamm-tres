@@ -58,6 +58,8 @@ _DEVICE_COLUMNS = {
     "locked": "BOOLEAN NOT NULL DEFAULT 0",
     "locked_by": "VARCHAR(128)",
     "locked_reason": "VARCHAR(128)",
+    # v0.54.28 最近一次探测失败原因（成功清空）
+    "last_probe_error": "VARCHAR(512)",
 }
 
 # credential 表新增列（v0.11）-> DDL 片段

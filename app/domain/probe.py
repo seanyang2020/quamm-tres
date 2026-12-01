@@ -43,6 +43,8 @@ class ProbeResult:
     android_version: str | None = None
     build_fingerprint: str | None = None
     asset_tag: str | None = None
+    # v0.54.28：可读失败原因（TCP 不通 / unauthorized / shell 无响应等）；成功为 None
+    error: str | None = None
     extra: dict = field(default_factory=dict)
 
     @property

@@ -14,7 +14,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.constants import DeviceStatus
+from app.constants import DeviceStatus, HealthLevel
 from app.models import (
     Device,
     DeviceSerialPort,
@@ -398,8 +398,12 @@ def _collect_adb(device: Device) -> list[dict]:
         "actions": actions,
         "health": {
             "state": device.health_level or "unknown",
-            "reach_ok": None,
-            "error": None,
+            # v0.54.28：有探测记录时给出可达结论；失败原因来自 last_probe_error
+            "reach_ok": (
+                True if (device.health_level == HealthLevel.L3)
+                else (False if device.last_probe_at else None)
+            ),
+            "error": device.last_probe_error or None,
             "checked_at": (
                 device.last_probe_at.isoformat() if device.last_probe_at else None
             ),

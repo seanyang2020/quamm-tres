@@ -632,7 +632,7 @@ def res_device_unregister(device_id: str) -> dict:
 
 @mcp.tool()
 def res_device_reprobe(device_id: str) -> dict:
-    """重探一台已注册设备（注册人或管理员）；非注册人返回 FORBIDDEN。"""
+    """重探一台已注册设备（v0.54.28：任意已登录用户可探测非 retired 设备）。"""
     auth = require_auth()
     session = SessionLocal()
     try:

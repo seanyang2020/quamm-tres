@@ -144,6 +144,8 @@ class Device(Base):
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     last_probe_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    # v0.54.28：最近一次探测失败原因（成功清空）；供 Web/API 展示 unauthorized 等
+    last_probe_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     retired_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime())
 

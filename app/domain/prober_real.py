@@ -69,6 +69,18 @@ def tcp_port_open(host: str, port: int, timeout: float = TCP_PREFLIGHT_TIMEOUT) 
     except (OSError, ValueError):
         return False
 
+
+def _format_adb_connect_error(out: str, *, rc: int | None = None) -> str:
+    """把 adb connect 失败输出转成可读中文原因（识别 unauthorized / offline）。"""
+    raw = (out or "").strip()
+    low = raw.lower()
+    if "unauthorized" in low:
+        return "adb 连接未授权（unauthorized），需在设备上确认调试授权"
+    if "offline" in low:
+        return "adb 连接失败：设备 offline"
+    snippet = raw[:120] if raw else (f"rc={rc}" if rc is not None else "无输出")
+    return f"adb 连接失败：{snippet}"
+
 # v0.30.1：显式解析 adb 二进制。系统 /usr/bin/adb（Ubuntu 包 1.0.39）与 platform-tools
 # 1.0.41 的 server 版本不一致，会互杀 server 并 drag 住 connect，必须避让。
 _ADB_CANDIDATES = (
@@ -519,12 +531,14 @@ class RealXosProber:
         from app.domain.probe import ProbeResult  # 延迟导入，打破循环引用
 
         address = f"{host}:{port or 5555}"
+        adb_port = port or 5555
         # v0.30.1：端口预检。端口不通直接 L0，省掉 adb connect 的 10s 超时。
-        if not tcp_port_open(host, port or 5555):
-            logger.info("real probe tcp closed %s", address)
+        if not tcp_port_open(host, adb_port):
+            err = f"ADB 端口 {adb_port} 不可达（网络不通或 adbd 未监听）"
+            logger.info("real probe tcp closed %s: %s", address, err)
             return self._result(
                 ProbeResult, HealthLevel.L0, None, None, None, None,
-                "unknown", False, None, None,
+                "unknown", False, None, None, error=err,
             )
         product_name: str | None = None
         eth_mac: str | None = None
@@ -542,14 +556,19 @@ class RealXosProber:
         mac_source: str | None = None
         build_info: dict = {}
         eng_config: dict = {}
+        probe_error: str | None = None
 
-        # 1) connect（超时）。输出含 connected 才算连上；offline / 不可达直接 L0。
+        # 1) connect（超时）。输出含 connected 才算连上；offline / unauthorized 直接 L0。
         rc, out = _run(["connect", address], max(timeout, ADB_CONNECT_TIMEOUT))
         connected = "connected" in out.lower()
         if not connected:
-            logger.info("real probe connect failed %s rc=%s: %s", address, rc, out[:120])
+            probe_error = _format_adb_connect_error(out, rc=rc)
+            logger.info("real probe connect failed %s: %s", address, probe_error)
             _run(["disconnect", address], timeout)
-            return self._result(ProbeResult, HealthLevel.L0, None, None, None, None, "unknown", False, None, None)
+            return self._result(
+                ProbeResult, HealthLevel.L0, None, None, None, None,
+                "unknown", False, None, None, error=probe_error,
+            )
 
         shell_ok = False
         used_interactive = False
@@ -597,15 +616,17 @@ class RealXosProber:
                         address, product_name,
                     )
                 else:
+                    probe_error = "adb 已连接但 shell 无响应（adbd exec 异常）"
                     logger.info(
                         "real probe shell dead %s (interactive fallback failed): %s",
                         address, (alive_out or "")[:120],
                     )
             elif not shell_ok:
+                probe_error = "adb 已连接但 shell 无响应（adbd exec 异常）"
                 logger.info("real probe shell dead %s: %s", address, (alive_out or "")[:120])
 
             # 3) 常规路径：逐个读文件（交互式回退已采到则跳过，保证正常设备零行为变化）
-            if not used_interactive:
+            if shell_ok and not used_interactive:
                 _, pn_out = _run(["-s", address, "shell", "cat /etc/product_name"], timeout)
                 product_name = _first_token(pn_out)
                 # 并发扫描下首次读取可能被饿死，空结果时补一次（放宽超时）。
@@ -684,12 +705,17 @@ class RealXosProber:
 
         # v0.28.2：判据只看「adb 连得上 + shell 能执行」；元数据缺失不影响入池
         level = HealthLevel.L3 if shell_ok else HealthLevel.L0
+        if shell_ok:
+            probe_error = None
+        elif not probe_error:
+            probe_error = "adb 已连接但 shell 无响应（adbd exec 异常）"
         return self._result(
             ProbeResult, level, fixed_mac, product_name, eth_mac, wlan_mac,
             storage_type, has_wifi, board_dt, firmware_version,
             features, cpu_part, cpu_implementer, has_fpu, shell_ok=shell_ok,
             mac_source=mac_source, build_info=build_info, eng_config=eng_config,
             eth_operstate=eth_operstate, wlan_operstate=wlan_operstate,
+            error=probe_error,
         )
 
     @staticmethod
@@ -698,8 +724,46 @@ class RealXosProber:
         storage_type, has_wifi, board_dt, firmware_version,
         features=None, cpu_part=None, cpu_implementer=None, has_fpu=False, shell_ok=False,
         mac_source=None, build_info=None, eng_config=None,
-        eth_operstate=None, wlan_operstate=None,
+        eth_operstate=None, wlan_operstate=None, error=None,
     ):
+        extra = {
+            "product_name": product_name,
+            "project_name": product_name,
+            "eth_mac": eth_mac,
+            "wlan_mac": wlan_mac,
+            "eth_operstate": eth_operstate,
+            "wlan_operstate": wlan_operstate,
+            "fixed_mac": fixed_mac,
+            "mac_source": mac_source,
+            "mac_is_local_admin": bool(fixed_mac) and fixed_mac.lower().startswith("fe:"),
+            "shell_ok": shell_ok,
+            "storage_type": storage_type,
+            "has_wifi": has_wifi,
+            "board_dt": board_dt,
+            "firmware_version": firmware_version,
+            # v0.23：芯片/浮点能力，供截图二进制选择（vxosdbg=hard / xosdbg=soft）。
+            "features": features,
+            "cpu_part": cpu_part,
+            "cpu_implementer": cpu_implementer,
+            "has_fpu": has_fpu,
+            # v0.31：工程配置指纹（高精度）。老固件无这两个文件时为 None。
+            "build_info": build_info or None,
+            "eng_config": eng_config or None,
+            "config_product": (eng_config or {}).get("product"),
+            "qm_version": (eng_config or {}).get("qm_version"),
+            "hw_version": (eng_config or {}).get("hw_version"),
+            "platform": (build_info or {}).get("platform"),
+            "built_at": (build_info or {}).get("built_at"),
+            "project_git": (build_info or {}).get("project_git"),
+            "config_sha256": (build_info or {}).get("config_sha256"),
+            "has_lcd": (eng_config or {}).get("has_lcd"),
+            "has_touch": (eng_config or {}).get("has_touch"),
+            "has_ethernet": (eng_config or {}).get("has_ethernet"),
+            "cfg_has_wifi": (eng_config or {}).get("cfg_has_wifi"),
+            "wifi_chip": (eng_config or {}).get("wifi_chip"),
+        }
+        if error:
+            extra["error"] = error
         return ProbeResult(
             level=level,
             mac=fixed_mac,
@@ -708,40 +772,6 @@ class RealXosProber:
             android_version=None,
             build_fingerprint=firmware_version,
             asset_tag=None,
-            extra={
-                "product_name": product_name,
-                "project_name": product_name,
-                "eth_mac": eth_mac,
-                "wlan_mac": wlan_mac,
-                "eth_operstate": eth_operstate,
-                "wlan_operstate": wlan_operstate,
-                "fixed_mac": fixed_mac,
-                "mac_source": mac_source,
-                "mac_is_local_admin": bool(fixed_mac) and fixed_mac.lower().startswith("fe:"),
-                "shell_ok": shell_ok,
-                "storage_type": storage_type,
-                "has_wifi": has_wifi,
-                "board_dt": board_dt,
-                "firmware_version": firmware_version,
-                # v0.23：芯片/浮点能力，供截图二进制选择（vxosdbg=hard / xosdbg=soft）。
-                "features": features,
-                "cpu_part": cpu_part,
-                "cpu_implementer": cpu_implementer,
-                "has_fpu": has_fpu,
-                # v0.31：工程配置指纹（高精度）。老固件无这两个文件时为 None。
-                "build_info": build_info or None,
-                "eng_config": eng_config or None,
-                "config_product": (eng_config or {}).get("product"),
-                "qm_version": (eng_config or {}).get("qm_version"),
-                "hw_version": (eng_config or {}).get("hw_version"),
-                "platform": (build_info or {}).get("platform"),
-                "built_at": (build_info or {}).get("built_at"),
-                "project_git": (build_info or {}).get("project_git"),
-                "config_sha256": (build_info or {}).get("config_sha256"),
-                "has_lcd": (eng_config or {}).get("has_lcd"),
-                "has_touch": (eng_config or {}).get("has_touch"),
-                "has_ethernet": (eng_config or {}).get("has_ethernet"),
-                "cfg_has_wifi": (eng_config or {}).get("cfg_has_wifi"),
-                "wifi_chip": (eng_config or {}).get("wifi_chip"),
-            },
+            error=error,
+            extra=extra,
         )
