@@ -38,10 +38,16 @@ $ cat VERSION
 0.54.28
 
 $ git log -1 --oneline
-（commit 后填写）
+0b8ff65 feat(probe): usr 可手动探测 + last_probe_error 可读失败原因 (0.54.28)
 
 $ git status --short
-（commit 后应干净或仅剩无关未跟踪）
+?? .agent-bridge/evidence/t1202.md
+?? .agent-bridge/evidence/t1222.md
+?? .agent-bridge/evidence/t1231.md
+?? .agent-bridge/evidence/t1282.md
+
+$ git diff --stat HEAD~1..HEAD
+14 files changed, 420 insertions(+), 147 deletions(-)
 ```
 
 Gerrit change：无/不适用
