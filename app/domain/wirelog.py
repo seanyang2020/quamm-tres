@@ -651,6 +651,69 @@ def set_config(session, node_id, config, actor=None):
 
 # ------------------------------------------------------------- 查询
 
+def _config_dict(node) -> dict:
+    cfg = getattr(node, "config_json", None)
+    return dict(cfg) if isinstance(cfg, dict) else {}
+
+
+def _config_http_port(cfg: dict) -> int | None:
+    raw = cfg.get("http_port")
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _console_url_effective(node, cfg: dict | None = None) -> str:
+    """优先客户端上报的 console_url；否则用 advertise_host|ip + http_port 拼接。"""
+    cfg = cfg if cfg is not None else _config_dict(node)
+    reported = str(cfg.get("console_url") or "").strip()
+    if reported:
+        return reported
+    host = str(cfg.get("advertise_host") or "").strip() or (node.ip or "")
+    host = str(host).strip()
+    http_port = _config_http_port(cfg)
+    if not host or http_port is None:
+        return ""
+    return f"http://{host}:{http_port}/"
+
+
+def _node_location(node) -> dict:
+    """节点详情顶层 location（deskserialhub 0.4.55+ 外部视角）。"""
+    cfg = _config_dict(node)
+    tcp_base = cfg.get("tcp_base_port")
+    tcp_count = cfg.get("tcp_port_count")
+    try:
+        tcp_base = int(tcp_base) if tcp_base is not None and tcp_base != "" else None
+    except (TypeError, ValueError):
+        tcp_base = None
+    try:
+        tcp_count = int(tcp_count) if tcp_count is not None and tcp_count != "" else None
+    except (TypeError, ValueError):
+        tcp_count = None
+    platform = cfg.get("platform")
+    if isinstance(platform, str):
+        platform = platform.strip() or None
+    else:
+        platform = None
+    return {
+        "machine_name": node.display_name,
+        "ip": node.ip,
+        "advertise_host": (str(cfg["advertise_host"]).strip()
+                           if cfg.get("advertise_host") else None),
+        "console_url": (str(cfg["console_url"]).strip()
+                        if cfg.get("console_url") else None),
+        "console_url_effective": _console_url_effective(node, cfg),
+        "tcp_base_port": tcp_base,
+        "tcp_port_count": tcp_count,
+        "platform": platform,
+        "reported_at": (node.last_heartbeat_at.isoformat()
+                        if node.last_heartbeat_at else None),
+    }
+
+
 def list_nodes(session):
     from app.domain import comres_apply
     apply_rows = comres_apply.auth_rows_by_node(session)
@@ -702,6 +765,7 @@ def get_node(session, node_id):
         ),
         "caps": public_caps(node),
         "config": node.config_json,
+        "location": _node_location(node),
         "ports": [_port_occupancy_fields(b) | _port_fingerprint_fields(b) | {
             "slot": b.slot, "tty": b.tty_name, "baud": b.baud,
             "endpoint": b.endpoint, "com_name": b.com_name,
@@ -798,6 +862,11 @@ def _node_brief(session, node, auth_map=None, apply_rows=None):
         if (status or "") in ("online", "stale") and hb_age > hb_timeout:
             status = "stale"
 
+    cfg = _config_dict(node)
+    advertise_host = cfg.get("advertise_host")
+    advertise_host = str(advertise_host).strip() if advertise_host else None
+    console_url = cfg.get("console_url")
+    console_url = str(console_url).strip() if console_url else None
     return {
         "node_id": node.node_id, "display_name": node.display_name,
         "model_class": node.model_class, "status": status,
@@ -814,6 +883,11 @@ def _node_brief(session, node, auth_map=None, apply_rows=None):
         "heartbeat_age_s": hb_age,
         "heartbeat_interval_s": hb_interval,
         "heartbeat_timeout_s": hb_timeout,
+        # deskserialhub 0.4.55+：列表列直接渲染用
+        "advertise_host": advertise_host or None,
+        "console_url": console_url or None,
+        "http_port": _config_http_port(cfg),
+        "console_url_effective": _console_url_effective(node, cfg),
     }
 
 

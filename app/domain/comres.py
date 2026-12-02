@@ -125,6 +125,45 @@ def _write_app_version_fields(node: WireLogNode, payload: dict) -> None:
         node.client_app_build = str(payload["app_build"])[:64]
 
 
+# deskserialhub 0.4.55+ 心跳「外部视角」位置字段；缺失跳过，不清空已有值。
+_LOCATION_STR_KEYS = (
+    "advertise_host", "console_url", "machine_name", "platform",
+)
+_LOCATION_INT_KEYS = ("tcp_base_port", "tcp_port_count")
+
+
+def _merge_location_fields(node: WireLogNode, payload: dict | None) -> None:
+    """把客户端上报的位置/接入字段合并进 node.config_json。
+
+    读 payload 顶层；缺失即跳过（不报错、不覆盖已有值）。
+    platform 有值时写入 config_json，供 `_node_platform` 回读。
+    """
+    if not isinstance(payload, dict):
+        return
+    updates: dict = {}
+    for key in _LOCATION_STR_KEYS:
+        raw = payload.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        updates[key] = text
+    for key in _LOCATION_INT_KEYS:
+        raw = payload.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            updates[key] = int(raw)
+        except (TypeError, ValueError):
+            continue
+    if not updates:
+        return
+    cfg = dict(node.config_json or {}) if isinstance(node.config_json, dict) else {}
+    cfg.update(updates)
+    node.config_json = cfg
+
+
 def _node_platform(node: WireLogNode, payload: dict | None) -> str | None:
     """尽力推导节点平台（Windows|Linux|macOS）；未知返回 None → 走 default。"""
     raw = None
@@ -1693,6 +1732,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
         node.caps_json = payload["caps"]
     if isinstance(payload.get("config"), dict):
         node.config_json = {**(node.config_json or {}), **payload["config"]}
+    _merge_location_fields(node, payload)
     _write_app_version_fields(node, payload)
     _persist_heartbeat_interval(node, interval_s)
     node.last_heartbeat_at = now
@@ -1749,6 +1789,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
         node.ip = str(local_ip).strip()
     if isinstance(payload.get("config"), dict):
         node.config_json = {**(node.config_json or {}), **payload["config"]}
+    _merge_location_fields(node, payload)
     _write_app_version_fields(node, payload)
     _persist_heartbeat_interval(node, interval_s)
     node.last_heartbeat_at = now

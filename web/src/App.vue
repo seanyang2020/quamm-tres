@@ -1783,6 +1783,60 @@ function portConsoleUrl(row) {
   const hp = (row && row.node_http_port) || 8787
   return 'http://' + host + ':' + hp + '/'
 }
+
+/** 节点列表「位置」列：advertise_host|ip + :http_port */
+function wlNodeLocationHost(row) {
+  if (!row) return ''
+  return (row.advertise_host || row.ip || '').toString().trim()
+}
+function wlNodeLocationPort(row) {
+  if (!row) return 8780
+  const p = row.http_port
+  if (p == null || p === '') return 8780
+  const n = Number(p)
+  return Number.isFinite(n) ? n : 8780
+}
+function wlNodeLocationText(row) {
+  const host = wlNodeLocationHost(row)
+  if (!host) return '—'
+  return host + ':' + wlNodeLocationPort(row)
+}
+/** 优先 API console_url_effective；否则用 portConsoleUrl 兜底 */
+function wlNodeConsoleUrlEffective(row) {
+  if (!row) return ''
+  const loc = row.location
+  const fromApi = (row.console_url_effective
+    || (loc && loc.console_url_effective)
+    || row.console_url
+    || (loc && loc.console_url)
+    || '').toString().trim()
+  if (fromApi) return fromApi
+  const host = wlNodeLocationHost(row)
+  if (!host) return ''
+  return 'http://' + host + ':' + wlNodeLocationPort(row) + '/'
+}
+function wlDetailLocation() {
+  return (wlDetail.value && wlDetail.value.location) || {}
+}
+function wlDetailLocVal(key) {
+  const loc = wlDetailLocation()
+  const v = loc[key]
+  if (v == null || v === '') return null
+  return v
+}
+function openWlNodeConsole(row) {
+  const url = wlNodeConsoleUrlEffective(row)
+  if (!url) {
+    ElMessage.warning('无可打开的控制台地址')
+    return
+  }
+  window.open(url, '_blank')
+}
+function copyWlConsoleUrl() {
+  const url = wlNodeConsoleUrlEffective(wlDetail.value)
+  if (!url) return
+  copyText(url, '已拷贝控制台地址')
+}
 async function openPortConsole(row) {
   const nodeId = (row && row.node_id) || wlDetailId.value
   if (!nodeId) {
@@ -6573,7 +6627,22 @@ const legendRole = [
                 <span>{{ row.client_app_version || '—' }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="最近心跳" min-width="260">
+            <el-table-column label="位置" width="220">
+              <template #default="{ row }">
+                <el-tooltip :content="wlNodeConsoleUrlEffective(row) || wlNodeLocationText(row)"
+                            placement="top" :disabled="!wlNodeLocationHost(row)">
+                  <span style="display:inline-flex;align-items:center;gap:6px;max-width:100%">
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                      {{ wlNodeLocationText(row) }}
+                    </span>
+                    <a v-if="wlNodeConsoleUrlEffective(row)" href="javascript:;"
+                       class="wl-com-link" style="flex-shrink:0"
+                       @click.stop="openWlNodeConsole(row)">控制台 ↗</a>
+                  </span>
+                </el-tooltip>
+              </template>
+            </el-table-column>
+            <el-table-column label="最近心跳" min-width="220">
               <template #default="{ row }">
                 <span :style="wlHeartbeatTimedOut(row) ? 'color:var(--el-color-danger)' : ''">
                   {{ formatLocal(row.last_heartbeat_at) }}
@@ -6646,8 +6715,58 @@ const legendRole = [
           </el-descriptions>
           <el-alert type="info" :closable="false" show-icon style="margin:12px 0 0"
                     title="节点凭据由客户端自助申请签发；详情可复制 node_token。宿主自行 register/heartbeat。" />
+        </el-card>
 
-          <h3>串口资源</h3>
+        <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
+          <template #header><span>位置与接入</span></template>
+          <el-descriptions :column="2" border size="small">
+            <el-descriptions-item label="机器名">
+              {{ wlDetailLocVal('machine_name') || wlDetail.display_name || '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="内网 IP">
+              {{ wlDetailLocVal('ip') || wlDetail.ip || '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="对外开放地址">
+              <template v-if="wlDetailLocVal('advertise_host')">
+                {{ wlDetailLocVal('advertise_host') }}
+              </template>
+              <span v-else class="comres-muted">客户端未上报</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="控制台地址">
+              <template v-if="wlNodeConsoleUrlEffective(wlDetail)">
+                <a class="wl-com-link" :href="wlNodeConsoleUrlEffective(wlDetail)"
+                   target="_blank" rel="noopener">{{ wlNodeConsoleUrlEffective(wlDetail) }}</a>
+                <el-button size="small" link type="primary" style="margin-left:8px"
+                           @click="copyWlConsoleUrl">复制</el-button>
+              </template>
+              <span v-else class="comres-muted">客户端未上报（需 deskserialhub 0.4.55+）</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="端口段">
+              {{ wlDetailLocVal('tcp_base_port') != null ? wlDetailLocVal('tcp_base_port') : '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="已分配 TCP 口数">
+              {{ wlDetailLocVal('tcp_port_count') != null ? wlDetailLocVal('tcp_port_count') : '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="平台">
+              {{ wlDetailLocVal('platform') || (wlDetail.config && wlDetail.config.platform) || '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="客户端版本">
+              {{ wlDetail.client_app_version || '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="渠道">
+              {{ wlDetail.app_channel || '—' }}
+            </el-descriptions-item>
+            <el-descriptions-item label="最近上报时间">
+              <template v-if="wlDetailLocVal('reported_at') || wlDetail.last_heartbeat_at">
+                {{ formatLocal(wlDetailLocVal('reported_at') || wlDetail.last_heartbeat_at) }}
+              </template>
+              <span v-else>—</span>
+            </el-descriptions-item>
+          </el-descriptions>
+        </el-card>
+
+        <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
+          <h3 style="margin-top:0">串口资源</h3>
           <el-alert v-if="!(wlDetail.ports && wlDetail.ports.length)"
                     type="info" :closable="false" show-icon
                     title="无串口资源" class="comres-muted" style="margin-bottom:8px" />

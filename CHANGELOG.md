@@ -3,6 +3,17 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.33] - 2026-12-02
+
+### COMRes 节点展示客户端上报的位置与接入信息
+- register / heartbeat 合并 deskserialhub 0.4.55+ 位置字段到
+  `wl_node.config_json`：`advertise_host` / `console_url` / `tcp_base_port` /
+  `tcp_port_count` / `machine_name` / `platform`；缺失跳过，不清空已有值。
+- `wirelog.get_node` 新增顶层 `location`（含 `console_url_effective`）；
+  `list_nodes` 行增 `advertise_host` / `console_url` / `http_port`。
+- 前端节点列表新增「位置」列；节点详情新增「位置与接入」卡片。
+- 不改表结构、不改 `/api/comres/console-url` 行为。
+
 ## [0.54.32] - 2026-12-02
 
 ### 客户端自更新：node_token 鉴权 + 包名兼容 elsb（P2）
