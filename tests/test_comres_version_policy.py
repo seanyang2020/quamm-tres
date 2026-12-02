@@ -187,10 +187,11 @@ def test_manifest_endpoint_fields(client, db, admin_cookie):
     r = client.get("/api/update/manifest?channel=prod", cookies=admin_cookie)
     assert r.status_code == 200, r.text
     b = r.json()
-    for k in ("version", "build", "sha256", "size", "url", "notes", "filename", "channel"):
+    for k in ("version", "build", "sha256", "size", "url", "notes", "filename", "channel", "name"):
         assert k in b
     assert b["version"] == "0.4.51"
     assert b["channel"] == "prod"
+    assert b["name"] == "deskserialhub"
     assert b["size"] == 2048
     assert b["sha256"] == "b" * 64
     assert b["url"].endswith("/api/packages/1/download")

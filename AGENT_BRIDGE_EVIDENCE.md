@@ -1,76 +1,62 @@
 ---
-task_id: t1282
+task_id: quamm-res-0.54.32
 ---
 
-# t1282 放开 usr 手动探测 + 探测失败原因（0.54.28）
+# TRES 0.54.32 —— update manifest 支持节点 token + 包名兼容 elsb
 
-本地实现与验证；未 push / tag；未碰 172.16.1.201。
+本地 commit 完成；未 push / 未打 tag / 未碰部署目录与 201。VERSION 0.54.31 → 0.54.32。
 
 ## a. 编译/构建
 
 ```
-$ cd web && npm run build
-vite v5.4.21 building for production...
-✓ built in 4.65s
+$ .venv/bin/python -m pytest tests/ -q --tb=line
+504 passed, 103 warnings in 99.66s
 EXIT:0
-产物：web/dist/assets/index-WyWm61go.js / index-SGBkjqif.css（dist/ 在 .gitignore，构建已刷新本地）
+产物：无前端构建（纯后端）；测试通过
 ```
 
 ## b. 改动文件清单
 
-- `VERSION` → 0.54.28
-- `CHANGELOG.md`
-- `app/domain/probe.py`（ProbeResult.error）
-- `app/domain/prober_real.py`（可读失败原因）
-- `app/domain/catalog.py`（ACL 放开 + last_probe_error 写回）
-- `app/domain/patrol.py`（巡检同步写/清 last_probe_error）
-- `app/domain/capabilities.py`（adb health.error / reach_ok）
-- `app/models.py` / `app/migrations.py`（last_probe_error 列）
-- `app/mcp/server.py`（reprobe 文档）
-- `web/src/App.vue`（canProbeDevice + 失败原因展示）
-- `tests/test_manual_probe_acl_and_error.py`（新建）
-- `AGENT_BRIDGE_EVIDENCE.md` / `AGENT_BRIDGE_PROGRESS.md`
+- `app/web_auth.py` — NodeIdentity / resolve_node_token / require_login_or_node / actor_of
+- `app/api/update_router.py` — cookie|node_token 鉴权；elsb 优先包名；返回 name
+- `app/api/packages_router.py` — download 接受 node_token；actor=`node:<id>`
+- `tests/test_update_manifest_node_token.py` — 新增 5+ 覆盖用例
+- `tests/test_comres_version_policy.py` — manifest 断言补 name
+- `tests/conftest.py` — 测试机型字典（生产 seed 不变）
+- `tests/test_mcp_http.py` — res_apply 补 agent_info
+- `VERSION` / `CHANGELOG.md` — 0.54.32
 
 ## c. 版本/提交证据
 
 ```
 $ cat VERSION
-0.54.28
+0.54.32
 
 $ git log -1 --oneline
-0b8ff65 feat(probe): usr 可手动探测 + last_probe_error 可读失败原因 (0.54.28)
+7f8d403 feat(0.54.32): update manifest 支持节点 token + 包名兼容 elsb
 
 $ git status --short
-?? .agent-bridge/evidence/t1202.md
-?? .agent-bridge/evidence/t1222.md
-?? .agent-bridge/evidence/t1231.md
-?? .agent-bridge/evidence/t1282.md
+（干净）
 
 $ git diff --stat HEAD~1..HEAD
-14 files changed, 420 insertions(+), 147 deletions(-)
-```
+17 files changed, 814 insertions(+), 123 deletions(-)
 
-Gerrit change：无/不适用
+无 Gerrit change（本地仓库，禁止 push）。
+```
 
 ## d. 验证/自测
 
 ```
-$ .venv/bin/python -m pytest tests/test_manual_probe_acl_and_error.py tests/test_pending_probe.py tests/test_prober_l3.py tests/test_device_capabilities_api.py -q
-25 passed in 3.33s
-EXIT:0
+$ .venv/bin/python -m pytest tests/test_update_manifest_node_token.py tests/test_comres_version_policy.py tests/test_packages.py -q
+19 passed
 
-$ .venv/bin/python -m pytest tests/ -q --tb=no
-7 failed, 477 passed, 91 warnings in 91.50s
-EXIT:1（7 条存量失败；与 0.54.27 基线一致，无新增失败）
+$ .venv/bin/python -m pytest tests/ -q --tb=line
+504 passed, 103 warnings
+EXIT:0
 ```
 
-存量失败清单（与基线相同）：
-- `tests/test_apply_flow.py::test_list_products_and_whoami`
-- `tests/test_apply_flow.py::test_product_metadata_completeness_and_stats`
-- `tests/test_mcp_http.py::test_mcp_http_full_flow`
-- `tests/test_mcp_http.py::test_mcp_http_list_products_never_empty`
-- `tests/test_queue.py::test_apply_by_product_type_queues_in_model_queue`
-- `tests/test_registration.py::test_register_20_devices`
-- `tests/test_registration.py::test_probe_unreachable_registers_pending`
+### A/B/C 落点
 
-基线对照：473 passed / 7 failed → 现 477 passed / 7 failed（+4 本版单测）。
+- A 节点 token 鉴权：`app/web_auth.py:47` NodeIdentity；`:149` resolve_node_token；`:187` require_login_or_node；`:205` actor_of
+- B manifest：`app/api/update_router.py:26` `_PACKAGE_NAMES`；`:46` `_find_client_package`；`:61` get_manifest + `require_login_or_node`
+- C download：`app/api/packages_router.py:86` download_package；`:89` require_login_or_node；`:94` actor_of → `node:<id>`

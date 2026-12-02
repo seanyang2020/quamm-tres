@@ -1,8 +1,8 @@
-"""客户端安装包分发 API（t976）。
+"""客户端安装包分发 API（t976 / 0.54.32）。
 
 - GET    /api/packages                 登录可读
 - POST   /api/packages                 仅 admin（multipart）
-- GET    /api/packages/{id}/download   登录即可
+- GET    /api/packages/{id}/download   登录 cookie 或 node_token
 - DELETE /api/packages/{id}            仅 admin
 - PUT    /api/packages/{id}/channel    仅 admin（可选）
 """
@@ -86,11 +86,13 @@ async def upload_package(
 def download_package(
     pkg_id: int,
     session: Session = Depends(get_session),
-    identity=Depends(web_auth.require_login),
+    identity=Depends(web_auth.require_login_or_node),
 ):
     try:
         pkg = pkg_svc.get_package(session, pkg_id)
-        path = pkg_svc.mark_downloaded(session, pkg, actor=identity.email)
+        path = pkg_svc.mark_downloaded(
+            session, pkg, actor=web_auth.actor_of(identity)
+        )
     except DomainError as e:
         _raise_domain(e)
     return FileResponse(

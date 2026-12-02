@@ -7,12 +7,41 @@ from app import models  # noqa: F401
 from app.db import configure, get_session_factory, init_db
 from app.domain.probe import MockProber, set_prober
 from app.domain import devicelock
-from app.models import Credential, Principal
+from app.models import Credential, Principal, ProductType
 from app.seed import seed_admin, seed_product_types, seed_tokens
 from app.security import AuthContext
+from app.utils import utcnow
 
 # 单元测试不跑真实 adb 物理闸门（无设备，避免超时拖慢/卡死）
 devicelock.physical_gate_enabled = False
+
+# v0.17 起生产 seed.PRODUCT_TYPES=[]；测试仍需要稳定的 5 类机型字典。
+_TEST_PRODUCT_TYPES = (
+    ("QM102V", "QM102V", True, True, 1, 5555, "QM102V"),
+    ("QM10XD", "QM10XD", True, False, 2, 5555, "QM10XD"),
+    ("QM108H", "QM108H", False, True, 1, 5555, "QM108H"),
+    ("QM102V-Lite", "QM102V Lite", False, False, 1, 5555, "QM102V-Lite"),
+    ("BES2800BP", "BES2800BP", False, False, 2, 5555, "BES2800BP"),
+)
+
+
+def _seed_test_product_types(session) -> None:
+    for code, name, has_screen, has_led, serial_count, adb_port, pattern in _TEST_PRODUCT_TYPES:
+        if session.get(ProductType, code) is None:
+            session.add(
+                ProductType(
+                    type_code=code,
+                    display_name=name,
+                    has_screen=has_screen,
+                    has_led=has_led,
+                    serial_count=serial_count,
+                    adb_port=adb_port,
+                    enabled=True,
+                    model_pattern=pattern,
+                    created_at=utcnow(),
+                )
+            )
+    session.commit()
 
 
 class Db:
@@ -23,6 +52,7 @@ class Db:
         s = self.factory()
         try:
             seed_product_types(s)
+            _seed_test_product_types(s)
             self.tokens = seed_tokens(s, count=20)
             admin_pair = seed_admin(s)
             if admin_pair is not None:

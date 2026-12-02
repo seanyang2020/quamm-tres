@@ -80,7 +80,10 @@ def test_mcp_http_full_flow(db):
             devices = _call_tool(client, token, "res_list_devices")
             assert any(d["device_id"] == device_id for d in devices)
 
-            apply_r = _call_tool(client, token, "res_apply", {"target": device_id, "purpose": "e2e"})
+            apply_r = _call_tool(
+                client, token, "res_apply",
+                {"target": device_id, "purpose": "e2e", "agent_info": "pytest-agent/1.0"},
+            )
             assert apply_r["state"] == "GRANTED", apply_r
             lease_id = apply_r["lease"]["lease_id"]
             assert apply_r["lease"]["adb_address"] == dev.adb_address

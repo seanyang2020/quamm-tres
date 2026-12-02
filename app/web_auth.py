@@ -7,6 +7,9 @@
 cookie 里只存 credential_id，服务端每次请求复核凭据未吊销 / 未过期（吊销即时生效），
 签名用 HMAC-SHA256，避免伪造。read-only 展示接口用 optional_identity（可匿名），
 管理 / 写操作用 require_login（未登录 401）与 require_admin（user 403）。
+
+0.54.32：节点侧可用 Authorization: Bearer <node_token>（复用 wl_node 哈希校验），
+与 cookie 登录并行；见 optional_node / require_login_or_node。
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_session
+from app.domain.catalog import DomainError
 from app.models import Contact, Credential, Principal
 from app.utils import utcnow
 
@@ -37,6 +41,18 @@ class WebIdentity:
     role: str                 # admin | user
     principal_id: int
     credential_id: int
+
+
+@dataclass
+class NodeIdentity:
+    """Bearer node_token 鉴权成功后的节点身份。"""
+
+    node_id: str
+    display_name: str | None
+
+    @property
+    def actor(self) -> str:
+        return f"node:{self.node_id}"
 
 
 def _secret() -> bytes:
@@ -120,3 +136,74 @@ def require_admin(identity: WebIdentity = Depends(require_login)) -> WebIdentity
     if identity.role != _ROLE_ADMIN:
         raise HTTPException(status_code=403, detail="仅管理员可用")
     return identity
+
+
+def parse_bearer_token(authorization: str | None) -> str | None:
+    """从 Authorization 头取出 Bearer 明文；缺失或非 Bearer → None。"""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization.split(" ", 1)[1].strip()
+    return token or None
+
+
+def resolve_node_token(session: Session, token: str | None):
+    """按 wl_node.node_token_hash 校验节点 token；复用 wirelog._auth_node。
+
+    返回 WireLogNode；token 缺失/无效/退役 → DomainError。
+    """
+    from app.domain import wirelog
+
+    return wirelog._auth_node(session, token)
+
+
+def optional_node(
+    request: Request, session: Session = Depends(get_session)
+) -> NodeIdentity | None:
+    """解析 Authorization: Bearer <node_token>；无头 / 非法 / 退役 → None。"""
+    token = parse_bearer_token(request.headers.get("authorization"))
+    if not token:
+        return None
+    try:
+        node = resolve_node_token(session, token)
+    except DomainError:
+        return None
+    return NodeIdentity(node_id=node.node_id, display_name=node.display_name)
+
+
+def require_node(
+    request: Request, session: Session = Depends(get_session)
+) -> NodeIdentity:
+    """强制 node_token；缺失或非法 → 401。"""
+    token = parse_bearer_token(request.headers.get("authorization"))
+    if not token:
+        raise HTTPException(status_code=401, detail="缺少 Bearer token")
+    try:
+        node = resolve_node_token(session, token)
+    except DomainError as e:
+        raise HTTPException(status_code=401, detail=e.message or "node token 无效")
+    return NodeIdentity(node_id=node.node_id, display_name=node.display_name)
+
+
+def require_login_or_node(
+    request: Request,
+    session: Session = Depends(get_session),
+    identity: WebIdentity | None = Depends(optional_identity),
+) -> WebIdentity | NodeIdentity:
+    """登录 cookie 或 node_token 二者其一；都没有 / token 非法 → 401。"""
+    if identity is not None:
+        return identity
+    token = parse_bearer_token(request.headers.get("authorization"))
+    if not token:
+        raise HTTPException(status_code=401, detail="未登录")
+    try:
+        node = resolve_node_token(session, token)
+    except DomainError as e:
+        raise HTTPException(status_code=401, detail=e.message or "node token 无效")
+    return NodeIdentity(node_id=node.node_id, display_name=node.display_name)
+
+
+def actor_of(identity: WebIdentity | NodeIdentity) -> str:
+    """审计 actor：Web 用户用 email，节点用 node:<node_id>。"""
+    if isinstance(identity, NodeIdentity):
+        return identity.actor
+    return identity.email

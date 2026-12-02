@@ -3,6 +3,19 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.32] - 2026-12-02
+
+### 客户端自更新：node_token 鉴权 + 包名兼容 elsb（P2）
+- `web_auth` 新增 `NodeIdentity` / `require_login_or_node` / `resolve_node_token`：
+  复用 `wirelog._auth_node` 校验 Bearer node_token，与登录 cookie 并行。
+- `GET /api/update/manifest`：cookie 或 node_token 其一即可；包名按
+  `elsb` → `deskserialhub` → `tres-serialhub` 优先匹配（`platform=Windows`）；
+  响应增 `name`；404 文案「该渠道暂无 elsb 安装包」。
+- `GET /api/packages/{id}/download`：同样接受 node_token；节点下载审计 actor
+  记为 `node:<node_id>`。
+- 测试夹具：`tests/conftest.py` 补回 5 类机型字典（生产 `PRODUCT_TYPES=[]` 不变）；
+  `test_mcp_http_full_flow` 补 `agent_info`，全量 pytest 绿。
+
 ## [0.54.31] - 2026-12-02
 
 ### 客户端版本上报 + 版本策略（P1，只提示不阻断）

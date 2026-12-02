@@ -1,32 +1,24 @@
-# t1282 放开 usr 手动探测 + 探测失败原因（0.54.28）— 停住等审
+# quamm-res 0.54.32 —— update manifest 节点 token + 包名兼容 elsb — 停住等审
 
-> task_id: `t1282`  
-> 状态：**实现完成 + 单测/全量验证通过**；已本地 commit；未 push / tag / 部署 201  
-> VERSION：`0.54.28`
+> task_id: `quamm-res-0.54.32`  
+> 状态：**实现完成 + 全量 pytest 504 passed**；已本地 commit；未 push / tag / 部署 201  
+> VERSION：`0.54.32`
 
 ## 做了什么
 
-1. **需求 A**：`device_probe_registered` 去掉注册人归属校验；任意登录用户可探非 retired；批量探测仍 admin。前端 `canProbeDevice` 与 `canEditDevice` 解耦。
-2. **需求 B**：`prober_real` 失败原因进 `ProbeResult.error`；`device.last_probe_error` + 幂等迁移；API/列表/capabilities 可见；Web ElMessage/详情/能力卡展示。
-3. 单测 `tests/test_manual_probe_acl_and_error.py`；全量 477 passed / 7 failed（基线失败未增）。
+1. **A**：`web_auth` 新增可复用节点 token 鉴权（复用 `wirelog._auth_node`），`require_login_or_node` = cookie 或 Bearer 其一。
+2. **B**：`GET /api/update/manifest` 改用上述鉴权；包名 `elsb`→`deskserialhub`→`tres-serialhub`；返回 `name`；404「该渠道暂无 elsb 安装包」。
+3. **C**：`GET /api/packages/{id}/download` 同样放行 node_token；审计 actor=`node:<node_id>`。
+4. 版本 0.54.32；新增 `tests/test_update_manifest_node_token.py`；顺手修测试夹具机型字典 + mcp http `agent_info`，全量绿。
 
 ## 未做 / 待审
 
+- 未改前端 `web/dist`
 - 未 push / tag / 部署 172.16.1.201
-- 等审通过后再决定是否入库远端
+- 上线需重启 `quamm-tres.service`（纯后端）；**不需要**重建 web/dist
 
 ---
 
-# quamm-res 0.54.29 —— 删除节点 WL_DELETE_CONFLICT 修复（f33c46a）
+# t1282 放开 usr 手动探测 + 探测失败原因（0.54.28）— 历史
 
-## 已做
-
-1. `_node_fk_ref_tables` 改为动态发现：遍历 metadata 所有指向 `wl_node.node_id` 的外键表并计数，稳定排序返回非空表名。
-2. `delete_node` 级联补 `power_res_binding`（power_bindings）/`power_res_inventory`（power_inventory）；删除前动态发现兜底预检，非空即抛 `WL_DELETE_CONFLICT` 并列真实表名；IntegrityError 分支保留。
-3. 新增测试 `test_delete_retired_cascades_power_res_tables`、`test_delete_conflict_lists_uncleaned_table_names`；单文件 6 passed。
-4. 全量 pytest：改前基线 7 failed/477 passed，改后 7 failed/479 passed，失败集一致（基线为 7 个既有失败，非任务描述的 1 个）。
-
-## 未做 / 待审
-
-- 未 push / tag / 部署 172.16.1.201
-- 其他删除路径核查：仅 `app/api/wirelog_router.py::delete_node` 一个调用入口；未发现 retire→delete 批量或 MCP delete 工具复用 `delete_node`，无需同步改动。
+> 见 git 历史；本文件顶部为当前任务。
