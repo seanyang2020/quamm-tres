@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     Device,
+    PowerResBinding,
+    PowerResInventory,
     ProductType,
     WireLogAudit,
     WireLogClientApply,
@@ -162,17 +164,23 @@ def retire_node(session, node_id, actor=None):
 
 
 def _node_fk_ref_tables(session, node_id: str) -> list[str]:
-    """列出仍引用该 node_id 的已知外键表（用于删除冲突诊断）。"""
+    """动态发现所有指向 wl_node.node_id 的外键表并计数。
+
+    遍历 metadata 中全部表，凡外键目标为 wl_node.node_id 即 count 一次；
+    返回非空表名列表（稳定排序）。以后新增引用表不会漏。
+    """
     tables: list[str] = []
-    if session.query(WireLogPortBinding).filter_by(node_id=node_id).count():
-        tables.append("wl_port_binding")
-    if session.query(WireLogAudit).filter_by(node_id=node_id).count():
-        tables.append("wl_audit")
-    if session.query(WireLogEnrollment).filter_by(node_id=node_id).count():
-        tables.append("wl_enrollment")
-    if (session.query(WireLogClientApply)
-            .filter_by(issued_node_id=node_id).count()):
-        tables.append("wl_client_apply")
+    meta = WireLogNode.__table__.metadata
+    for table in sorted(meta.tables.values(), key=lambda t: t.name):
+        hit = False
+        for col in table.columns:
+            if any(fk.target_fullname == "wl_node.node_id"
+                   for fk in col.foreign_keys):
+                if session.query(table).filter(col == node_id).count():
+                    hit = True
+                break
+        if hit:
+            tables.append(table.name)
     return tables
 
 
@@ -207,7 +215,22 @@ def delete_node(session, node_id, actor=None):
         "enrollments": session.query(WireLogEnrollment)
                       .filter_by(node_id=node_id).delete(synchronize_session=False),
         "applies": applies_n,
+        "power_bindings": session.query(PowerResBinding)
+                          .filter_by(node_id=node_id)
+                          .delete(synchronize_session=False),
+        "power_inventory": session.query(PowerResInventory)
+                            .filter_by(node_id=node_id)
+                            .delete(synchronize_session=False),
     }
+    # 防漏网：真正删除前用动态发现再算一次仍有引用的表，
+    # 有非空直接报冲突并列出真实表名，不等 IntegrityError 再猜。
+    remaining = _node_fk_ref_tables(session, node_id)
+    if remaining:
+        raise DomainError(
+            "WL_DELETE_CONFLICT",
+            "删除冲突：仍有外键引用，无法硬删节点",
+            {"tables": remaining},
+        )
     try:
         session.delete(node)
         session.commit()

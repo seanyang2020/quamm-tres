@@ -8,6 +8,9 @@ from app import web_auth
 from app.migrations import migrate
 from app.models import (
     Credential,
+    Device,
+    PowerResBinding,
+    PowerResInventory,
     Principal,
     WireLogAudit,
     WireLogClientApply,
@@ -195,5 +198,148 @@ def test_reapply_after_node_delete_reissues(client, db, admin_cookie):
         assert row.issued_node_id == j["node_id"]
         assert row.token_cipher
         assert s.get(WireLogNode, j["node_id"]) is not None
+    finally:
+        s.close()
+
+
+def _seed_power_refs(session, *, node_id="wlpowerdel0001"):
+    """retired 节点 + 全套引用（含 power_res 两表）。"""
+    now = utcnow()
+    plain = "rr_power_delete_token"
+    session.add(WireLogNode(
+        node_id=node_id,
+        display_name="power-del",
+        model_class="pc",
+        node_token_hash=hash_token(plain),
+        token_prefix=plain[:8],
+        token_cipher=encrypt_secret(plain),
+        status="retired",
+        created_at=now,
+        provisioned_at=now,
+    ))
+    session.flush()
+    session.add(WireLogAudit(node_id=node_id, action="retire", actor="t",
+                       result="ok", created_at=now))
+    apply = WireLogClientApply(
+        client_id="cid-power-del",
+        display_name="desk-pw",
+        status="approved",
+        request_count=1,
+        first_seen_at=now, last_seen_at=now,
+        approved_at=now, approved_by="system",
+        issued_node_id=node_id,
+        token_cipher=encrypt_secret(plain),
+        token_prefix=plain[:8],
+    )
+    session.add(apply)
+    session.add(Device(device_id="dev-pw-del", owner="tester", status="idle",
+                       created_at=now))
+    session.flush()
+    session.add(PowerResBinding(
+        node_id=node_id, device_id="dev-pw-del", slot=1,
+        power_dev="pdu-a", channel=1, endpoint="tcp://10.0.0.9:1",
+        created_at=now, updated_at=now,
+    ))
+    session.add(PowerResInventory(
+        node_id=node_id, power_dev="pdu-a", channel=2,
+        updated_at=now,
+    ))
+    session.commit()
+    return node_id, apply.id
+
+
+def test_delete_retired_cascades_power_res_tables(client, db, admin_cookie):
+    s = db.session()
+    try:
+        node_id, apply_id = _seed_power_refs(s)
+    finally:
+        s.close()
+
+    r = client.delete(f"/api/wirelog/nodes/{node_id}", cookies=admin_cookie)
+    assert r.status_code == 200, r.text
+    cascade = r.json()["cascade"]
+    assert cascade["power_bindings"] == 1
+    assert cascade["power_inventory"] == 1
+
+    s = db.session()
+    try:
+        assert s.get(WireLogNode, node_id) is None
+        assert s.query(PowerResBinding).filter_by(node_id=node_id).count() == 0
+        assert s.query(PowerResInventory).filter_by(node_id=node_id).count() == 0
+        row = s.get(WireLogClientApply, apply_id)
+        assert row is not None
+        assert row.issued_node_id is None
+        assert row.token_cipher is None
+    finally:
+        s.close()
+
+
+def test_delete_conflict_lists_uncleaned_table_names(
+        client, db, admin_cookie, monkeypatch):
+    """级联"漏掉"某张外键表时，动态发现应在删除前报 409 并列出真实表名。"""
+    from app.domain import wirelog as wl
+    from app.utils import utcnow as _u
+
+    node_id = "wlconflict00002"
+    s = db.session()
+    try:
+        plain = "rr_conflict_token_x"
+        s.add(wl.WireLogNode(
+            node_id=node_id, display_name="conflict",
+            model_class="pc",
+            node_token_hash=wl.hash_token(plain),
+            token_prefix=plain[:8],
+            status="retired", created_at=_u(),
+        ))
+        s.flush()
+        s.add(Device(device_id="dev-c", owner="tester", status="idle",
+                     created_at=_u()))
+        s.flush()
+        s.add(PowerResBinding(
+            node_id=node_id, device_id="dev-c", slot=2,
+            power_dev="pdu-c", channel=1, endpoint="tcp://10.0.0.9:2",
+            created_at=_u(), updated_at=_u(),
+        ))
+        s.commit()
+    finally:
+        s.close()
+
+    s = db.session()
+    try:
+        # 模拟域代码漏清理 power_res_binding：拦截其 query 的 delete 使其空转
+        from sqlalchemy.orm import Query as _Query, Session as _Session
+        real_query = _Session.query
+
+        class _SkipDelete:
+            """代理 Query：delete() 空转返回 0，其余链式方法保持包裹。"""
+
+            def __init__(self, q):
+                self._q = q
+
+            def delete(self, *a, **k):
+                return 0
+
+            def __getattr__(self, name):
+                val = getattr(self._q, name)
+                if not callable(val):
+                    return val
+                def _chain(*a, **k):
+                    r = val(*a, **k)
+                    return _SkipDelete(r) if isinstance(r, _Query) else r
+                return _chain
+
+        def fake_query(sess, *ent, **kw):
+            q = real_query(sess, *ent, **kw)
+            if ent and ent[0] is PowerResBinding:
+                return _SkipDelete(q)
+            return q
+
+        monkeypatch.setattr(_Session, "query", fake_query)
+        with pytest.raises(wl.DomainError) as ei:
+            wl.delete_node(s, node_id, actor="tester")
+        assert ei.value.code == "WL_DELETE_CONFLICT"
+        assert "power_res_binding" in (ei.value.detail or {}).get("tables", [])
+        s.rollback()
+        assert s.get(wl.WireLogNode, node_id) is not None  # 未被误删
     finally:
         s.close()
