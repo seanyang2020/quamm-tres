@@ -17,6 +17,7 @@ from app.api.router import router as api_router
 from app.api.comres_router import router as comres_router
 from app.api.packages_router import router as packages_router
 from app.api.powerres_router import router as powerres_router
+from app.api.update_router import router as update_router
 from app.api.wirelog_router import router as wirelog_router
 from app.config import settings
 from app.db import SessionLocal, init_db
@@ -51,6 +52,7 @@ app.include_router(api_router)
 app.include_router(wirelog_router, prefix="/api")
 app.include_router(comres_router, prefix="/api")  # COMRes §2.7；旧 /api/wirelog 并存
 app.include_router(packages_router, prefix="/api")  # t976 客户端安装包分发
+app.include_router(update_router, prefix="/api")  # P1 客户端自更新 manifest
 app.include_router(powerres_router, prefix="/api")  # PowerRes 电源资源域
 app.mount("/mcp", mcp_app)
 

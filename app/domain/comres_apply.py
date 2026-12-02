@@ -72,8 +72,22 @@ def _plain_token(row: WireLogClientApply) -> str | None:
     return decrypt_secret(row.token_cipher)
 
 
+def _set_node_app_fields(node, app_version=None, app_channel=None, app_build=None):
+    """P1：把 apply payload 的 app_version/app_channel/app_build 写入节点列。
+
+    字段缺失（None/空）不清空已有值，与 register/heartbeat 上报口径一致。
+    """
+    if app_version:
+        node.client_app_version = str(app_version)[:32]
+    if app_channel:
+        node.client_app_channel = str(app_channel)[:16]
+    if app_build:
+        node.client_app_build = str(app_build)[:64]
+
+
 def _issue_node_and_token(session: Session, row: WireLogClientApply,
-                          actor: str | None) -> str:
+                          actor: str | None, app_version=None,
+                          app_channel=None, app_build=None) -> str:
     """签发或复用节点与 token；返回明文 token。已有 cipher 则不重新生成。"""
     plain = _plain_token(row)
     if plain and row.issued_node_id:
@@ -83,6 +97,7 @@ def _issue_node_and_token(session: Session, row: WireLogClientApply,
                 node.display_name = row.display_name
             if row.model_class:
                 node.model_class = row.model_class
+            _set_node_app_fields(node, app_version, app_channel, app_build)
             return plain
         # 节点已退役：清空后重建
         row.issued_node_id = None
@@ -106,6 +121,7 @@ def _issue_node_and_token(session: Session, row: WireLogClientApply,
                 node.display_name = row.display_name
             if row.model_class:
                 node.model_class = row.model_class
+            _set_node_app_fields(node, app_version, app_channel, app_build)
     else:
         node = None
 
@@ -124,6 +140,7 @@ def _issue_node_and_token(session: Session, row: WireLogClientApply,
             provisioned_at=now,
             created_at=now,
         )
+        _set_node_app_fields(node, app_version, app_channel, app_build)
         session.add(node)
         session.flush()
         row.issued_node_id = node_id
@@ -142,8 +159,10 @@ def _issue_node_and_token(session: Session, row: WireLogClientApply,
 
 
 def _approve_row(session: Session, row: WireLogClientApply,
-                 actor: str | None, note: str | None = None) -> str:
-    plain = _issue_node_and_token(session, row, actor)
+                 actor: str | None, note: str | None = None,
+                 app_version=None, app_channel=None, app_build=None) -> str:
+    plain = _issue_node_and_token(
+        session, row, actor, app_version, app_channel, app_build)
     now = utcnow()
     row.status = "approved"
     row.approved_at = now
@@ -197,6 +216,9 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
     display_name = (payload.get("display_name") or "").strip() or None
     model_class = (payload.get("model_class") or "").strip() or None
     client_version = (payload.get("client_version") or "").strip() or None
+    app_version = (payload.get("app_version") or "").strip() or None
+    app_channel = (payload.get("app_channel") or "").strip() or None
+    app_build = (payload.get("app_build") or "").strip() or None
     auto = get_auto_approve(session)
     now = utcnow()
 
@@ -225,10 +247,14 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
                 node.display_name = display_name
             if model_class:
                 node.model_class = model_class
+            _set_node_app_fields(node, app_version, app_channel, app_build)
         else:
             row.issued_node_id = None
             row.token_cipher = None
-            plain = _approve_row(session, row, actor="system-reissue")
+            plain = _approve_row(
+                session, row, actor="system-reissue",
+                app_version=app_version, app_channel=app_channel, app_build=app_build,
+            )
         session.commit()
         return _approved_payload(row, plain)
 
@@ -242,7 +268,10 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
         row.reject_reason = None
         row.rejected_at = None
         if auto:
-            plain = _approve_row(session, row, actor="system-auto")
+            plain = _approve_row(
+                session, row, actor="system-auto",
+                app_version=app_version, app_channel=app_channel, app_build=app_build,
+            )
             session.commit()
             return _approved_payload(row, plain)
         row.status = "pending"
@@ -253,7 +282,10 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
         _touch(row, source_ip=source_ip, display_name=display_name,
                model_class=model_class, client_version=client_version)
         if auto:
-            plain = _approve_row(session, row, actor="system-auto")
+            plain = _approve_row(
+                session, row, actor="system-auto",
+                app_version=app_version, app_channel=app_channel, app_build=app_build,
+            )
             session.commit()
             return _approved_payload(row, plain)
         session.commit()
@@ -274,7 +306,10 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
     session.add(row)
     session.flush()
     if auto:
-        plain = _approve_row(session, row, actor="system-auto")
+        plain = _approve_row(
+            session, row, actor="system-auto",
+            app_version=app_version, app_channel=app_channel, app_build=app_build,
+        )
         session.commit()
         return _approved_payload(row, plain)
     session.commit()

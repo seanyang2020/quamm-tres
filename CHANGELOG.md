@@ -3,6 +3,26 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.31] - 2026-12-02
+
+### 客户端版本上报 + 版本策略（P1，只提示不阻断）
+- `wl_node` 迁移幂等新增四列：`client_app_version` / `client_app_channel` /
+  `client_app_build` / `version_too_old`（默认 0，列表可筛选）。
+- register / heartbeat / apply 从 payload 读 `app_version` / `app_channel` / `app_build`
+  写入节点列（字段缺失不清空已有值）；`client_version` 语义保持不变。
+- 版本策略存 `Setting.comres_version_policy`（JSON），结构
+  `default / platforms / nodes`，优先级 节点 > platform > default；
+  `GET/PUT /api/comres/version-policy`（PUT 仅 admin，字段级校验，非法 400 + 字段名，
+  成功写 `comres_version_policy_update` 审计）；PUT `{}` / `{"default": null}` 清空恢复不限制。
+- 判定 `resolve_version_policy`：命中低于阈值时 register/heartbeat 响应体回
+  `version_policy`（含 package 摘要），节点 `version_too_old=1` + 审计
+  `comres_node_version_too_old`；合规清 0（`comres_node_version_recovered`）。
+  缺失 / 非法 app_version → 放行不弹窗，仅 WARNING。
+- 新增 `GET /api/update/manifest?channel=prod|beta`（对齐 deskserialhub UpdateClient），
+  P1 使用 `require_login`；P2 计划改 node_token 匿名鉴权。
+- 节点列表/详情返回 `client_app_version` / `app_channel` / `app_build` / `version_too_old`；
+  前端节点视图新增「客户端版本」列 + 待升级标签，COMRes 设置新增「客户端版本策略」卡片。
+
 ## [0.54.30] - 2026-12-02
 
 ### COMRes 交互收口

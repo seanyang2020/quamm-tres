@@ -265,6 +265,31 @@ def put_apply_settings(payload: dict = Body(...),
     return {"auto_approve": comres_apply.set_auto_approve(session, enabled)}
 
 
+# ---------------- 客户端版本策略（P1，0.54.31） ----------------
+
+@router.get("/version-policy")
+def get_version_policy(session: Session = Depends(get_session),
+                       _id=Depends(web_auth.require_login)):
+    """当前策略 + 生效后的默认阈值（未命中 nodes/platforms 覆盖时）。"""
+    policy = comres.get_version_policy(session)
+    default = policy.get("default") if isinstance(policy, dict) else None
+    return {
+        "policy": policy,
+        "effective": dict(default) if isinstance(default, dict) else {},
+    }
+
+
+@router.put("/version-policy")
+def put_version_policy(payload: dict = Body(...),
+                       session: Session = Depends(get_session),
+                       identity=Depends(web_auth.require_admin)):
+    """保存/清空客户端版本策略（admin）。非法字段 → 400 + 明确字段名。"""
+    return _domain_http(
+        comres.set_version_policy, session, payload,
+        actor=getattr(identity, "email", None) or "admin",
+    )
+
+
 # ---------------- 维护：审计 / 清理无效资源（t942） ----------------
 
 @router.get("/maintenance/audit")

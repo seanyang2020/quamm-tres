@@ -614,6 +614,14 @@ class WireLogNode(Base):
     )  # enrolled | online | stale | offline | dormant | retired
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sw_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # P1（0.54.31）：客户端应用版本上报（deskserialhub），供版本策略判定。
+    # app_channel=prod|beta；version_too_old 由 resolve_version_policy 落库（列表可筛选）。
+    client_app_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    client_app_channel: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    client_app_build: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version_too_old: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     caps_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     config_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)

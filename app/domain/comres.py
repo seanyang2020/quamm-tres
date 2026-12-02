@@ -13,18 +13,21 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import re
 import socket
+from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.constants import DeviceStatus, HealthLevel, RegisterChannel
+from app.domain import audit as audit_log
 from app.domain.catalog import DomainError
 from app.domain import wirelog
 from app.domain.identity import is_usable_mac, mac_match_key
-from app.models import Device, WireLogNode, WireLogPortBinding
+from app.models import Device, Setting, WireLogNode, WireLogPortBinding, WlPackage
 
 # 兼容旧 import：tests / wirelog 曾从本模块取 _mac_match_key
 _mac_match_key = mac_match_key
@@ -46,6 +49,318 @@ NODE_STALE_S = 2 * HEARTBEAT_INTERVAL_S
 _INACTIVE_HEALTH = frozenset({"offline", "stale", "superseded"})
 
 _ENDPOINT_RE = re.compile(r"^tcp://.+", re.IGNORECASE)
+
+_LOG = logging.getLogger("app.domain.comres")
+
+# ----------------------------------------------------------------
+# P1（0.54.31）：客户端应用版本上报 + 版本策略（不阻断，仅提示）
+# ----------------------------------------------------------------
+# 策略存 Setting 单键 JSON；结构：
+#   {"default": {...}, "platforms": {"Windows": {...}}, "nodes": {"<node_id>": {...}}}
+# 优先级：节点 > platform > default。
+SETTING_VERSION_POLICY = "comres_version_policy"
+_POLICY_CHANNELS = frozenset({"prod", "beta"})
+_POLICY_PACKAGE_NAME = "deskserialhub"
+
+# 客户端应用版本：SemVer X.Y.Z[-prerelease][+build]。
+# 0.4.50-beta.1 是合法 SemVer 且低于 0.4.50（prerelease < 正式版）。
+_SEMVER_RE = re.compile(
+    r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
+)
+
+
+@dataclass(frozen=True)
+class _ClientSemVer:
+    major: int
+    minor: int
+    patch: int
+    prerelease: tuple = ()  # 正式版为空 tuple（最高）；prerelease 各段归一化为可比元素
+
+
+def _semver_pre_part(part: str):
+    """SemVer prerelease 段：数字 < 字母；数字按数值、字母按字典序比较。"""
+    return (0, int(part)) if part.isdigit() else (1, part)
+
+
+def parse_client_semver(value: str | None) -> _ClientSemVer | None:
+    """解析客户端应用版本；非法（纯垃圾串）返回 None。"""
+    if not isinstance(value, str):
+        return None
+    m = _SEMVER_RE.match(value.strip())
+    if not m:
+        return None
+    pre = m.group(4)
+    prerelease = tuple(_semver_pre_part(p) for p in pre.split(".")) if pre else ()
+    return _ClientSemVer(
+        major=int(m.group(1)),
+        minor=int(m.group(2)),
+        patch=int(m.group(3)),
+        prerelease=prerelease,
+    )
+
+
+def _semver_lt(a: _ClientSemVer, b: _ClientSemVer) -> bool:
+    core = (a.major, a.minor, a.patch)
+    other = (b.major, b.minor, b.patch)
+    if core != other:
+        return core < other
+    if not a.prerelease and not b.prerelease:
+        return False
+    if not a.prerelease:
+        return False  # 正式版 >= 任何 prerelease
+    if not b.prerelease:
+        return True   # prerelease < 正式版
+    return a.prerelease < b.prerelease
+
+
+def _write_app_version_fields(node: WireLogNode, payload: dict) -> None:
+    """把 app_version / app_channel / app_build 写入节点列；缺失不清空已有值。"""
+    if not isinstance(payload, dict):
+        return
+    if payload.get("app_version"):
+        node.client_app_version = str(payload["app_version"])[:32]
+    if payload.get("app_channel"):
+        node.client_app_channel = str(payload["app_channel"])[:16]
+    if payload.get("app_build"):
+        node.client_app_build = str(payload["app_build"])[:64]
+
+
+def _node_platform(node: WireLogNode, payload: dict | None) -> str | None:
+    """尽力推导节点平台（Windows|Linux|macOS）；未知返回 None → 走 default。"""
+    raw = None
+    if isinstance(payload, dict):
+        raw = payload.get("platform")
+    if not raw and isinstance(node.config_json, dict):
+        raw = node.config_json.get("platform")
+    if not raw and isinstance(node.caps_json, dict):
+        raw = node.caps_json.get("platform")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    r = raw.strip().lower()
+    if r.startswith("win"):
+        return "Windows"
+    if r.startswith("linux"):
+        return "Linux"
+    if r in ("darwin", "mac", "macos"):
+        return "macOS"
+    return None
+
+
+def get_version_policy(session: Session) -> dict:
+    """读 comres_version_policy（JSON）。空 / 非法 / 无配置 → {}。"""
+    row = session.get(Setting, SETTING_VERSION_POLICY)
+    if row is None or not row.value or not row.value.strip():
+        return {}
+    try:
+        data = json.loads(row.value)
+    except (ValueError, TypeError):
+        _LOG.warning("comres_version_policy 存储值非法 JSON，按空策略处理")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def validate_version_policy(policy: dict | None) -> tuple[dict, str | None]:
+    """校验并规范化策略；返回 (normalized, None) 或 ({}, 错误说明)。"""
+    if policy is None:
+        return {}, None
+    if not isinstance(policy, dict):
+        return {}, "策略顶层必须是 JSON 对象"
+    if not policy or policy.get("default") is None:
+        # 清空：{} 或 {"default": null} → 恢复不限制
+        return {}, None
+
+    def _check_block(block, path):
+        if not isinstance(block, dict):
+            return None, f"{path} 必须是对象"
+        if "min_version" not in block or not isinstance(block["min_version"], str) \
+                or parse_client_semver(block["min_version"]) is None:
+            return None, f"{path}.min_version 不是合法 SemVer"
+        out = {"min_version": block["min_version"].strip()}
+        if "enforce" in block:
+            if not isinstance(block["enforce"], bool):
+                return None, f"{path}.enforce 必须是布尔值"
+            out["enforce"] = block["enforce"]
+        else:
+            out["enforce"] = False
+        if "channel" in block:
+            ch = block["channel"]
+            if not isinstance(ch, str) or ch.strip().lower() not in _POLICY_CHANNELS:
+                return None, f"{path}.channel 只能是 prod|beta"
+            out["channel"] = ch.strip().lower()
+        else:
+            out["channel"] = "prod"
+        if "package_id" in block:
+            pid = block["package_id"]
+            if isinstance(pid, bool) or not isinstance(pid, int):
+                return None, f"{path}.package_id 必须是整数"
+            out["package_id"] = pid
+        if block.get("message") is not None:
+            out["message"] = str(block["message"])
+        return out, None
+
+    norm: dict = {}
+    if "default" in policy and policy["default"] is not None:
+        block, err = _check_block(policy["default"], "default")
+        if err:
+            return {}, err
+        norm["default"] = block
+    if "platforms" in policy:
+        if not isinstance(policy["platforms"], dict):
+            return {}, "platforms 必须是对象"
+        norm["platforms"] = {}
+        for k, v in policy["platforms"].items():
+            block, err = _check_block(v, f"platforms.{k}")
+            if err:
+                return {}, err
+            norm["platforms"][k] = block
+    if "nodes" in policy:
+        if not isinstance(policy["nodes"], dict):
+            return {}, "nodes 必须是对象"
+        norm["nodes"] = {}
+        for k, v in policy["nodes"].items():
+            block, err = _check_block(v, f"nodes.{k}")
+            if err:
+                return {}, err
+            norm["nodes"][k] = block
+    return norm, None
+
+
+def set_version_policy(session: Session, policy: dict | None, actor: str) -> dict:
+    """校验后写 comres_version_policy，并审计操作者与前后值。非法抛 DomainError。"""
+    norm, err = validate_version_policy(policy)
+    if err:
+        raise DomainError("COMRES_BAD_VERSION_POLICY", err)
+    before = get_version_policy(session)
+    stored = json.dumps(norm, ensure_ascii=False, sort_keys=True) if norm else None
+    row = session.get(Setting, SETTING_VERSION_POLICY)
+    now = utcnow()
+    if row is None:
+        if stored is not None:
+            session.add(Setting(key=SETTING_VERSION_POLICY, value=stored, updated_at=now))
+    elif stored is None:
+        session.delete(row)
+    else:
+        row.value = stored
+        row.updated_at = now
+    audit_log.record(
+        session,
+        actor=actor,
+        action="comres_version_policy_update",
+        detail={"before": before, "after": norm},
+    )
+    session.commit()
+    return {"policy": norm}
+
+
+def _package_brief(pkg: WlPackage | None) -> dict | None:
+    if pkg is None:
+        return None
+    return {
+        "id": pkg.id,
+        "name": pkg.name,
+        "version": pkg.version,
+        "size": int(pkg.size_bytes or 0),
+        "sha256": pkg.sha256,
+        "download_url": f"/api/packages/{pkg.id}/download",
+    }
+
+
+def _resolve_policy_package(
+    session: Session, node: WireLogNode, payload: dict, block: dict
+) -> dict | None:
+    """按策略 package_id，或 name+platform+channel 匹配最新包。"""
+    if block.get("package_id"):
+        pkg = session.get(WlPackage, int(block["package_id"]))
+        return _package_brief(pkg)
+    channel = str(block.get("channel") or "prod")
+    platform = _node_platform(node, payload)
+    q = session.query(WlPackage).filter_by(name=_POLICY_PACKAGE_NAME, channel=channel)
+    if platform:
+        q = q.filter_by(platform=platform)
+    pkg = q.order_by(WlPackage.id.desc()).first()
+    if pkg is None and platform:
+        pkg = (
+            session.query(WlPackage)
+            .filter_by(name=_POLICY_PACKAGE_NAME, channel=channel)
+            .order_by(WlPackage.id.desc())
+            .first()
+        )
+    return _package_brief(pkg)
+
+
+def resolve_version_policy(
+    session: Session, node: WireLogNode, payload: dict | None
+) -> dict | None:
+    """解析版本策略；返回 None（不参与/合规）或 version_policy dict。
+
+    命中「低于阈值」时把节点 version_too_old 置 1 并写审计；合规时清 0
+    （若此前为 1，写 recovered 审计）。缺失/非法 app_version → 放行（None）。
+    """
+    policy = get_version_policy(session)
+    if not policy:
+        return None
+
+    app_version = None
+    if isinstance(payload, dict):
+        app_version = str(payload.get("app_version") or "").strip() or None
+    if not app_version:
+        app_version = node.client_app_version or None
+    parsed = parse_client_semver(app_version)
+    if parsed is None:
+        _LOG.warning(
+            "节点 %s 未上报合法 app_version（%r），版本策略放行",
+            node.node_id, app_version,
+        )
+        return None
+
+    block = None
+    matched = "default"
+    nodes_map = policy.get("nodes") if isinstance(policy.get("nodes"), dict) else {}
+    if node.node_id in nodes_map:
+        block = nodes_map[node.node_id]
+        matched = f"node:{node.node_id}"
+    if block is None:
+        platforms_map = (
+            policy.get("platforms") if isinstance(policy.get("platforms"), dict) else {}
+        )
+        platform = _node_platform(node, payload)
+        if platform and platform in platforms_map:
+            block = platforms_map[platform]
+            matched = f"platform:{platform}"
+    if block is None:
+        block = policy.get("default")
+    if not isinstance(block, dict) or not block.get("min_version"):
+        return None
+
+    min_parsed = parse_client_semver(str(block["min_version"]))
+    if min_parsed is None:
+        return None
+
+    too_old = _semver_lt(parsed, min_parsed)
+    was_old = bool(getattr(node, "version_too_old", 0))
+    node.version_too_old = 1 if too_old else 0
+    detail = {
+        "app_version": app_version,
+        "min_version": str(block["min_version"]),
+        "matched": matched,
+    }
+    if too_old and not was_old:
+        _audit(session, node.node_id, "comres_node_version_too_old",
+               actor="system", result="warn", detail=detail)
+    elif not too_old and was_old:
+        _audit(session, node.node_id, "comres_node_version_recovered",
+               actor="system", result="ok", detail=detail)
+    if not too_old:
+        return None
+
+    return {
+        "min_version": str(block["min_version"]),
+        "enforce": bool(block.get("enforce", False)),
+        "matched": matched,
+        "reason": f"{app_version} < {block['min_version']}",
+        "message": block.get("message"),
+        "package": _resolve_policy_package(session, node, payload, block),
+    }
 
 
 def _audit(session, node_id, action, actor=None, result="ok", detail=None):
@@ -1378,6 +1693,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
         node.caps_json = payload["caps"]
     if isinstance(payload.get("config"), dict):
         node.config_json = {**(node.config_json or {}), **payload["config"]}
+    _write_app_version_fields(node, payload)
     _persist_heartbeat_interval(node, interval_s)
     node.last_heartbeat_at = now
     node.status = "online"
@@ -1402,16 +1718,20 @@ def register(session: Session, token: str, payload: dict) -> dict:
     if ports_in:
         _mark_absent_ports_offline(session, node.node_id, real_bindings)
 
+    version_policy = resolve_version_policy(session, node, payload)
     _audit(session, node.node_id, "comres_register", actor=node.ip,
            detail={"ports": len(real_bindings), "matches": matches,
                    "heartbeat_interval_s": interval_s})
     session.commit()
-    return {
+    resp = {
         "ok": True,
         "node_id": node.node_id,
         "heartbeat_interval_s": interval_s,
         "ports": _ports_response(touched),
     }
+    if version_policy is not None:
+        resp["version_policy"] = version_policy
+    return resp
 
 
 def heartbeat(session: Session, token: str, payload: dict) -> dict:
@@ -1429,6 +1749,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
         node.ip = str(local_ip).strip()
     if isinstance(payload.get("config"), dict):
         node.config_json = {**(node.config_json or {}), **payload["config"]}
+    _write_app_version_fields(node, payload)
     _persist_heartbeat_interval(node, interval_s)
     node.last_heartbeat_at = now
     node.status = "online"
@@ -1452,13 +1773,17 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
         touched = (session.query(WireLogPortBinding)
                    .filter_by(node_id=node.node_id).all())
 
+    version_policy = resolve_version_policy(session, node, payload)
     session.commit()
-    return {
+    resp = {
         "ok": True,
         "node_id": node.node_id,
         "heartbeat_interval_s": interval_s,
         "ports": _ports_response(touched),
     }
+    if version_policy is not None:
+        resp["version_policy"] = version_policy
+    return resp
 
 
 def unregister(session: Session, token: str, payload: dict) -> dict:

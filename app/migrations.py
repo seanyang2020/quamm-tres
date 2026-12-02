@@ -163,6 +163,11 @@ _WL_PROBE_STREAK_COLUMNS = {
 # wl_node：管理面可复制 node_token（Fernet 密文，t942）
 _WL_NODE_COLUMNS = {
     "token_cipher": "TEXT",
+    # P1（0.54.31）：客户端应用版本上报 + 版本策略判定结果
+    "client_app_version": "VARCHAR(32)",
+    "client_app_channel": "VARCHAR(16)",
+    "client_app_build": "VARCHAR(64)",
+    "version_too_old": "INTEGER NOT NULL DEFAULT 0",
 }
 
 # wl_client_apply：区分自助申请 / enroll 预置 token（t966）

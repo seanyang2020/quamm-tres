@@ -1322,6 +1322,7 @@ function loadComresForCurrentTab() {
   if (comresTab.value === 'settings') {
     loadPackages()
     loadComresAuthSummary()
+    loadVersionPolicy()
   } else if (comresTab.value === 'pool') {
     loadComresResources()
   } else if (comresTab.value === 'bundles') {
@@ -1621,6 +1622,17 @@ const comresAuthLastApprovedAt = ref(null)
 const comresAutoApprove = ref(true)
 const comresAuthFilter = ref('all') // all | pending | approved | rejected | revoked
 const comresAuthBusyId = ref(null)
+
+// 客户端版本策略（P1，0.54.31）
+const versionPolicy = ref(null)      // 后端返回的策略对象（含 default/platforms/nodes）
+const versionPolicyLoading = ref(false)
+const versionPolicyBusy = ref(false)
+const versionPolicyForm = reactive({
+  min_version: '',
+  enforce: false,
+  channel: 'prod',
+  message: '',
+})
 
 // 客户端安装包（t976）
 const packages = ref([])
@@ -2313,6 +2325,78 @@ async function toggleComresAutoApprove(val) {
   } catch (e) {
     comresAutoApprove.value = !val
     ElMessage.error(String(e.message || e))
+  }
+}
+
+async function loadVersionPolicy() {
+  versionPolicyLoading.value = true
+  try {
+    const r = await api('/api/comres/version-policy')
+    const p = r && r.policy
+    versionPolicy.value = (p && typeof p === 'object') ? p : {}
+    const d = p && p.default
+    if (d && typeof d === 'object') {
+      versionPolicyForm.min_version = d.min_version || ''
+      versionPolicyForm.enforce = !!d.enforce
+      versionPolicyForm.channel = d.channel || 'prod'
+      versionPolicyForm.message = d.message || ''
+    }
+  } catch (e) {
+    versionPolicy.value = null
+    versionPolicyLoading.value = false
+    return
+  }
+  versionPolicyLoading.value = false
+}
+
+async function saveVersionPolicy() {
+  const mv = String(versionPolicyForm.min_version || '').trim()
+  if (!mv) {
+    ElMessage.warning('min_version 不能为空')
+    return
+  }
+  versionPolicyBusy.value = true
+  try {
+    const body = {
+      default: {
+        min_version: mv,
+        enforce: !!versionPolicyForm.enforce,
+        channel: versionPolicyForm.channel || 'prod',
+      },
+    }
+    if (String(versionPolicyForm.message || '').trim()) {
+      body.default.message = String(versionPolicyForm.message).trim()
+    }
+    const r = await api('/api/comres/version-policy', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    versionPolicy.value = (r && r.policy) ? r.policy : body
+    ElMessage.success('已保存客户端版本策略')
+  } catch (e) {
+    ElMessage.error(String(e.message || e))
+  } finally {
+    versionPolicyBusy.value = false
+  }
+}
+
+async function clearVersionPolicy() {
+  versionPolicyBusy.value = true
+  try {
+    await api('/api/comres/version-policy', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    versionPolicy.value = {}
+    versionPolicyForm.min_version = ''
+    versionPolicyForm.enforce = false
+    versionPolicyForm.channel = 'prod'
+    versionPolicyForm.message = ''
+    ElMessage.success('已清空版本策略（恢复不限制）')
+  } catch (e) {
+    ElMessage.error(String(e.message || e))
+  } finally {
+    versionPolicyBusy.value = false
   }
 }
 
@@ -6483,6 +6567,12 @@ const legendRole = [
             </el-table-column>
             <el-table-column prop="model_class" label="机型" width="110" />
             <el-table-column prop="sw_version" label="版本" width="90" />
+            <el-table-column label="客户端版本" width="170">
+              <template #default="{ row }">
+                <el-tag v-if="row.version_too_old" type="danger" size="small" style="margin-right:6px">待升级</el-tag>
+                <span>{{ row.client_app_version || '—' }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="最近心跳" min-width="260">
               <template #default="{ row }">
                 <span :style="wlHeartbeatTimedOut(row) ? 'color:var(--el-color-danger)' : ''">
@@ -6941,6 +7031,45 @@ const legendRole = [
               <el-button size="small" type="warning" plain :loading="comresPruneBusy"
                          @click="runComresPrune">清理无效资源</el-button>
             </div>
+          </el-card>
+
+          <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
+            <template #header>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <span>客户端版本策略</span>
+                <el-button size="small" :loading="versionPolicyLoading" @click="loadVersionPolicy">刷新</el-button>
+              </div>
+            </template>
+            <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px"
+                      title="低于 min_version 的 deskserialhub 客户端会收到升级提示（不阻断注册/共享）；节点级与平台级覆盖需通过接口配置" />
+            <template v-if="me.role === 'admin'">
+              <div class="pkg-upload-grid" style="margin-bottom:12px">
+                <div>
+                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">min_version</div>
+                  <el-input v-model="versionPolicyForm.min_version" size="small" placeholder="0.4.51" />
+                </div>
+                <div>
+                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">enforce（强制提示）</div>
+                  <el-switch v-model="versionPolicyForm.enforce" />
+                </div>
+                <div>
+                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">渠道</div>
+                  <el-select v-model="versionPolicyForm.channel" size="small" style="width:100%">
+                    <el-option label="prod" value="prod" />
+                    <el-option label="beta" value="beta" />
+                  </el-select>
+                </div>
+                <div>
+                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">备注 message</div>
+                  <el-input v-model="versionPolicyForm.message" size="small" placeholder="可选" />
+                </div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <el-button size="small" type="primary" plain :loading="versionPolicyBusy" @click="saveVersionPolicy">保存</el-button>
+                <el-button size="small" type="danger" plain :loading="versionPolicyBusy" @click="clearVersionPolicy">清空（不限制）</el-button>
+              </div>
+            </template>
+            <el-alert v-else type="info" :closable="false" show-icon title="仅管理员可修改版本策略" />
           </el-card>
 
           <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
