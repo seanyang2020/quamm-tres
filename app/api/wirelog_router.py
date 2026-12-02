@@ -223,6 +223,13 @@ def delete_node(node_id: str, session: Session = Depends(get_session),
                 identity=Depends(web_auth.require_admin)):
     return _domain_http(wirelog.delete_node, session, node_id, identity.email)
 
+
+@router.post("/nodes/{node_id}/purge")
+def post_purge_node(node_id: str, session: Session = Depends(get_session),
+                    identity=Depends(web_auth.require_admin)):
+    """一键「退役并删除」：未 retired 先补 retire，再级联硬删（仅 admin）。"""
+    return _domain_http(wirelog.purge_node, session, node_id, identity.email)
+
 # ---------------- 浏览器串口 shell（WebSocket ↔ serialhub raw TCP，v0.29.3）
 
 SHELL_CONNECT_TIMEOUT_S = 5.0

@@ -3,6 +3,17 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.30] - 2026-12-02
+
+### COMRes 交互收口
+- 一键「退役并删除」：后端 `wirelog.purge_node`（未 retired 先补 retire 审计再级联硬删）
+  + `POST /api/wirelog/nodes/{id}/purge`（仅 admin）；前端 admin 行操作由「退役」改为
+  「退役并删除」，非 admin 仍为「退役」；retired 行保持「删除」。
+- 隐藏「设备资源包」子页签：`SHOW_COMRES_BUNDLES = false` 开关控制，接口与页面代码保留，
+  改开关即可恢复。
+- 节点视图：去掉整行点击开详情，改为名称列链接 + 独立「详情」列；详情模式下点空白
+  垫层或按 Esc 返回列表（el-dialog/el-message-box 打开时跳过）。
+
 ## [0.54.28] - 2026-12-01
 
 ### 功能：放开 usr 手动探测 + 探测失败原因可读

@@ -62,10 +62,13 @@ const schedulingTab = ref('leases')
 const ctrlresCard = ref('comres')
 /** COMRes 子页签：nodes | pool | settings；默认节点视图 */
 const comresTab = ref('nodes')
+// 0.54.30 起默认隐藏「设备资源包」子页签；接口 /api/comres/bundles 与页面代码
+// 均保留，把开关改回 true 即可恢复。
+const SHOW_COMRES_BUNDLES = false
 const COMRES_TABS = [
   { key: 'nodes', label: '节点视图' },
   { key: 'pool', label: '资源池视图' },
-  { key: 'bundles', label: '设备资源包' },
+  ...(SHOW_COMRES_BUNDLES ? [{ key: 'bundles', label: '设备资源包' }] : []),
   { key: 'settings', label: '设置' },
 ]
 
@@ -2405,6 +2408,24 @@ async function openWlDetail(nodeId) {
 
 function closeWlDetail() { wlDetail.value = null; wlDetailId.value = null; wlDetailError.value = '' }
 
+// 0.54.30：节点详情打开期间支持 Esc 返回列表；el-dialog / el-message-box 打开时跳过
+function wlDetailEscHandler(e) {
+  if (e.key !== 'Escape') return
+  const overlays = document.querySelectorAll('.el-overlay')
+  for (const ov of overlays) {
+    if (ov.offsetParent !== null &&
+        (ov.querySelector('.el-dialog') || ov.querySelector('.el-message-box'))) {
+      return
+    }
+  }
+  closeWlDetail()
+}
+watch(wlDetail, (v) => {
+  if (v) document.addEventListener('keydown', wlDetailEscHandler)
+  else document.removeEventListener('keydown', wlDetailEscHandler)
+})
+onUnmounted(() => document.removeEventListener('keydown', wlDetailEscHandler))
+
 // ---------------- PowerRes（电源通道绑定到被测设备） ----------------
 const prNodeId = ref('')
 const prNodes = ref([]) // overview：仅有 power 资源或绑定的节点
@@ -4538,6 +4559,25 @@ async function wlRetire(node) {
   }
 }
 
+async function wlPurge(node) {
+  if (!me.value || me.value.role !== 'admin') {
+    ElMessage.error('仅管理员可用')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定退役并删除日志机「${node.display_name}」？将级联清理绑定/审计/申请引用，不可恢复。`,
+      '退役并删除确认', { type: 'warning', confirmButtonText: '退役并删除' })
+    await api('/api/wirelog/nodes/' + node.node_id + '/purge', { method: 'POST' })
+    ElMessage.success('已退役并删除')
+    if (wlDetailId.value === node.node_id) closeWlDetail()
+    loadWlNodes()
+  } catch (e) {
+    if (e === 'cancel' || e?.message === 'cancel') return
+    ElMessage.error(String(e.message || e))
+  }
+}
+
 async function wlDelete(node) {
   if (!me.value || me.value.role !== 'admin') {
     ElMessage.error('仅管理员可用')
@@ -6392,10 +6432,16 @@ const legendRole = [
             </div>
           </template>
           <el-table :data="wlNodes" stripe
-                    :row-class-name="wlNodeRowClass"
-                    @row-click="r => openWlDetail(r.node_id)">
+                    :row-class-name="wlNodeRowClass">
             <el-table-column prop="node_id" label="node_id" min-width="180" />
-            <el-table-column prop="display_name" label="名称" min-width="140" />
+            <el-table-column prop="display_name" label="名称" min-width="140">
+              <template #default="{ row }">
+                <el-link type="primary" :underline="false"
+                         @click.stop="openWlDetail(row.node_id)">
+                  {{ row.display_name }}
+                </el-link>
+              </template>
+            </el-table-column>
             <el-table-column prop="ip" label="IP" min-width="130" />
             <el-table-column label="授权" width="140">
               <template #default="{ row }">
@@ -6446,9 +6492,18 @@ const legendRole = [
                 <el-tag v-if="wlHeartbeatTimedOut(row)" size="small" type="danger" style="margin-left:6px">超时</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="150" fixed="right">
+            <el-table-column label="详情" width="70" fixed="right">
               <template #default="{ row }">
-                <el-button v-if="row.status !== 'retired'" size="small"
+                <el-button size="small" link type="primary"
+                           @click.stop="openWlDetail(row.node_id)">详情</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="210" fixed="right">
+              <template #default="{ row }">
+                <el-button v-if="row.status !== 'retired' && me.role === 'admin'" size="small"
+                           type="warning" plain
+                           @click.stop="wlPurge(row)">退役并删除</el-button>
+                <el-button v-if="row.status !== 'retired' && me.role !== 'admin'" size="small"
                            type="warning" plain
                            @click.stop="wlRetire(row)">退役</el-button>
                 <el-button v-if="row.status === 'retired' && me.role === 'admin'" size="small"
@@ -6462,7 +6517,10 @@ const legendRole = [
           </p>
         </el-card>
 
-        <el-card v-else style="margin-bottom:16px" shadow="never" class="comres-panel">
+        <!-- 0.54.30：详情模式下外层为透明点击垫层，点空白（垫层自身）或 Esc 返回列表 -->
+        <div v-else class="wl-detail-backdrop" style="padding:10px 4px"
+             @click.self="closeWlDetail">
+        <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
           <template #header>
             <div style="display:flex;justify-content:space-between;align-items:center">
               <span>节点详情：{{ wlDetail.node_id }}</span>
@@ -6648,6 +6706,7 @@ const legendRole = [
             <el-button size="small" type="primary" @click="saveWlConfig">保存并下发</el-button>
           </div>
         </el-card>
+        </div>
         </template>
 
         <!-- 资源池视图：/api/comres/resources → allocated / bound / pool / inactive -->
@@ -6769,7 +6828,7 @@ const legendRole = [
         </el-card>
 
         <!-- 设备资源包：/api/comres/bundles，ADB 与串口成套 -->
-        <el-card v-else-if="comresTab === 'bundles'" shadow="never" class="comres-panel">
+        <el-card v-else-if="comresTab === 'bundles' && SHOW_COMRES_BUNDLES" shadow="never" class="comres-panel">
           <template #header>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <span>设备资源包（/api/comres/bundles）

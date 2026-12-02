@@ -245,6 +245,29 @@ def delete_node(session, node_id, actor=None):
     return {"node_id": node_id, "deleted": True, "cascade": counts}
 
 
+def purge_node(session, node_id, actor=None):
+    """一键「退役并删除」：未 retired 先补 retire（幂等，写审计），再硬删。
+
+    已 retired 的节点直接走 delete_node，不再补 retire 审计。
+    级联与动态外键校验复用 delete_node。
+    """
+    node = session.get(WireLogNode, node_id)
+    if node is None:
+        raise DomainError("WL_NODE_NOT_FOUND", "日志机不存在")
+    was_retired = node.status == "retired"
+    if not was_retired:
+        node.status = "retired"
+        _audit(session, node_id, "retire", actor=actor)
+        session.flush()
+    deleted = delete_node(session, node_id, actor=actor)
+    return {
+        "node_id": node_id,
+        "retired": not was_retired,
+        "deleted": True,
+        "cascade": deleted["cascade"],
+    }
+
+
 def uart_register(session, node_id, slot, actor=None,
                   position_code=None, owner=None):
     """经 WireLog 串口全量探测并注册/更新设备（ADR-8/9）。
