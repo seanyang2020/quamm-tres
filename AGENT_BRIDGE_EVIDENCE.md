@@ -33,7 +33,7 @@ $ cat VERSION
 0.54.32
 
 $ git log -1 --oneline
-7f8d403 feat(0.54.32): update manifest 支持节点 token + 包名兼容 elsb
+7a73522 feat(0.54.32): update manifest 支持节点 token + 包名兼容 elsb
 
 $ git status --short
 （干净）
