@@ -38,9 +38,12 @@ $ git log -1 --oneline
 2177a8e feat(0.54.33): COMRes 节点展示客户端上报的位置与接入信息
 
 $ git status --short
-（bridge 证据文件待随本回填提交）
+（干净）
 
-$ git diff --stat HEAD~1..HEAD
+$ git log -1 --oneline   # bridge 证据提交
+40e6914 docs(bridge): 0.54.33 验收证据与进展
+
+$ git diff --stat 2177a8e^..2177a8e
 6 files changed, 378 insertions(+), 3 deletions(-)
 
 无 Gerrit change（本地仓库，禁止 push）。
