@@ -3,6 +3,18 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.36] - 2026-12-03
+
+### 手动移除的 COMRes 自动占位设备不再被心跳复活（忽略名单/tombstone）
+- 新增表 `comres_device_tombstone`（match_key 唯一：`mac:<归一化>` / `sn:<sn>`，幂等补建）。
+- 移除语义分流：`device_unregister` 对 `comres_tcp` 通道且 `comres-` 前缀的自动占位设备，
+  在 retire 之外按 mac/sn 写入 tombstone（reason=user_removed）；普通设备行为不变。
+- 心跳自动建档/复活前先查 tombstone：命中直接跳过（不建、不绑、不复活），端口保持未绑定，
+  审计 `comres_auto_skip_tombstoned`（每轮心跳同一 match_key 只记一次）。
+- 重复移除按 match_key upsert（只更新 updated_at），不膨胀。
+- 管理入口：`GET /api/comres/tombstones?q=`（搜索）、`DELETE /api/comres/tombstones/{match_key}`
+  （恢复自动登记，下一轮心跳才重建设备）；设备中心新增「忽略名单」弹窗（admin）。
+
 ## [0.54.35] - 2026-12-03
 
 ### 同 ADB 地址防重复登记（Agent 反馈 bug 修复）

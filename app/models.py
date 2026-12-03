@@ -858,3 +858,28 @@ class PowerResInventory(Base):
     __table_args__ = (
         Index("uq_power_res_inventory", "node_id", "power_dev", "channel", unique=True),
     )
+
+
+class ComresDeviceTombstone(Base):
+    """v0.54.36：COMRes 自动占位设备「忽略名单」（tombstone）。
+
+    用户在设备中心手动移除 comres- 前缀的自动占位设备时写入；
+    心跳自动建档/复活在命中 tombstone 时直接跳过，避免"移除→复活"死循环。
+    match_key 唯一：``mac:<归一化mac>`` 或 ``sn:<sn>``；重复移除只更新 updated_at。
+    """
+
+    __tablename__ = "comres_device_tombstone"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    match_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    device_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    display_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    node_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+    __table_args__ = (
+        Index("uq_comres_tombstone_key", "match_key", unique=True),
+    )

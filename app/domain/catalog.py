@@ -34,7 +34,14 @@ from app.domain.identity import (
 )
 from app.domain.notices import notify_device_unregistered
 from app.domain.probe import probe_device
-from app.models import Device, Lease, ProductType, QueueEntry, WireLogPortBinding
+from app.models import (
+    ComresDeviceTombstone,
+    Device,
+    Lease,
+    ProductType,
+    QueueEntry,
+    WireLogPortBinding,
+)
 from app.runtime_config import get_runtime_value
 from app.utils import new_device_id, new_flash_id, new_form_id, utcnow
 
@@ -1274,8 +1281,118 @@ def device_unregister(session: Session, device_id: str, actor_email: str, is_adm
         )
 
     _retire_device(session, d, actor_email)
+
+    # v0.54.36：COMRes 自动占位设备（comres_tcp + comres- 前缀名）手动移除时写
+    # 忽略名单（tombstone），防止下一轮心跳按 mac/sn 复活 retired 记录。
+    # 普通设备只 retire，不写 tombstone（保持原行为）。
+    tombstone_written = False
+    if (
+        d.register_channel == RegisterChannel.COMRES_TCP
+        and str(d.display_name or "").startswith("comres-")
+    ):
+        tombstone_written = _write_comres_tombstones(session, d, actor_email)
+
     session.commit()
-    return {"device_id": device_id, "status": DeviceStatus.RETIRED}
+    return {
+        "device_id": device_id,
+        "status": DeviceStatus.RETIRED,
+        "tombstoned": tombstone_written,
+    }
+
+
+def _comres_tombstone_keys(d: Device) -> list[str]:
+    """占位设备的忽略名单键：mac 归一化 + sn，都写（有哪个写哪个）。"""
+    keys: list[str] = []
+    if is_usable_mac(d.mac):
+        mk = mac_match_key(d.mac)
+        if mk:
+            keys.append(f"mac:{mk}")
+    sn = (d.sn or "").strip()
+    if sn:
+        keys.append(f"sn:{sn}")
+    return keys
+
+
+def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> bool:
+    """按 match_key upsert tombstone；重复移除只更新 updated_at / created_by。"""
+    keys = _comres_tombstone_keys(d)
+    if not keys:
+        return False
+    now = utcnow()
+    for key in keys:
+        row = (
+            session.query(ComresDeviceTombstone)
+            .filter(ComresDeviceTombstone.match_key == key)
+            .first()
+        )
+        if row is None:
+            session.add(ComresDeviceTombstone(
+                match_key=key,
+                device_id=d.device_id,
+                display_name=d.display_name,
+                created_by=actor_email,
+                reason="user_removed",
+                created_at=now,
+                updated_at=now,
+            ))
+        else:
+            row.updated_at = now
+            row.created_by = actor_email
+            row.device_id = d.device_id
+            row.display_name = d.display_name
+        audit.record(
+            session, actor=actor_email, action="comres_tombstone_written",
+            device_id=d.device_id, detail={"match_key": key, "reason": "user_removed"},
+        )
+    return True
+
+
+def comres_tombstone_list(session: Session, q: str | None = None) -> list[dict]:
+    """忽略名单列表（admin）；q 按 match_key / display_name / device_id 模糊搜。"""
+    query = session.query(ComresDeviceTombstone).order_by(
+        ComresDeviceTombstone.updated_at.desc()
+    )
+    q = (q or "").strip()
+    if q:
+        like = f"%{q}%"
+        query = query.filter(
+            ComresDeviceTombstone.match_key.ilike(like)
+            | ComresDeviceTombstone.display_name.ilike(like)
+            | ComresDeviceTombstone.device_id.ilike(like)
+        )
+    return [
+        {
+            "match_key": t.match_key,
+            "device_id": t.device_id,
+            "display_name": t.display_name,
+            "created_by": t.created_by,
+            "reason": t.reason,
+            "created_at": t.created_at.isoformat() if t.created_at else None,
+            "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+        }
+        for t in query.all()
+    ]
+
+
+def comres_tombstone_remove(
+    session: Session, match_key: str, actor_email: str
+) -> dict:
+    """恢复自动登记：删除 tombstone；下一轮心跳才会重建设备。"""
+    key = (match_key or "").strip()
+    row = (
+        session.query(ComresDeviceTombstone)
+        .filter(ComresDeviceTombstone.match_key == key)
+        .first()
+    )
+    if row is None:
+        raise DomainError("NOT_FOUND", f"tombstone {key} not found")
+    session.delete(row)
+    audit.record(
+        session, actor=actor_email, action="comres_tombstone_removed",
+        detail={"match_key": key},
+    )
+    session.commit()
+    return {"match_key": key, "removed": True}
 
 
 def device_duplicate_merge(

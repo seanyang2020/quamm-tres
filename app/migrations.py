@@ -227,7 +227,21 @@ def migrate(session: Session) -> None:
         _ensure_columns(session, "flash_job", _FLASH_JOB_SOURCE_COLUMNS)
     _ensure_powerres_tables(session)
     _ensure_columns(session, "power_res_inventory", _POWERRES_INV_COLUMNS)
+    _ensure_comres_tombstone_table(session)
     _migrate_product_type_flash_unified(session)
+
+
+def _ensure_comres_tombstone_table(session: Session) -> None:
+    """v0.54.36：忽略名单表 comres_device_tombstone；create_all 建，缺表补建（幂等）。"""
+    from app import models  # noqa: F401
+    from app.db import Base
+
+    engine = session.get_bind()
+    if "comres_device_tombstone" in inspect(engine).get_table_names():
+        return
+    Base.metadata.tables["comres_device_tombstone"].create(
+        bind=engine, checkfirst=True
+    )
 
 
 # PT5a / PT8-tres：电源 inventory 补充列（幂等 ADD COLUMN）

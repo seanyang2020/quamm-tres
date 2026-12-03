@@ -451,6 +451,29 @@ def web_device_duplicate_merge(
         raise _domain_http(e)
 
 
+@router.get("/comres/tombstones")
+def web_comres_tombstone_list(
+    q: str = "",
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """v0.54.36：COMRes 自动占位设备忽略名单（tombstone）。"""
+    return {"items": catalog.comres_tombstone_list(session, q=q)}
+
+
+@router.delete("/comres/tombstones/{match_key}")
+def web_comres_tombstone_remove(
+    match_key: str,
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """恢复自动登记：删除 tombstone，下一轮心跳才会重建设备。"""
+    try:
+        return catalog.comres_tombstone_remove(session, match_key, identity.email)
+    except DomainError as e:
+        raise _domain_http(e)
+
+
 @router.post("/devices/probe")
 def web_device_probe(
     payload: dict = Body(...),

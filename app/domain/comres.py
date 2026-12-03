@@ -27,7 +27,14 @@ from app.domain import audit as audit_log
 from app.domain.catalog import DomainError
 from app.domain import wirelog
 from app.domain.identity import is_usable_mac, mac_match_key
-from app.models import Device, Setting, WireLogNode, WireLogPortBinding, WlPackage
+from app.models import (
+    ComresDeviceTombstone,
+    Device,
+    Setting,
+    WireLogNode,
+    WireLogPortBinding,
+    WlPackage,
+)
 
 # 兼容旧 import：tests / wirelog 曾从本模块取 _mac_match_key
 _mac_match_key = mac_match_key
@@ -728,6 +735,31 @@ def _sn_taken_by_other(session: Session, sn: str, device: "Device") -> bool:
         if other is not None:
             return True
     return False
+
+
+# v0.54.36：忽略名单（tombstone）——每轮心跳同一 match_key 只审计一次
+_tombstone_audited: set[str] = set()
+
+
+def _tombstoned_identity(session: Session, mac: str | None = None,
+                         sn: str | None = None) -> str | None:
+    """命中忽略名单返回 match_key，否则 None（mac 归一化 + sn 双键）。"""
+    keys: list[str] = []
+    if is_usable_mac(mac):
+        mk = mac_match_key(mac)
+        if mk:
+            keys.append(f"mac:{mk}")
+    sn_val = (sn or "").strip()
+    if sn_val:
+        keys.append(f"sn:{sn_val}")
+    if not keys:
+        return None
+    row = (
+        session.query(ComresDeviceTombstone)
+        .filter(ComresDeviceTombstone.match_key.in_(keys))
+        .first()
+    )
+    return row.match_key if row is not None else None
 
 
 def _revive_retired_device(device: "Device") -> "Device":
@@ -1570,9 +1602,22 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
                 return {"basis": "miss", "device_id": None,
                         "allocated": False, "bound": False}
 
-        # 排除 retired 的 _match_device 未命中：先尝试复用唯一 retired
+        # 排除 retired 的 _match_device 未命中：先查忽略名单，再试复用唯一 retired
         if device is None:
             _, _, port_ip = _port_identity(port)
+            tomb_key = _tombstoned_identity(session, mac=mac, sn=sn)
+            if tomb_key:
+                # v0.54.36：用户手动移除的占位设备 → 跳过建档/复活，端口保持未绑定
+                if tomb_key not in _tombstone_audited:
+                    _tombstone_audited.add(tomb_key)
+                    _audit(session, binding.node_id, "comres_auto_skip_tombstoned",
+                           result="skip", detail={
+                               "com": binding.com_name, "com_key": binding.com_key,
+                               "match_key": tomb_key, "sn": sn, "mac": mac,
+                               "ip": port_ip,
+                           })
+                return {"basis": "tombstoned", "device_id": None,
+                        "allocated": False, "bound": False}
             device = _reuse_retired_by_identity(
                 session, mac=mac, sn=sn, ip=port_ip,
             )
@@ -1798,6 +1843,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     无 ports 时仅刷新节点心跳并回该节点全部资源 allocated（不停报）。
     """
     expire_allocations(session)
+    _tombstone_audited.clear()
     node = _auth_and_resolve_node(session, token, payload.get("node_id"))
     interval_s = resolve_heartbeat_interval_s(payload, node)
     now = utcnow()

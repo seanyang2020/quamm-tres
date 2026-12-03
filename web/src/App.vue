@@ -1163,6 +1163,42 @@ async function takeScreenshot(row) {
   }
 }
 
+// v0.54.36：COMRes 自动占位设备忽略名单（tombstone）
+const tombDialog = ref(false)
+const tombLoading = ref(false)
+const tombQuery = ref('')
+const tombItems = ref([])
+
+async function loadTombstones() {
+  tombLoading.value = true
+  try {
+    const r = await api('/api/comres/tombstones?q=' + encodeURIComponent(tombQuery.value.trim()))
+    tombItems.value = r.items || []
+  } catch (e) { ElMessage.error(e.message || '加载忽略名单失败') }
+  finally { tombLoading.value = false }
+}
+
+function openTombDialog() {
+  tombDialog.value = true
+  tombQuery.value = ''
+  loadTombstones()
+}
+
+async function restoreTombstone(row) {
+  try {
+    await ElMessageBox.confirm(
+      `恢复「${row.match_key}」的自动登记？下一轮心跳才会重建设备。`,
+      '恢复自动登记',
+      { type: 'warning', confirmButtonText: '恢复', cancelButtonText: '取消' },
+    )
+    await api('/api/comres/tombstones/' + encodeURIComponent(row.match_key), { method: 'DELETE' })
+    ElMessage.success('已恢复，等待下一轮心跳重建')
+    await loadTombstones()
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error(e.message || '恢复失败')
+  }
+}
+
 async function removeDevice(row) {
   try {
     await ElMessageBox.confirm(
@@ -5720,6 +5756,7 @@ const legendRole = [
             <h2 style="margin: 0">{{ detailTitle }}</h2>
             <el-tag size="small" type="info">共 {{ detailCounts.all }} 台</el-tag>
             <el-button size="small" plain :loading="cfgAuditBusy" @click="showConfigAudit">配置体检</el-button>
+            <el-button v-if="me.role === 'admin'" size="small" plain @click="openTombDialog">忽略名单</el-button>
             <el-button type="primary" style="margin-left: auto"
               @click="openDeviceAdd(prefillType)">＋ 添加 {{ detailTitle }} 设备</el-button>
           </div>
@@ -9118,6 +9155,35 @@ const legendRole = [
             <el-button type="primary" :loading="ptCreateSaving" @click="submitPtCreate">{{ ptCreateRow.copy_from ? '派生' : '新增' }}</el-button>
           </template>
         </el-dialog>
+
+    <el-dialog v-model="tombDialog" title="COMRes 忽略名单（不再自动登记）" width="720px">
+      <div style="display: flex; gap: 8px; margin-bottom: 10px">
+        <el-input v-model="tombQuery" placeholder="搜索 match_key / 设备名 / ID" clearable
+          style="flex: 1" @keyup.enter="loadTombstones" @clear="loadTombstones" />
+        <el-button :loading="tombLoading" @click="loadTombstones">搜索</el-button>
+      </div>
+      <el-table :data="tombItems" v-loading="tombLoading" border size="small" max-height="480">
+        <el-table-column prop="match_key" label="match_key" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="display_name" label="设备名" width="160" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.display_name || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="device_id" label="ID" width="130" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.device_id || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="reason" label="原因" width="110" />
+        <el-table-column prop="updated_at" label="更新时间" width="160">
+          <template #default="{ row }">{{ formatLocal(row.updated_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="120">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="restoreTombstone(row)">恢复自动登记</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="tombDialog = false">关闭</el-button>
+      </template>
+    </el-dialog>
         </el-main>
   </el-container>
 </template>
