@@ -431,6 +431,22 @@ def delete_device_route(
         raise _domain_http(e)
 
 
+@router.delete("/devices/{device_id}/purge")
+def web_device_purge(
+    device_id: str,
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """0.54.41：comres 占位设备「彻底移除」——硬删设备行与运行数据，
+    同时写端口级 tombstone；真实设备 / 有活跃租约 → 409。"""
+    try:
+        return catalog.device_purge(
+            session, device_id, actor_email=identity.email, is_admin=True,
+        )
+    except DomainError as e:
+        raise _domain_http(e)
+
+
 @router.post("/devices/{device_id}/merge")
 def web_device_duplicate_merge(
     device_id: str,
@@ -2392,6 +2408,7 @@ def _domain_http(exc: DomainError) -> HTTPException:
         "DEVICE_BUSY",
         "DEVICE_ADB_CONFLICT",
         "DEVICE_ADB_MISMATCH",
+        "PURGE_NOT_PLACEHOLDER",
     ):
         status = 409
     else:

@@ -3,6 +3,27 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.41] - 2026-12-03
+
+### 占位设备支持彻底移除（硬删 + 端口级规则）
+
+- 新增 `DELETE /api/devices/{id}/purge`（admin）：comres 自动占位设备「彻底移除」——
+  物理删除 `device` 行与仅属于它的运行数据（`device_serial_port` / `serial_action` /
+  `serial_state` / `serial_log_cursor` / `power_res_binding` / `flash_job` / 历史租约），
+  释放 `wl_port_binding`，取消排队；审计留档 `comres_device_purged`
+  （detail 记 device_id / display_name / mac / sn / node / operator / port_keys）。
+- 必须同时写端口级 tombstone（`port:<node_id>:<usb_serial|com_name>`，reason=purge）；
+  有 `eng_config.comres_origin` 时只按 origin 写一条端口规则。忽略名单只显示端口行
+  （节点 + COM + 适配器序列号 + 操作人 + 时间），端口行不挂已删设备的 MAC/ID，
+  设备级（mac/sn）tombstone 一并清除。
+- 恢复 = 删该端口 tombstone，该端口下一轮心跳正常自动建档（不强行恢复旧记录）。
+- 保护：仅占位（`register_channel=comres_tcp` 且 `display_name` 以 `comres-` 开头）
+  允许彻底移除；真实设备 → 409 `PURGE_NOT_PLACEHOLDER`，占位有活跃租约 → 409
+  `HAS_ACTIVE_LEASE`；非 admin → 403。
+- 前端：设备中心占位操作菜单三选项（忽略（保留记录，可恢复）/ 彻底移除（清干净）/ 取消），
+  彻底移除二次确认文案明确「删设备+串口/会话记录、端口加入不再自动登记、审计留档、
+  可在忽略名单恢复端口」；设备详情页新增「彻底移除该设备并忽略端口」。
+
 ## [0.54.40] - 2026-12-03
 
 ### 忽略扩展为端口级，换板不再产生新占位

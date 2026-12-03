@@ -1211,6 +1211,7 @@ async function removeDevice(row) {
   let title
   let confirmText
   if (placeholder) {
+    // 0.54.41：三选项——忽略（保留）/ 彻底移除（清干净）/ 取消
     message = h('div', null, [
       h('p', { style: 'margin:0 0 8px' },
         `确定忽略设备「${row.device_id}」（${row.display_name || ''}）？将不再自动登记；不会删除历史记录，可在忽略名单恢复。`),
@@ -1223,7 +1224,7 @@ async function removeDevice(row) {
         '同时忽略来源端口（该端口不再自动登记，换板也不重建）',
       ]),
     ])
-    title = '忽略（不再自动登记）'
+    title = '忽略（保留记录，可恢复）'
     confirmText = '忽略'
   } else {
     message = `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
@@ -1231,16 +1232,52 @@ async function removeDevice(row) {
     title = '移除设备'
     confirmText = '移除'
   }
+  let action
   try {
-    await ElMessageBox.confirm(message, title,
-      { type: 'warning', confirmButtonText: confirmText, cancelButtonText: '取消' },
+    action = await ElMessageBox.confirm(message, title,
+      placeholder
+        ? {
+            type: 'warning', confirmButtonText: confirmText,
+            cancelButtonText: '彻底移除（清干净）', distinguishCancelAndClose: true,
+          }
+        : { type: 'warning', confirmButtonText: confirmText, cancelButtonText: '取消' },
     )
+  } catch (e) {
+    if (e === 'cancel' && placeholder) {
+      // 彻底移除分支
+      return purgeDevice(row)
+    }
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '操作失败')
+    return
+  }
+  try {
     const qs = placeholder && !ignorePort.value ? '?ignore_port=false' : ''
     await api('/api/devices/' + encodeURIComponent(row.device_id) + qs, { method: 'DELETE' })
     ElMessage.success(placeholder ? '已忽略，可在忽略名单恢复' : '设备已移除')
     await loadDevices()
   } catch (e) {
-    if (e !== 'cancel') ElMessage.error(e.message || '操作失败')
+    ElMessage.error(e.message || '操作失败')
+  }
+}
+
+// 0.54.41：占位设备彻底移除（硬删 + 端口级忽略），admin only
+async function purgeDevice(row) {
+  try {
+    await ElMessageBox.confirm(
+      `将删除设备「${row.device_id}」（${row.display_name || ''}）及其串口/会话记录，并在该端口加入不再自动登记；审计留档，可在忽略名单恢复端口。`,
+      '彻底移除（清干净）',
+      { type: 'warning', confirmButtonText: '彻底移除', cancelButtonText: '取消' },
+    )
+  } catch (e) { return }
+  try {
+    const r = await api('/api/devices/' + encodeURIComponent(row.device_id) + '/purge', { method: 'DELETE' })
+    ElMessage.success('已彻底移除；该端口已加入忽略名单，可在忽略名单恢复端口')
+    await loadDevices()
+    if (devicePage.value && devicePage.value.device_id === row.device_id) {
+      backToDeviceCenter()
+    }
+  } catch (e) {
+    ElMessage.error(e.message || '彻底移除失败')
   }
 }
 
@@ -6108,6 +6145,8 @@ const legendRole = [
               @click="openDeviceWlBindings(devicePage)">串口控制台</el-button>
             <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="warning"
               @click="ignoreDevicePort(devicePage)">忽略该端口</el-button>
+            <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="danger"
+              @click="purgeDevice(devicePage)">彻底移除该设备并忽略端口</el-button>
             <el-button size="small" :loading="devicePageLoading || deviceCapsLoading || deviceSerialLoading || devicePowerLoading"
               @click="refreshDevicePage">刷新</el-button>
           </div>
