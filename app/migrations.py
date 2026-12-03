@@ -257,18 +257,28 @@ def _backfill_comres_tombstones(session: Session) -> None:
       - register_channel == comres_tcp
       - display_name 以 comres- 开头
       - 无任何 Lease 记录（真退役设备几乎必有租约历史）
-      - registered_by 为 None / system（人工注册的真机不回填）
+      - registered_by 为空 / system / 纯 IP / node_id 形态（wl 前缀）——自动占位
+        写的是节点标识而非 "system"（0.54.38 误过滤的根因）；含 @ 的人工邮箱
+        仍排除（真机人工注册不回填）
 
     match_key 复用 identity.comres_tombstone_keys 同一规则；已存在同 key 跳过；
     只写 tombstone 行，不改设备行（retired_at 保持不动）。幂等：重复跑 0 新增。
     """
     import logging
 
+    import re
+
     from app.constants import DeviceStatus
     from app.domain import audit
-    from app.domain.identity import comres_tombstone_keys
+    from app.domain.identity import comres_tombstone_keys, mac_match_key
     from app.models import ComresDeviceTombstone, Device, Lease
     from app.utils import utcnow
+
+    # 自动占位 registered_by 允许的形态：空 / system / 纯 IP / node_id（wl 前缀）。
+    # 含 @ 的人工邮箱视为真机人工注册，不回填。
+    _AUTO_RB_RE = re.compile(
+        r"^(|system|\d{1,3}(?:\.\d{1,3}){3}|wl[a-f0-9]*)$"
+    )
 
     logger = logging.getLogger(__name__)
     rows = (
@@ -284,13 +294,22 @@ def _backfill_comres_tombstones(session: Session) -> None:
         if not (d.display_name or "").startswith("comres-"):
             continue
         rb = (d.registered_by or "").strip().lower()
-        if rb not in ("", "system"):
+        if "@" in rb:
+            # 人工邮箱注册 = 真机人工注册，不回填
+            continue
+        if not _AUTO_RB_RE.match(rb):
             continue
         if session.query(Lease).filter(Lease.device_id == d.device_id).first() is not None:
             continue
         keys = comres_tombstone_keys(d.mac, d.sn)
         if not keys:
-            continue
+            # comres_tombstone_keys 只看 mac 时通常仍能产 mac:* 一条（sn 为空
+            # 的自动占位不影响）；若连 mac 都不合法导致空列表，用 mac 兜底直接
+            # 归一化拼 key，保证存量占位不因空列表被漏掉。
+            mk = mac_match_key(d.mac)
+            if not mk:
+                continue
+            keys = [f"mac:{mk}"]
         written = False
         for key in keys:
             exists = (

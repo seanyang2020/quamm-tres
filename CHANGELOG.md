@@ -3,6 +3,20 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.39] - 2026-12-03
+
+### 修正 0.54.38 存量回填判定（节点标识 registered_by）
+
+- 现网实测 0.54.38 回填 0 条：自动占位 `registered_by` 实际写的是节点标识
+  （node_id `wl...` 或节点 IP），而非 `system`，被旧判定误过滤。
+- `_backfill_comres_tombstones` 判定放宽：`register_channel=comres_tcp` 且
+  `display_name` 以 `comres-` 开头时，`registered_by` 允许为空 / `system` /
+  纯 IP / `wl` 前缀 node_id 形态；含 `@` 的人工邮箱仍排除（真机人工注册）。
+- Lease 判定保留：有租约历史的视为真退役，不宽填。
+- `comres_tombstone_keys` 返回空列表时按 mac 归一化兜底拼 `mac:<key>`，
+  sn 为空的自动占位也能落。
+- 0.54.38 已发布的忽略/ignored 语义不变；不动现网 offline 设备行。
+
 ## [0.54.38] - 2026-12-03
 
 ### 0.54.36/0.54.37 review 收口：存量回填迁移 + 审计时间窗 + 防御下沉

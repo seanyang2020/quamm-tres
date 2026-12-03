@@ -321,6 +321,35 @@ def test_migration_skips_real_retired_devices(session):
     assert session.get(Device, d2.device_id).retired_at is not None
 
 
+def test_migration_backfills_node_ip_registered_by(session):
+    """0.54.39：自动占位 registered_by 为节点 IP → 回填（0.54.38 误过滤根因）。"""
+    d = _seed_retired_comres(session, mac=MAC, sn="",
+                             registered_by="172.16.10.25")
+    migrate(session)
+    session.expire_all()
+    keys = {t.match_key for t in session.query(ComresDeviceTombstone).all()}
+    assert MAC_KEY in keys
+
+
+def test_migration_backfills_node_id_registered_by(session):
+    """0.54.39：自动占位 registered_by 为 node_id（wl 前缀）→ 回填。"""
+    d = _seed_retired_comres(session, mac=MAC, sn="",
+                             registered_by="wl09e7332e51957f7")
+    migrate(session)
+    session.expire_all()
+    keys = {t.match_key for t in session.query(ComresDeviceTombstone).all()}
+    assert MAC_KEY in keys
+
+
+def test_migration_skips_human_email_registered_by(session):
+    """0.54.39：人工邮箱 registered_by（含 @）→ 仍不回填。"""
+    _seed_retired_comres(session, mac=MAC, sn="", name="comres-human",
+                         registered_by="someone@quaming.com")
+    migrate(session)
+    session.expire_all()
+    assert session.query(ComresDeviceTombstone).count() == 0
+
+
 def test_heartbeat_audit_dedup_time_window(session):
     """P1-1：24h 时间窗内同一 tombstone match_key 连续心跳只写 1 条审计。"""
     p = wirelog.provision_host(session, display_name="tomb-window", operator="t")
