@@ -3,6 +3,18 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.34] - 2026-12-03
+
+### COMRes 显示客户端登记位置 + PowerRes 资源视图总览
+- COMRes：register/heartbeat 接收 deskserialhub 0.4.61+ `location` 字符串（≤64），
+  写入 `config_json`；`list_nodes` 顶层 `location`；详情 `location.location`；
+  资源池行带节点登记位置。旧客户端未上报显示 `—`。
+- 前端节点视图：「位置」= 登记位置；原 `host:port` 改名「接入地址」；
+  详情「位置与接入」登记位置置顶。
+- PowerRes：顶部 tab「节点视图 / 资源视图 / 设置」（默认资源视图）；
+  资源视图插线板总览 + 选中详情；通道表保留位置列；聚合逻辑
+  `powerres.aggregate_devices`（多设备/部分离线/未绑定）。
+
 ## [0.54.33] - 2026-12-02
 
 ### COMRes 节点展示客户端上报的位置与接入信息

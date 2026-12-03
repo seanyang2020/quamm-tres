@@ -7,6 +7,10 @@ import {
   aggregatePowerBoundCounts,
   filterBindTargets,
 } from './powerresBindTargets.js'
+import {
+  aggregateDevices as prAggregateDevices,
+  filterDeviceOverview as prFilterDeviceOverview,
+} from './powerresDevices.js'
 
 const pages = [
   { key: 'devices', label: '设备中心' },
@@ -1784,39 +1788,73 @@ function portConsoleUrl(row) {
   return 'http://' + host + ':' + hp + '/'
 }
 
-/** 节点列表「位置」列：advertise_host|ip + :http_port */
-function wlNodeLocationHost(row) {
+/** 节点列表「接入地址」列：advertise_host|ip + :http_port */
+function wlNodeAccessHost(row) {
   if (!row) return ''
   return (row.advertise_host || row.ip || '').toString().trim()
 }
-function wlNodeLocationPort(row) {
+function wlNodeAccessPort(row) {
   if (!row) return 8780
   const p = row.http_port
   if (p == null || p === '') return 8780
   const n = Number(p)
   return Number.isFinite(n) ? n : 8780
 }
-function wlNodeLocationText(row) {
-  const host = wlNodeLocationHost(row)
+function wlNodeAccessText(row) {
+  const host = wlNodeAccessHost(row)
   if (!host) return '—'
-  return host + ':' + wlNodeLocationPort(row)
+  return host + ':' + wlNodeAccessPort(row)
+}
+/** 兼容旧名 */
+function wlNodeLocationHost(row) { return wlNodeAccessHost(row) }
+function wlNodeLocationPort(row) { return wlNodeAccessPort(row) }
+function wlNodeLocationText(row) { return wlNodeAccessText(row) }
+
+/** 登记位置字符串（列表 top-level location；详情 location.location；无则 ''） */
+function wlNodeRegisteredLocation(row) {
+  if (!row) return ''
+  const top = row.location
+  if (typeof top === 'string') return top.trim()
+  if (top && typeof top === 'object' && top.location != null) {
+    const s = String(top.location).trim()
+    if (s) return s
+  }
+  if (row.config && row.config.location != null) {
+    const s = String(row.config.location).trim()
+    if (s) return s
+  }
+  return ''
+}
+function wlNodeRegisteredLocationText(row) {
+  return wlNodeRegisteredLocation(row) || '—'
+}
+/** 资源行：优先行内 location，否则从来源节点查 */
+function wlResourceLocationText(row) {
+  if (row && row.location != null && String(row.location).trim()) {
+    return String(row.location).trim()
+  }
+  const nid = row && row.node_id
+  if (!nid) return '—'
+  const node = ((wlNodes && wlNodes.value) || []).find((n) => n && n.node_id === nid)
+  return wlNodeRegisteredLocationText(node)
 }
 /** 优先 API console_url_effective；否则用 portConsoleUrl 兜底 */
 function wlNodeConsoleUrlEffective(row) {
   if (!row) return ''
   const loc = row.location
   const fromApi = (row.console_url_effective
-    || (loc && loc.console_url_effective)
+    || (loc && typeof loc === 'object' && loc.console_url_effective)
     || row.console_url
-    || (loc && loc.console_url)
+    || (loc && typeof loc === 'object' && loc.console_url)
     || '').toString().trim()
   if (fromApi) return fromApi
-  const host = wlNodeLocationHost(row)
+  const host = wlNodeAccessHost(row)
   if (!host) return ''
-  return 'http://' + host + ':' + wlNodeLocationPort(row) + '/'
+  return 'http://' + host + ':' + wlNodeAccessPort(row) + '/'
 }
 function wlDetailLocation() {
-  return (wlDetail.value && wlDetail.value.location) || {}
+  const loc = wlDetail.value && wlDetail.value.location
+  return (loc && typeof loc === 'object') ? loc : {}
 }
 function wlDetailLocVal(key) {
   const loc = wlDetailLocation()
@@ -2565,9 +2603,22 @@ watch(wlDetail, (v) => {
 onUnmounted(() => document.removeEventListener('keydown', wlDetailEscHandler))
 
 // ---------------- PowerRes（电源通道绑定到被测设备） ----------------
+/** PowerRes 子页签：nodes | pool | settings；默认资源视图 */
+const prTab = ref('pool')
+const PR_TABS = [
+  { key: 'nodes', label: '节点视图' },
+  { key: 'pool', label: '资源视图' },
+  { key: 'settings', label: '设置' },
+]
 const prNodeId = ref('')
 const prNodes = ref([]) // overview：仅有 power 资源或绑定的节点
 const prItems = ref([])
+/** 跨节点通道行缓存（资源视图总览用） */
+const prAllItems = ref([])
+const prDevSearch = ref('')
+const prSelectedKey = ref('') // `${node_id}\0${power_dev}`
+/** 资源视图节点下钻过滤；空=全部节点 */
+const prPoolNodeFilter = ref('')
 const prLoading = ref(false)
 const prError = ref('')
 const prUnsupported = ref(false) // 旧 TRES 无路由：404/405 降级
@@ -2683,15 +2734,125 @@ const prDeviceOptions = computed(() => {
 })
 
 const prStats = computed(() => {
-  const items = prItems.value || []
+  const items = (prAllItems.value && prAllItems.value.length)
+    ? prAllItems.value
+    : (prItems.value || [])
   const devs = new Set()
   let bound = 0
   for (const it of items) {
-    if (it && it.power_dev) devs.add(it.power_dev)
+    if (it && it.power_dev) {
+      const nid = it.node_id || prNodeId.value || ''
+      devs.add(nid + '\0' + it.power_dev)
+    }
     if (prRowBound(it)) bound += 1
   }
   return { devices: devs.size, channels: items.length, bound }
 })
+
+const prDeviceOverview = computed(() => prAggregateDevices(prAllItems.value || []))
+
+const prFilteredDevices = computed(() => {
+  let list = prDeviceOverview.value || []
+  if (prPoolNodeFilter.value) {
+    list = list.filter((d) => d && d.node_id === prPoolNodeFilter.value)
+  }
+  return prFilterDeviceOverview(list, prDevSearch.value)
+})
+
+const prSelectedDevice = computed(() => {
+  const key = prSelectedKey.value
+  if (!key) return null
+  return (prDeviceOverview.value || []).find((d) =>
+    (d.node_id + '\0' + d.power_dev) === key) || null
+})
+
+const prSelectedChannels = computed(() => {
+  const d = prSelectedDevice.value
+  return (d && d.channel_rows) || []
+})
+
+function prDeviceKey(row) {
+  if (!row) return ''
+  return String(row.node_id || '') + '\0' + String(row.power_dev || '')
+}
+
+function prDeviceStatusMeta(status) {
+  if (status === 'online') return { type: 'success', label: '在线' }
+  if (status === 'partial') return { type: 'warning', label: '部分在线' }
+  if (status === 'failed') return { type: 'danger', label: '失败' }
+  return { type: 'info', label: '未知' }
+}
+
+function prNodeDisplayName(nodeId) {
+  const n = ((prNodes.value) || []).find((x) => x && x.node_id === nodeId)
+  if (n) return n.display_name || n.node_id
+  const w = ((wlNodes.value) || []).find((x) => x && x.node_id === nodeId)
+  return (w && (w.display_name || w.node_id)) || nodeId || '—'
+}
+
+function selectPrDevice(row) {
+  if (!row) {
+    prSelectedKey.value = ''
+    return
+  }
+  prSelectedKey.value = prDeviceKey(row)
+  if (row.node_id && row.node_id !== prNodeId.value) {
+    prNodeId.value = row.node_id
+    // 同步当前节点通道表（绑定/动作仍走 prItems）
+    loadPowerResInventory({ skipLoading: true })
+  }
+}
+
+function switchPrTab(key) {
+  if (prTab.value === key) return
+  prTab.value = key
+  if (key === 'pool' || key === 'nodes') {
+    loadPowerResAllInventories()
+  }
+}
+
+function drillPrNode(row) {
+  if (!row || !row.node_id) return
+  prNodeId.value = row.node_id
+  prPoolNodeFilter.value = row.node_id
+  prTab.value = 'pool'
+  onPrNodeChange()
+  loadPowerResAllInventories()
+}
+
+function clearPrPoolNodeFilter() {
+  prPoolNodeFilter.value = ''
+}
+
+async function loadPowerResAllInventories() {
+  if (prUnsupported.value) return
+  const nodes = prNodes.value || []
+  if (!nodes.length) {
+    prAllItems.value = []
+    return
+  }
+  const results = await Promise.all(nodes.map(async (n) => {
+    try {
+      const raw = await api('/api/powerres/inventory?node_id=' + encodeURIComponent(n.node_id))
+      return prNormalizeInventory(raw).map((row) => ({
+        ...row,
+        node_id: row.node_id || n.node_id,
+      }))
+    } catch (e) {
+      if (prIsUnsupportedStatus(e && e.status)) {
+        prUnsupported.value = true
+      }
+      return []
+    }
+  }))
+  prAllItems.value = results.flat()
+  // 选中项失效时清空
+  if (prSelectedKey.value) {
+    const still = (prDeviceOverview.value || []).some(
+      (d) => prDeviceKey(d) === prSelectedKey.value)
+    if (!still) prSelectedKey.value = ''
+  }
+}
 
 function prIsUnsupportedStatus(status) {
   return status === 404 || status === 405
@@ -4381,9 +4542,11 @@ async function loadPowerResOverview() {
     } else {
       prItems.value = []
     }
+    await loadPowerResAllInventories()
   } catch (e) {
     prNodes.value = []
     prItems.value = []
+    prAllItems.value = []
     if (prIsUnsupportedStatus(e && e.status)) {
       prUnsupported.value = true
       prError.value = ''
@@ -6608,6 +6771,7 @@ const legendRole = [
             <el-table-column label="在线端口数" width="110">
               <template #default="{ row }">{{ wlOnlinePortCount(row.node_id) }}</template>
             </el-table-column>
+            <el-table-column label="" width="24" class-name="wl-spacer-col" />
             <el-table-column label="串口资源" min-width="160">
               <template #default="{ row }">
                 <template v-if="!wlNodeAuthorized(row)">
@@ -6627,13 +6791,24 @@ const legendRole = [
                 <span>{{ row.client_app_version || '—' }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="位置" width="220">
+            <el-table-column label="位置" width="140" show-overflow-tooltip>
               <template #default="{ row }">
-                <el-tooltip :content="wlNodeConsoleUrlEffective(row) || wlNodeLocationText(row)"
-                            placement="top" :disabled="!wlNodeLocationHost(row)">
+                <el-tooltip :content="wlNodeRegisteredLocation(row)"
+                            placement="top"
+                            :disabled="!wlNodeRegisteredLocation(row)">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;max-width:100%">
+                    {{ wlNodeRegisteredLocationText(row) }}
+                  </span>
+                </el-tooltip>
+              </template>
+            </el-table-column>
+            <el-table-column label="接入地址" width="220">
+              <template #default="{ row }">
+                <el-tooltip :content="wlNodeConsoleUrlEffective(row) || wlNodeAccessText(row)"
+                            placement="top" :disabled="!wlNodeAccessHost(row)">
                   <span style="display:inline-flex;align-items:center;gap:6px;max-width:100%">
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-                      {{ wlNodeLocationText(row) }}
+                      {{ wlNodeAccessText(row) }}
                     </span>
                     <a v-if="wlNodeConsoleUrlEffective(row)" href="javascript:;"
                        class="wl-com-link" style="flex-shrink:0"
@@ -6720,6 +6895,18 @@ const legendRole = [
         <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
           <template #header><span>位置与接入</span></template>
           <el-descriptions :column="2" border size="small">
+            <el-descriptions-item label="登记位置">
+              <template v-if="wlNodeRegisteredLocation(wlDetail)">
+                {{ wlNodeRegisteredLocation(wlDetail) }}
+              </template>
+              <span v-else class="comres-muted">未登记（需 deskserialhub 0.4.61+）</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="接入地址">
+              <template v-if="wlNodeAccessHost(wlDetail)">
+                {{ wlNodeAccessText(wlDetail) }}
+              </template>
+              <span v-else class="comres-muted">—</span>
+            </el-descriptions-item>
             <el-descriptions-item label="机器名">
               {{ wlDetailLocVal('machine_name') || wlDetail.display_name || '—' }}
             </el-descriptions-item>
@@ -6969,6 +7156,9 @@ const legendRole = [
                            @click="gotoPortSource(row)">{{ portSourceName(row) }}</el-button>
                 <div class="wl-com-sub">{{ row.node_id }}</div>
               </template>
+            </el-table-column>
+            <el-table-column label="位置" width="140" show-overflow-tooltip>
+              <template #default="{ row }">{{ wlResourceLocationText(row) }}</template>
             </el-table-column>
             <el-table-column label="接入设备" min-width="210">
               <template #default="{ row }">
@@ -7429,31 +7619,25 @@ const legendRole = [
           </el-tab-pane>
 
           <el-tab-pane label="PowerRes" name="powerres">
-        <!-- PowerRes：电源通道绑定到被测设备 -->
+        <!-- PowerRes：节点视图 / 资源视图 / 设置 -->
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:12px;flex-wrap:wrap">
           <h2 style="margin:0">PowerRes</h2>
           <div v-if="!prUnsupported" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <el-select
-              v-model="prNodeId"
-              placeholder="选择节点"
-              filterable
-              clearable
-              style="width:280px"
-              @change="onPrNodeChange"
-            >
-              <el-option
-                v-for="n in prNodes"
-                :key="n.node_id"
-                :label="(n.display_name || n.node_id) + ' (' + n.node_id + ')'"
-                :value="n.node_id"
-              />
-            </el-select>
             <el-button size="small" :loading="prLoading" @click="refreshPowerRes">刷新</el-button>
-            <el-button v-if="me.role === 'admin'" size="small" type="primary" plain :disabled="prUnsupported" @click="openPrAdd">手工添加资源</el-button>
-            <el-tag size="small" type="info">设备 {{ prStats.devices }}</el-tag>
-            <el-tag size="small" type="info">通道 {{ prStats.channels }}</el-tag>
-            <el-tag size="small" :type="prStats.bound ? 'success' : 'info'">已绑定 {{ prStats.bound }}</el-tag>
           </div>
+        </div>
+
+        <div class="comres-subtabs" role="tablist" aria-label="PowerRes 视图" style="margin-bottom:12px">
+          <button
+            v-for="t in PR_TABS"
+            :key="t.key"
+            type="button"
+            role="tab"
+            class="comres-subtab"
+            :class="{ 'is-active': prTab === t.key }"
+            :aria-selected="prTab === t.key"
+            @click="switchPrTab(t.key)"
+          >{{ t.label }}</button>
         </div>
 
         <div
@@ -7479,7 +7663,7 @@ const legendRole = [
           />
 
           <el-alert
-            v-if="!prUnsupported && me.role !== 'admin'"
+            v-if="!prUnsupported && me.role !== 'admin' && prTab !== 'settings'"
             type="info"
             :closable="false"
             show-icon
@@ -7487,190 +7671,348 @@ const legendRole = [
             style="margin-bottom:10px"
           />
 
-          <el-card shadow="never" class="comres-panel" v-loading="prLoading">
+          <!-- 节点视图 -->
+          <el-card v-if="prTab === 'nodes'" shadow="never" class="comres-panel" v-loading="prLoading">
             <template #header>
-              <span>电源资源（/api/powerres/inventory）</span>
+              <span>节点视图（/api/powerres/overview）</span>
             </template>
-            <el-empty
-              v-if="!prLoading && prNodeId && !(prItems || []).length && !prError"
-              description="该节点暂无电源资源，可点「手工添加资源」建档"
-            />
-            <el-empty
-              v-else-if="!prLoading && !prNodeId"
-              :description="(prNodes || []).length ? '请选择节点以查看电源通道' : PR_NO_NODES_HINT"
-            />
-            <el-table
-              v-else-if="(prItems || []).length"
-              :data="prItems"
-              border
-              size="small"
-              stripe
-            >
-              <el-table-column prop="power_dev" label="电源设备" min-width="120" show-overflow-tooltip />
-              <el-table-column prop="name" label="名称" min-width="100" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.name || '—' }}</template>
-              </el-table-column>
-              <el-table-column prop="com" label="COM" width="90" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.com || '—' }}</template>
-              </el-table-column>
-              <el-table-column label="通道" width="80">
-                <template #default="{ row }">CH{{ row.channel }}</template>
-              </el-table-column>
-              <el-table-column prop="endpoint" label="端点" min-width="160" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.endpoint || '—' }}</template>
-              </el-table-column>
-              <el-table-column label="位置" min-width="120" show-overflow-tooltip>
-                <template #default="{ row }">{{ prLocationText(row) }}</template>
-              </el-table-column>
-              <el-table-column label="来源" min-width="140" show-overflow-tooltip>
-                <template #default="{ row }">{{ prSourceText(row) || '—' }}</template>
-              </el-table-column>
-              <el-table-column prop="state" label="当前状态" width="100">
-                <template #default="{ row }">{{ row.state || '—' }}</template>
-              </el-table-column>
-              <el-table-column label="启用" width="80">
+            <el-table :data="prNodes" border size="small" stripe
+                      @row-click="drillPrNode">
+              <el-table-column prop="display_name" label="节点" min-width="160" show-overflow-tooltip>
                 <template #default="{ row }">
-                  <el-tag v-if="prRowBound(row) && !prBindingEnabled(row)" size="small" type="info">停用</el-tag>
-                  <el-tag v-else-if="prRowBound(row)" size="small" type="success">启用</el-tag>
-                  <span v-else class="comres-muted">—</span>
+                  <el-link type="primary" :underline="false"
+                           @click.stop="drillPrNode(row)">
+                    {{ row.display_name || row.node_id }}
+                  </el-link>
+                  <div class="wl-com-sub">{{ row.node_id }}</div>
                 </template>
               </el-table-column>
-              <el-table-column label="绑定目标" min-width="160" show-overflow-tooltip>
-                <template #default="{ row }">
-                  <template v-if="prRowBound(row)">
-                    <a
-                      class="pr-device-link"
-                      href="javascript:;"
-                      :title="'设备详情 ' + prBoundDeviceId(row)"
-                      @click.prevent="openPrDevicePage(prBoundDeviceId(row))"
-                    >{{ prDeviceName(prBoundDeviceId(row)) || prBoundDeviceId(row) }}</a>
-                    <span v-if="prBoundSlot(row) != null" class="comres-muted">({{ prBoundSlot(row) }})</span>
-                  </template>
-                  <span v-else>-</span>
-                </template>
+              <el-table-column label="电源设备" width="110">
+                <template #default="{ row }">{{ row.devices != null ? row.devices : '—' }}</template>
               </el-table-column>
-              <el-table-column label="操作" min-width="380" fixed="right">
+              <el-table-column label="通道" width="90">
+                <template #default="{ row }">{{ row.channels != null ? row.channels : '—' }}</template>
+              </el-table-column>
+              <el-table-column label="已绑定" width="90">
+                <template #default="{ row }">{{ row.bound != null ? row.bound : '—' }}</template>
+              </el-table-column>
+              <el-table-column label="在线设备" width="110">
                 <template #default="{ row }">
-                  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px">
-                    <!-- 未绑定 + 非 admin：禁用 -->
-                    <el-tooltip
-                      v-if="!prRowBound(row) && me.role !== 'admin'"
-                      content="请先绑定目标设备"
-                      placement="top"
-                    >
-                      <span style="display:inline-flex;gap:4px;align-items:center">
-                        <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
-                        <el-button size="small" disabled>重启</el-button>
-                      </span>
-                    </el-tooltip>
-                    <!-- 已绑定且停用：禁用 -->
-                    <el-tooltip
-                      v-else-if="prRowBound(row) && !prBindingEnabled(row)"
-                      content="该通道已停用"
-                      placement="top"
-                    >
-                      <span style="display:inline-flex;gap:4px;align-items:center">
-                        <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
-                        <el-button size="small" disabled>重启</el-button>
-                      </span>
-                    </el-tooltip>
-                    <!-- 已绑定 + 非 admin 无租约：禁用 -->
-                    <el-tooltip
-                      v-else-if="prRowBound(row) && prActionLeaseBlocked(row)"
-                      content="需持有目标设备租约"
-                      placement="top"
-                    >
-                      <span style="display:inline-flex;gap:4px;align-items:center">
-                        <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
-                        <el-button size="small" disabled>重启</el-button>
-                      </span>
-                    </el-tooltip>
-                    <!-- admin 未绑定 / admin 已绑启用 / 非 admin 持租：可操作 -->
-                    <span
-                      v-else
-                      style="display:inline-flex;gap:4px;flex-wrap:wrap;align-items:center"
-                    >
-                      <el-tooltip
-                        :disabled="prSwitchKnown(row)"
-                        content="状态未知（等待端侧上报/心跳）"
-                        placement="top"
-                      >
-                        <span style="display:inline-flex;align-items:center">
-                          <el-switch
-                            size="small"
-                            :model-value="prSwitchOn(row)"
-                            :disabled="!prSwitchKnown(row) || prIsActionBusy(row)"
-                            :loading="prIsActionBusy(row)"
-                            @change="(v) => onPrPowerSwitch(row, v)"
-                          />
-                        </span>
-                      </el-tooltip>
-                      <el-button
-                        size="small"
-                        :loading="prIsActionBusy(row)"
-                        :disabled="prIsActionBusy(row)"
-                        @click="doPrPowerCycle(row)"
-                      >重启</el-button>
-                      <el-input-number
-                        size="small"
-                        :model-value="prGetHoldMs(row)"
-                        :min="500"
-                        :max="30000"
-                        :step="500"
-                        controls-position="right"
-                        style="width:110px"
-                        :disabled="prIsActionBusy(row) || prHoldFollowsHub(row)"
-                        @update:model-value="(v) => prSetHoldMs(row, v)"
-                      />
-                      <span class="comres-muted" style="font-size:11px">
-                        {{ prHoldFollowsHub(row) ? 'ms·跟随端侧' : 'ms' }}
-                      </span>
-                      <el-button
-                        v-if="me.role === 'admin'"
-                        size="small"
-                        link
-                        type="primary"
-                        :loading="prIsActionBusy(row)"
-                        :disabled="prIsActionBusy(row)"
-                        @click="doPrPowerQuery(row)"
-                      >查询</el-button>
-                      <el-button
-                        v-if="me.role === 'admin'"
-                        size="small"
-                        :disabled="prIsActionBusy(row) || !prBindingEnabled(row)"
-                        @click="openPrRebootDlg(row)"
-                      >重启测试</el-button>
-                      <el-button
-                        v-if="prFailPhase(row) === 'power_on'"
-                        size="small"
-                        type="danger"
-                        plain
-                        :loading="prIsActionBusy(row)"
-                        :disabled="prIsActionBusy(row)"
-                        @click="doPrCompensateOn(row)"
-                      >补偿开</el-button>
-                    </span>
-                    <el-button
-                      v-if="!prRowBound(row) && me.role === 'admin'"
-                      size="small"
-                      type="primary"
-                      link
-                      :disabled="!row.endpoint"
-                      @click="openPrBind(row)"
-                    >绑定</el-button>
-                    <el-button
-                      v-else-if="me.role === 'admin'"
-                      size="small"
-                      type="danger"
-                      link
-                      :disabled="prIsActionBusy(row)"
-                      @click="doPrUnbind(row)"
-                    >解绑</el-button>
-                  </div>
+                  {{ (prDeviceOverview || []).filter(d => d.node_id === row.node_id && d.status === 'online').length }}
+                  /
+                  {{ (prDeviceOverview || []).filter(d => d.node_id === row.node_id).length }}
                 </template>
               </el-table-column>
             </el-table>
+            <el-empty v-if="!prLoading && !(prNodes || []).length" :description="PR_NO_NODES_HINT" />
           </el-card>
+
+          <!-- 资源视图：插线板总览 + 选中详情 -->
+          <template v-else-if="prTab === 'pool'">
+            <el-card shadow="never" class="comres-panel" v-loading="prLoading" style="margin-bottom:12px">
+              <template #header>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span>插线板总览
+                    <el-tag v-if="prPoolNodeFilter" size="small" type="info" style="margin-left:8px" closable
+                            @close="clearPrPoolNodeFilter">
+                      节点 {{ prNodeDisplayName(prPoolNodeFilter) }}
+                    </el-tag>
+                  </span>
+                  <el-input
+                    v-model="prDevSearch"
+                    size="small"
+                    clearable
+                    placeholder="搜索 ID / 名称 / 位置"
+                    style="width:240px"
+                  />
+                </div>
+              </template>
+              <el-table
+                :data="prFilteredDevices"
+                border
+                size="small"
+                stripe
+                highlight-current-row
+                :row-class-name="({ row }) => prDeviceKey(row) === prSelectedKey ? 'pr-row-selected' : ''"
+                @row-click="selectPrDevice"
+              >
+                <el-table-column prop="power_dev" label="设备 ID" min-width="110" show-overflow-tooltip />
+                <el-table-column prop="name" label="名称" min-width="100" show-overflow-tooltip>
+                  <template #default="{ row }">{{ row.name || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="位置" min-width="120" show-overflow-tooltip>
+                  <template #default="{ row }">{{ row.location || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="驱动/机型" min-width="140" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    {{ [row.driver, row.com].filter(Boolean).join(' · ') || '—' }}
+                  </template>
+                </el-table-column>
+                <el-table-column prop="com" label="COM" width="90" show-overflow-tooltip>
+                  <template #default="{ row }">{{ row.com || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="通道数" width="80">
+                  <template #default="{ row }">{{ row.channels }}</template>
+                </el-table-column>
+                <el-table-column label="在线状态" width="130">
+                  <template #default="{ row }">
+                    <el-tag size="small" :type="prDeviceStatusMeta(row.status).type">
+                      {{ prDeviceStatusMeta(row.status).label }}
+                    </el-tag>
+                    <span class="comres-muted" style="margin-left:4px;font-size:11px">
+                      {{ row.online_channels }}/{{ row.channels }}
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="已绑定" width="90">
+                  <template #default="{ row }">{{ row.bound_channels }}</template>
+                </el-table-column>
+                <el-table-column label="所属节点" min-width="140" show-overflow-tooltip>
+                  <template #default="{ row }">{{ prNodeDisplayName(row.node_id) }}</template>
+                </el-table-column>
+              </el-table>
+              <el-empty
+                v-if="!prLoading && !(prFilteredDevices || []).length"
+                :description="(prNodes || []).length ? '暂无电源设备' : PR_NO_NODES_HINT"
+              />
+            </el-card>
+
+            <el-card v-if="prSelectedDevice" shadow="never" class="comres-panel">
+              <template #header>
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <span>插线板详情：{{ prSelectedDevice.power_dev }}
+                    <span v-if="prSelectedDevice.name" class="comres-muted">（{{ prSelectedDevice.name }}）</span>
+                  </span>
+                  <el-button size="small" link @click="selectPrDevice(null)">清除选中</el-button>
+                </div>
+              </template>
+              <el-descriptions :column="2" border size="small" style="margin-bottom:12px">
+                <el-descriptions-item label="位置">{{ prSelectedDevice.location || '—' }}</el-descriptions-item>
+                <el-descriptions-item label="所属节点">{{ prNodeDisplayName(prSelectedDevice.node_id) }}</el-descriptions-item>
+                <el-descriptions-item label="驱动与 COM">
+                  {{ [prSelectedDevice.driver, prSelectedDevice.com].filter(Boolean).join(' · ') || '—' }}
+                </el-descriptions-item>
+                <el-descriptions-item label="通道数">{{ prSelectedDevice.channels }}</el-descriptions-item>
+                <el-descriptions-item label="端点基址" :span="2">
+                  <span class="mono">{{ (prSelectedChannels[0] && prSelectedChannels[0].endpoint) || '—' }}</span>
+                </el-descriptions-item>
+              </el-descriptions>
+              <el-table :data="prSelectedChannels" border size="small" stripe>
+                <el-table-column label="通道" width="80">
+                  <template #default="{ row }">CH{{ row.channel }}</template>
+                </el-table-column>
+                <el-table-column prop="endpoint" label="端点" min-width="160" show-overflow-tooltip />
+                <el-table-column label="位置" min-width="120" show-overflow-tooltip>
+                  <template #default="{ row }">{{ prLocationText(row) }}</template>
+                </el-table-column>
+                <el-table-column prop="state" label="状态" width="90">
+                  <template #default="{ row }">{{ row.state || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="绑定目标" min-width="160" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    <template v-if="prRowBound(row)">
+                      <a class="pr-device-link" href="javascript:;"
+                         @click.prevent="openPrDevicePage(prBoundDeviceId(row))">
+                        {{ prDeviceName(prBoundDeviceId(row)) || prBoundDeviceId(row) }}
+                      </a>
+                      <span v-if="prBoundSlot(row) != null" class="comres-muted">({{ prBoundSlot(row) }})</span>
+                    </template>
+                    <span v-else>-</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="操作" min-width="280" fixed="right">
+                  <template #default="{ row }">
+                    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px">
+                      <el-tooltip v-if="!prRowBound(row) && me.role !== 'admin'" content="请先绑定目标设备" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-tooltip v-else-if="prRowBound(row) && !prBindingEnabled(row)" content="该通道已停用" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-tooltip v-else-if="prRowBound(row) && prActionLeaseBlocked(row)" content="需持有目标设备租约" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <span v-else style="display:inline-flex;gap:4px;flex-wrap:wrap;align-items:center">
+                        <el-switch
+                          size="small"
+                          :model-value="prSwitchOn(row)"
+                          :disabled="!prSwitchKnown(row) || prIsActionBusy(row)"
+                          :loading="prIsActionBusy(row)"
+                          @change="(v) => onPrPowerSwitch(row, v)"
+                        />
+                        <el-button size="small" :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
+                                   @click="doPrPowerCycle(row)">重启</el-button>
+                        <el-button v-if="!prRowBound(row) && me.role === 'admin'" size="small" type="primary" link
+                                   :disabled="!row.endpoint" @click="openPrBind(row)">绑定</el-button>
+                        <el-button v-else-if="me.role === 'admin'" size="small" type="danger" link
+                                   :disabled="prIsActionBusy(row)" @click="doPrUnbind(row)">解绑</el-button>
+                      </span>
+                    </div>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-card>
+            <el-alert v-else type="info" :closable="false" show-icon
+                      title="点击上方插线板一行可查看通道状态与绑定" style="margin-top:4px" />
+          </template>
+
+          <!-- 设置：统计 + 手工添加 + 按节点通道表 -->
+          <template v-else-if="prTab === 'settings'">
+            <el-card shadow="never" class="comres-panel" style="margin-bottom:12px">
+              <template #header><span>PowerRes 设置</span></template>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+                <el-tag size="small" type="info">设备 {{ prStats.devices }}</el-tag>
+                <el-tag size="small" type="info">通道 {{ prStats.channels }}</el-tag>
+                <el-tag size="small" :type="prStats.bound ? 'success' : 'info'">已绑定 {{ prStats.bound }}</el-tag>
+                <el-button v-if="me.role === 'admin'" size="small" type="primary" plain
+                           :disabled="prUnsupported" @click="openPrAdd">手工添加资源</el-button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <el-select
+                  v-model="prNodeId"
+                  placeholder="按节点筛选通道表"
+                  filterable
+                  clearable
+                  style="width:280px"
+                  @change="onPrNodeChange"
+                >
+                  <el-option
+                    v-for="n in prNodes"
+                    :key="n.node_id"
+                    :label="(n.display_name || n.node_id) + ' (' + n.node_id + ')'"
+                    :value="n.node_id"
+                  />
+                </el-select>
+              </div>
+            </el-card>
+            <el-card shadow="never" class="comres-panel" v-loading="prLoading">
+              <template #header>
+                <span>通道表（/api/powerres/inventory）</span>
+              </template>
+              <el-empty
+                v-if="!prLoading && prNodeId && !(prItems || []).length && !prError"
+                description="该节点暂无电源资源，可点「手工添加资源」建档"
+              />
+              <el-empty
+                v-else-if="!prLoading && !prNodeId"
+                :description="(prNodes || []).length ? '请选择节点以查看电源通道' : PR_NO_NODES_HINT"
+              />
+              <el-table
+                v-else-if="(prItems || []).length"
+                :data="prItems"
+                border
+                size="small"
+                stripe
+              >
+                <el-table-column prop="power_dev" label="电源设备" min-width="120" show-overflow-tooltip />
+                <el-table-column prop="name" label="名称" min-width="100" show-overflow-tooltip>
+                  <template #default="{ row }">{{ row.name || '—' }}</template>
+                </el-table-column>
+                <el-table-column prop="com" label="COM" width="90" show-overflow-tooltip>
+                  <template #default="{ row }">{{ row.com || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="通道" width="80">
+                  <template #default="{ row }">CH{{ row.channel }}</template>
+                </el-table-column>
+                <el-table-column prop="endpoint" label="端点" min-width="160" show-overflow-tooltip>
+                  <template #default="{ row }">{{ row.endpoint || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="位置" min-width="120" show-overflow-tooltip>
+                  <template #default="{ row }">{{ prLocationText(row) }}</template>
+                </el-table-column>
+                <el-table-column label="来源" min-width="140" show-overflow-tooltip>
+                  <template #default="{ row }">{{ prSourceText(row) || '—' }}</template>
+                </el-table-column>
+                <el-table-column prop="state" label="当前状态" width="100">
+                  <template #default="{ row }">{{ row.state || '—' }}</template>
+                </el-table-column>
+                <el-table-column label="启用" width="80">
+                  <template #default="{ row }">
+                    <el-tag v-if="prRowBound(row) && !prBindingEnabled(row)" size="small" type="info">停用</el-tag>
+                    <el-tag v-else-if="prRowBound(row)" size="small" type="success">启用</el-tag>
+                    <span v-else class="comres-muted">—</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="绑定目标" min-width="160" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    <template v-if="prRowBound(row)">
+                      <a class="pr-device-link" href="javascript:;"
+                         :title="'设备详情 ' + prBoundDeviceId(row)"
+                         @click.prevent="openPrDevicePage(prBoundDeviceId(row))"
+                      >{{ prDeviceName(prBoundDeviceId(row)) || prBoundDeviceId(row) }}</a>
+                      <span v-if="prBoundSlot(row) != null" class="comres-muted">({{ prBoundSlot(row) }})</span>
+                    </template>
+                    <span v-else>-</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="操作" min-width="380" fixed="right">
+                  <template #default="{ row }">
+                    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px">
+                      <el-tooltip v-if="!prRowBound(row) && me.role !== 'admin'" content="请先绑定目标设备" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-tooltip v-else-if="prRowBound(row) && !prBindingEnabled(row)" content="该通道已停用" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-tooltip v-else-if="prRowBound(row) && prActionLeaseBlocked(row)" content="需持有目标设备租约" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <span v-else style="display:inline-flex;gap:4px;flex-wrap:wrap;align-items:center">
+                        <el-tooltip :disabled="prSwitchKnown(row)" content="状态未知（等待端侧上报/心跳）" placement="top">
+                          <span style="display:inline-flex;align-items:center">
+                            <el-switch size="small" :model-value="prSwitchOn(row)"
+                                       :disabled="!prSwitchKnown(row) || prIsActionBusy(row)"
+                                       :loading="prIsActionBusy(row)"
+                                       @change="(v) => onPrPowerSwitch(row, v)" />
+                          </span>
+                        </el-tooltip>
+                        <el-button size="small" :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
+                                   @click="doPrPowerCycle(row)">重启</el-button>
+                        <el-input-number size="small" :model-value="prGetHoldMs(row)" :min="500" :max="30000"
+                                         :step="500" controls-position="right" style="width:110px"
+                                         :disabled="prIsActionBusy(row) || prHoldFollowsHub(row)"
+                                         @update:model-value="(v) => prSetHoldMs(row, v)" />
+                        <span class="comres-muted" style="font-size:11px">
+                          {{ prHoldFollowsHub(row) ? 'ms·跟随端侧' : 'ms' }}
+                        </span>
+                        <el-button v-if="me.role === 'admin'" size="small" link type="primary"
+                                   :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
+                                   @click="doPrPowerQuery(row)">查询</el-button>
+                        <el-button v-if="me.role === 'admin'" size="small"
+                                   :disabled="prIsActionBusy(row) || !prBindingEnabled(row)"
+                                   @click="openPrRebootDlg(row)">重启测试</el-button>
+                        <el-button v-if="prFailPhase(row) === 'power_on'" size="small" type="danger" plain
+                                   :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
+                                   @click="doPrCompensateOn(row)">补偿开</el-button>
+                      </span>
+                      <el-button v-if="!prRowBound(row) && me.role === 'admin'" size="small" type="primary" link
+                                 :disabled="!row.endpoint" @click="openPrBind(row)">绑定</el-button>
+                      <el-button v-else-if="me.role === 'admin'" size="small" type="danger" link
+                                 :disabled="prIsActionBusy(row)" @click="doPrUnbind(row)">解绑</el-button>
+                    </div>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-card>
+          </template>
         </template>
 
         <el-dialog v-model="prBindDlg.visible" title="绑定电源通道" width="600px" append-to-body>

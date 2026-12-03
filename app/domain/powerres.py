@@ -147,6 +147,111 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
     return out
 
 
+_FAIL_STATES = frozenset({
+    "fail", "failed", "error", "offline", "unreachable", "down",
+})
+
+
+def _channel_online(state) -> bool:
+    """通道是否视为在线：有状态且非失败类。"""
+    if state is None:
+        return False
+    text = str(state).strip().lower()
+    if not text:
+        return False
+    return text not in _FAIL_STATES
+
+
+def _channel_failed(state) -> bool:
+    if state is None:
+        return False
+    text = str(state).strip().lower()
+    return text in _FAIL_STATES
+
+
+def aggregate_devices(items: list[dict] | None) -> list[dict]:
+    """把通道级 inventory 行聚合成插线板（设备）总览行。
+
+    多设备 / 多通道 / 部分离线 / 未绑定均可测；不改 inventory API。
+    返回按 (node_id, power_dev) 排序的设备列表。
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for row in items or []:
+        if not isinstance(row, dict):
+            continue
+        nid = str(row.get("node_id") or "").strip()
+        pdev = str(row.get("power_dev") or "").strip()
+        if not nid or not pdev:
+            continue
+        groups.setdefault((nid, pdev), []).append(row)
+
+    out: list[dict] = []
+    for key in sorted(groups.keys()):
+        rows = sorted(
+            groups[key],
+            key=lambda r: (r.get("channel") is None, r.get("channel") or 0),
+        )
+        head = rows[0]
+        channels = len(rows)
+        online_n = sum(1 for r in rows if _channel_online(r.get("state")))
+        fail_n = sum(1 for r in rows if _channel_failed(r.get("state")))
+        bound_n = sum(
+            1 for r in rows
+            if r.get("bound") is True
+            or (isinstance(r.get("bound"), dict) and r.get("bound"))
+            or r.get("bound_device_id")
+        )
+        if fail_n and online_n:
+            status = "partial"
+        elif fail_n:
+            status = "failed"
+        elif online_n == channels and channels > 0:
+            status = "online"
+        elif online_n:
+            status = "partial"
+        else:
+            status = "unknown"
+        location = None
+        for r in rows:
+            loc = r.get("location")
+            if loc is not None and str(loc).strip():
+                location = str(loc).strip()
+                break
+        driver = None
+        for r in rows:
+            drv = r.get("driver")
+            if drv is not None and str(drv).strip():
+                driver = str(drv).strip()
+                break
+        name = None
+        for r in rows:
+            nm = r.get("name")
+            if nm is not None and str(nm).strip():
+                name = str(nm).strip()
+                break
+        com = None
+        for r in rows:
+            c = r.get("com")
+            if c is not None and str(c).strip():
+                com = str(c).strip()
+                break
+        out.append({
+            "node_id": key[0],
+            "power_dev": key[1],
+            "name": name,
+            "location": location,
+            "driver": driver,
+            "com": com,
+            "channels": channels,
+            "online_channels": online_n,
+            "failed_channels": fail_n,
+            "bound_channels": bound_n,
+            "status": status,
+            "channel_rows": rows,
+        })
+    return out
+
+
 def overview(session: Session) -> dict:
     """只返回有电源 inventory 或已有绑定的节点（供前端下拉）。"""
     inv_node_ids = {

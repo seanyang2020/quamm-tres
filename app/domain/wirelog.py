@@ -680,8 +680,21 @@ def _console_url_effective(node, cfg: dict | None = None) -> str:
     return f"http://{host}:{http_port}/"
 
 
+def _registered_location(node) -> str | None:
+    """deskserialhub 0.4.61+ 物理登记位置（config_json.location）。"""
+    cfg = _config_dict(node)
+    raw = cfg.get("location")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text[:64] if text else None
+
+
 def _node_location(node) -> dict:
-    """节点详情顶层 location（deskserialhub 0.4.55+ 外部视角）。"""
+    """节点详情顶层 location（deskserialhub 0.4.55+ 外部视角）。
+
+    0.4.61+：``location`` 键为物理登记位置字符串；其余为接入视角字段。
+    """
     cfg = _config_dict(node)
     tcp_base = cfg.get("tcp_base_port")
     tcp_count = cfg.get("tcp_port_count")
@@ -699,6 +712,8 @@ def _node_location(node) -> dict:
     else:
         platform = None
     return {
+        # 物理登记位置字符串（无则 None；旧客户端未上报）
+        "location": _registered_location(node),
         "machine_name": node.display_name,
         "ip": node.ip,
         "advertise_host": (str(cfg["advertise_host"]).strip()
@@ -888,6 +903,8 @@ def _node_brief(session, node, auth_map=None, apply_rows=None):
         "console_url": console_url or None,
         "http_port": _config_http_port(cfg),
         "console_url_effective": _console_url_effective(node, cfg),
+        # deskserialhub 0.4.61+：物理登记位置（列表「位置」列）
+        "location": _registered_location(node),
     }
 
 

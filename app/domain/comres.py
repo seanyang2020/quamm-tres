@@ -126,10 +126,12 @@ def _write_app_version_fields(node: WireLogNode, payload: dict) -> None:
 
 
 # deskserialhub 0.4.55+ 心跳「外部视角」位置字段；缺失跳过，不清空已有值。
+# 0.4.61+ 另报物理登记位置字符串 location（≤64）。
 _LOCATION_STR_KEYS = (
-    "advertise_host", "console_url", "machine_name", "platform",
+    "advertise_host", "console_url", "machine_name", "platform", "location",
 )
 _LOCATION_INT_KEYS = ("tcp_base_port", "tcp_port_count")
+_LOCATION_MAX_LEN = 64
 
 
 def _merge_location_fields(node: WireLogNode, payload: dict | None) -> None:
@@ -137,6 +139,7 @@ def _merge_location_fields(node: WireLogNode, payload: dict | None) -> None:
 
     读 payload 顶层；缺失即跳过（不报错、不覆盖已有值）。
     platform 有值时写入 config_json，供 `_node_platform` 回读。
+    location 字符串截断至 ≤64 字。
     """
     if not isinstance(payload, dict):
         return
@@ -148,6 +151,8 @@ def _merge_location_fields(node: WireLogNode, payload: dict | None) -> None:
         text = str(raw).strip()
         if not text:
             continue
+        if key == "location":
+            text = text[:_LOCATION_MAX_LEN]
         updates[key] = text
     for key in _LOCATION_INT_KEYS:
         raw = payload.get(key)
@@ -162,6 +167,18 @@ def _merge_location_fields(node: WireLogNode, payload: dict | None) -> None:
     cfg = dict(node.config_json or {}) if isinstance(node.config_json, dict) else {}
     cfg.update(updates)
     node.config_json = cfg
+
+
+def registered_location(node: WireLogNode | None) -> str | None:
+    """节点登记位置字符串（config_json.location）；无则 None。"""
+    if node is None:
+        return None
+    cfg = node.config_json if isinstance(node.config_json, dict) else {}
+    raw = cfg.get("location")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text[:_LOCATION_MAX_LEN] if text else None
 
 
 def _node_platform(node: WireLogNode, payload: dict | None) -> str | None:
@@ -1946,6 +1963,7 @@ def _resource_item(b: WireLogPortBinding, node: WireLogNode | None, *,
         "node_id": b.node_id,
         "node_ip": node.ip if node else None,
         "node_status": node.status if node else None,
+        "location": registered_location(node),
         "com": b.com_name,
         "com_key": b.com_key,
         "tcp_port": b.tcp_port,
