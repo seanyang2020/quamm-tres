@@ -428,6 +428,29 @@ def delete_device_route(
         raise _domain_http(e)
 
 
+@router.post("/devices/{device_id}/merge")
+def web_device_duplicate_merge(
+    device_id: str,
+    payload: dict = Body(...),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """v0.54.32：把重复登记设备（device_id）合并进 target_id，源设备置 retired。"""
+    target_id = str(payload.get("target_id") or "").strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail="target_id 必填")
+    try:
+        return catalog.device_duplicate_merge(
+            session,
+            source_id=device_id,
+            target_id=target_id,
+            actor_email=identity.email,
+            is_admin=True,
+        )
+    except DomainError as e:
+        raise _domain_http(e)
+
+
 @router.post("/devices/probe")
 def web_device_probe(
     payload: dict = Body(...),
@@ -2320,6 +2343,8 @@ def _domain_http(exc: DomainError) -> HTTPException:
         "HAS_ACTIVE_LEASE",
         "ADB_CONFIRM_REQUIRED",
         "DEVICE_BUSY",
+        "DEVICE_ADB_CONFLICT",
+        "DEVICE_ADB_MISMATCH",
     ):
         status = 409
     else:

@@ -3,6 +3,27 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.35] - 2026-12-03
+
+### 同 ADB 地址防重复登记（Agent 反馈 bug 修复）
+- 注册唯一校验：`device_register` 新建前按 `(ip, adb_port)` 查非 retired 设备——
+  强身份冲突（可用 MAC/SN 归一化不等）抛 `DEVICE_ADB_CONFLICT`（HTTP 409）；
+  对方有活跃租约且探测无可用身份佐证同一台时同样拒绝（防 DHCP 复用 IP 误改）；
+  其余视为同一台走更新分支（`matched_as=adb_existing`），不再生成第二条 device 记录。
+- `device_update` 改 ip/port 前做同样校验，冲突拒绝。
+- 可申请口径：同 ADB 地址/MAC 存在其它非 retired 设备的，`claimable=false`，
+  返回体新增 `duplicate_of`（冲突方 device_id）与 `claimable_reason="duplicate_adb"`；
+  `leasing._find_available` 候选池跳过重复设备，指定 device_id 申请直接拒绝——
+  展示与分配两道闸，口径统一走 `consistency.find_adb_duplicate_ids`。
+- 存量合并：管理员接口 `POST /api/devices/{device_id}/merge`（body `{"target_id":...}`），
+  源设备置 retired、强身份字段（MAC/SN）搬至 target 后从源清除（防撞唯一索引）、
+  补齐空字段、审计 `device_duplicate_merge`；源有活跃租约报
+  `DEVICE_HAS_ACTIVE_LEASE`，地址/可用 MAC 不匹配报 `DEVICE_ADB_MISMATCH`。
+- 巡检：`consistency.audit_pool` 发现重复登记组时打 warning 日志（不阻塞启动）。
+- 不加 (ip, adb_port) DB 唯一索引（存量已有重复行，迁移会失败），改应用层校验。
+- 测试：新增 `tests/test_device_adb_uniqueness.py`（9 例）；`test_flash` 夹具
+  改为每台设备唯一 IP（原夹具两台共用同一 ADB 地址，正是本次拦截的场景）。
+
 ## [0.54.34] - 2026-12-03
 
 ### COMRes 显示客户端登记位置 + PowerRes 资源视图总览

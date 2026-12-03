@@ -13,11 +13,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.models import Device, ProductType
+
+logger = logging.getLogger(__name__)
 
 
 def _load_eng_config(d: Device) -> dict:
@@ -56,6 +59,25 @@ def _other_devices(session: Session, d: Device):
     )
 
 
+def find_adb_duplicate_ids(session: Session, d: Device) -> list[str]:
+    """公共口径：与 d 同 ADB 地址（ip+adb_port）或同 MAC 的其它非 retired 设备。
+
+    供 check_device 打标（只读提示）与 catalog/leasing 的可申请闸复用，
+    避免两处口径漂移。返回排序去重后的 device_id 列表。
+    """
+    dup_ids: list[str] = []
+    my_ip = (d.ip or "").strip()
+    my_port = d.adb_port or 5555
+    my_mac = (d.mac or "").strip().lower()
+    for other_id, other_ip, other_port, other_mac in _other_devices(session, d):
+        if my_ip and other_ip and other_ip.strip() == my_ip and (other_port or 5555) == my_port:
+            dup_ids.append(other_id)
+            continue
+        if my_mac and other_mac and other_mac.strip().lower() == my_mac:
+            dup_ids.append(other_id)
+    return sorted(set(dup_ids))
+
+
 def check_device(session: Session, d: Device) -> dict[str, Any]:
     """返回单台设备的配置检查结果（给 API 与前端消费）。"""
     payload = _load_eng_config(d)
@@ -85,16 +107,7 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
     verdict = "unknown"
 
     # ---- 重复登记：同 ADB 地址 / 同 MAC ----
-    dup_ids: list[str] = []
-    my_ip = (d.ip or "").strip()
-    my_port = d.adb_port or 5555
-    my_mac = (d.mac or "").strip().lower()
-    for other_id, other_ip, other_port, other_mac in _other_devices(session, d):
-        if my_ip and other_ip and other_ip.strip() == my_ip and (other_port or 5555) == my_port:
-            dup_ids.append(other_id)
-            continue
-        if my_mac and other_mac and other_mac.strip().lower() == my_mac:
-            dup_ids.append(other_id)
+    dup_ids = find_adb_duplicate_ids(session, d)
     if dup_ids:
         issues.append("重复登记：" + "、".join(sorted(set(dup_ids))))
         verdict = "duplicate"
@@ -128,6 +141,7 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
         "expected_defconfig": expected,
         "expected_short": defconfig_short(expected),
         "verdict": verdict,
+        "duplicate_ids": dup_ids,
         "issues": issues,
     }
 
@@ -189,6 +203,14 @@ def audit_pool(session: Session) -> dict[str, Any]:
             continue
         seen_key.add(key)
         dup_groups.append(sorted(group))
+
+    # 存量重复巡检日志（不阻塞、不修改状态）：提示运维用 merge 接口清理
+    if dup_groups:
+        logger.warning(
+            "consistency.audit_pool 发现重复登记 %d 组：%s",
+            len(dup_groups),
+            "; ".join(",".join(g) for g in dup_groups[:10]),
+        )
 
     def _pct(n: int, base: int) -> float:
         return round(100.0 * n / base, 1) if base else 0.0

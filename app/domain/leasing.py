@@ -333,6 +333,13 @@ def _find_available(
         d for d in candidates
         if device_acl.can_use_device(session, d, email, agent_label, is_admin)
     ]
+    # v0.54.32：重复登记闸（第二道，与 _public_device 展示口径并行）——
+    # 同 ADB 地址/MAC 存在其它非 retired 设备的，不进分配候选池。
+    from app.domain import consistency as _consistency
+    candidates = [
+        d for d in candidates
+        if not _consistency.find_adb_duplicate_ids(session, d)
+    ]
     if not candidates:
         return None, False, None
     if require:
@@ -795,6 +802,16 @@ def apply(
                         "locked_by": target_device.locked_by,
                         "reason": target_device.locked_reason,
                     },
+                )
+            # v0.54.32：指定设备申请也不放过重复登记（同 ADB 地址/MAC 有其它记录）
+            from app.domain import consistency as _consistency
+            dup_ids = _consistency.find_adb_duplicate_ids(session, target_device)
+            if dup_ids:
+                raise DomainError(
+                    "DEVICE_ADB_CONFLICT",
+                    f"设备 {target_device.device_id} 与 {dup_ids[0]} 存在重复登记"
+                    "（相同 ADB 地址/MAC），请先由管理员合并后再申请",
+                    {"device_id": target_device.device_id, "duplicate_of": dup_ids[0]},
                 )
             if not (
                 target_device.status == DeviceStatus.AVAILABLE

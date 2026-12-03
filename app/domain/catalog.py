@@ -26,7 +26,12 @@ from app.domain.device_naming import (
     SOURCE_EXPLICIT,
     resolve_device_display_name,
 )
-from app.domain.identity import is_placeholder_mac, is_usable_mac, match_device_by_identity
+from app.domain.identity import (
+    is_placeholder_mac,
+    is_usable_mac,
+    mac_match_key,
+    match_device_by_identity,
+)
 from app.domain.notices import notify_device_unregistered
 from app.domain.probe import probe_device
 from app.models import Device, Lease, ProductType, QueueEntry, WireLogPortBinding
@@ -492,6 +497,16 @@ def _public_device(
         data["capabilities_summary"] = capabilities_summary
     # v0.31：工程配置指纹与一致性结论（Agent 视图也给精简版，便于申请前自查）
     data["config"] = consistency.check_device(session, d)
+    # v0.54.32：重复登记闸——同 ADB 地址/MAC 存在其它非 retired 设备时不可申请。
+    # 与 leasing._find_available 的过滤同口径（consistency.find_adb_duplicate_ids），
+    # 展示与分配两道闸并行。
+    dup_ids = data["config"].get("duplicate_ids") or []
+    if dup_ids:
+        data["claimable"] = False
+        data["duplicate_of"] = dup_ids[0]
+        data["claimable_reason"] = "duplicate_adb"
+    else:
+        data["duplicate_of"] = None
     if not for_agent:
         data.update(
             {
@@ -807,6 +822,63 @@ def _match_existing(session: Session, probe: dict) -> Device | None:
     return device
 
 
+def _adb_conflict_devices(
+    session: Session, ip: str | None, adb_port: int | None, exclude_id: str | None = None
+) -> list[Device]:
+    """同 (ip, adb_port) 的其它非 retired 设备（应用层 ADB 地址唯一校验）。
+
+    v0.54.32：不加 DB 唯一索引（存量已有重复行，迁移会失败），改为查询校验。
+    """
+    ip_n = (ip or "").strip()
+    if not ip_n:
+        return []
+    q = session.query(Device).filter(
+        Device.ip == ip_n,
+        Device.adb_port == (adb_port or 5555),
+        Device.status != DeviceStatus.RETIRED,
+    )
+    if exclude_id:
+        q = q.filter(Device.device_id != exclude_id)
+    return q.order_by(Device.device_id).all()
+
+
+def _identity_conflicts(probe: dict, other: Device) -> bool:
+    """probe 与既有设备的强身份是否矛盾（可用 MAC 或 SN 归一化后不相等）。"""
+    pm = probe.get("mac")
+    om = other.mac
+    if is_usable_mac(pm) and is_usable_mac(om) and mac_match_key(pm) != mac_match_key(om):
+        return True
+    ps = (probe.get("sn") or "").strip() or None
+    osn = (other.sn or "").strip() or None
+    if ps and osn and ps != osn:
+        return True
+    return False
+
+
+def _conflict_error(
+    session: Session, probe: dict, other: Device, extra: dict | None = None
+) -> DomainError:
+    detail = {
+        "conflict_device_id": other.device_id,
+        "conflict_display_name": other.display_name,
+        "conflict_status": other.status,
+        "conflict_adb_address": other.adb_address,
+    }
+    lease = _active_lease_for_device(session, other.device_id)
+    if lease is not None:
+        detail["lease_id"] = lease.get("lease_id")
+        detail["lease_state"] = lease.get("lease_state")
+    if extra:
+        detail.update(extra)
+    return DomainError(
+        "DEVICE_ADB_CONFLICT",
+        f"ADB 地址 {other.adb_address} 已被设备 {other.device_id}"
+        f"（{other.display_name or '未命名'}，{other.status}）登记，"
+        "拒绝重复登记；请先在管理端合并/注销重复设备",
+        detail,
+    )
+
+
 def device_probe(
     session: Session,
     ip: str,
@@ -956,6 +1028,39 @@ def device_register(
 
     warnings: list[str] = []
 
+    # v0.54.32：ADB 地址唯一校验。同 (ip, adb_port) 已有非 retired 设备时：
+    # - 强身份冲突（可用 MAC/SN 归一化不相等）→ 409 拒绝，不新建；
+    # - 对方有活跃租约且本次探测拿不到可用身份佐证同一台 → 409 拒绝
+    #   （避免 DHCP 复用 IP 时把占用中的记录误改成另一台实物）；
+    # - 其余（对方占位/空身份，或身份相等）→ 视为同一台，走更新分支。
+    adb_matched = False
+    probe_ip = (probe.get("ip") or "").strip()
+    if existing is None and probe_ip:
+        conflicts = _adb_conflict_devices(session, probe_ip, probe.get("adb_port", 5555))
+        identity_conflict = None
+        leased_conflict = None
+        for c in conflicts:
+            if _identity_conflicts(probe, c):
+                identity_conflict = c
+                break
+            lease = _active_lease_for_device(session, c.device_id)
+            if lease is not None and leased_conflict is None:
+                leased_conflict = c
+        if identity_conflict is not None:
+            raise _conflict_error(session, probe, identity_conflict)
+        if leased_conflict is not None and not (
+            is_usable_mac(probe.get("mac")) or (probe.get("sn") or "").strip()
+        ):
+            raise _conflict_error(session, probe, leased_conflict)
+        if conflicts:
+            # 同一实物重复注册：不新建，改为更新命中设备
+            existing = conflicts[0]
+            warnings.append(
+                "检测到相同 ADB 地址的已有设备 "
+                f"{existing.device_id}，本次注册按更新处理（matched_by=adb），未新建"
+            )
+            adb_matched = True
+
     now = utcnow()
     if existing is not None:
         # 认定为已有设备：更新 IP/版本/位置，不新建（10 §4 结果 A）
@@ -989,7 +1094,7 @@ def device_register(
         device.register_agent = agent_info
         if final_model != "unknown_model":
             device.model_class = final_model
-        matched_as = "existing"
+        matched_as = "adb_existing" if adb_matched else "existing"
         # 已有设备：仅显式 display_name 非空时更新名称，空值/旧 note 不覆盖用户自定义名。
         explicit_name = (display_name or "").strip()[:128]
         if explicit_name:
@@ -1000,49 +1105,50 @@ def device_register(
         resolved_name = device.display_name
     else:
         # 新建：生产只落 real/serial；mock 仅 allow_mock_probe=True 的开发/测试可落
-        if form_source == ProbeSource.MOCK:
-            new_source = ProbeSource.MOCK  # 已通过 _resolve_probe_source 闸门
-        elif form_source in ProbeSource.PRODUCTION_SOURCES:
-            new_source = form_source
-        else:
-            raise DomainError(
-                "INVALID_PROBE_SOURCE",
-                f"新建设备 source 只能是 real/serial，拒绝 {form_source!r}",
-                {"source": form_source},
+        if existing is None:
+            if form_source == ProbeSource.MOCK:
+                new_source = ProbeSource.MOCK  # 已通过 _resolve_probe_source 闸门
+            elif form_source in ProbeSource.PRODUCTION_SOURCES:
+                new_source = form_source
+            else:
+                raise DomainError(
+                    "INVALID_PROBE_SOURCE",
+                    f"新建设备 source 只能是 real/serial，拒绝 {form_source!r}",
+                    {"source": form_source},
+                )
+            resolved_name, name_source = resolve_device_display_name(
+                explicit_display_name=display_name,
+                legacy_note=note,
+                product_display_name=product_display,
+                model_class=final_model,
+                position_code=position_code,
             )
-        resolved_name, name_source = resolve_device_display_name(
-            explicit_display_name=display_name,
-            legacy_note=note,
-            product_display_name=product_display,
-            model_class=final_model,
-            position_code=position_code,
-        )
-        new_mac = probe.get("mac") if is_usable_mac(probe.get("mac")) else None
-        device = Device(
-            device_id=new_device_id(),
-            display_name=resolved_name,
-            model_class=final_model if final_model != "unknown_model" else None,
-            mac=new_mac,
-            sn=probe.get("sn"),
-            asset_tag=probe.get("asset_tag"),
-            position_code=position_code,
-            owner=owner,
-            status=DeviceStatus.PENDING,
-            health_level=probe.get("level", HealthLevel.L0),
-            registered_by=actor_email,
-            register_channel=RegisterChannel.MCP_AGENT,
-            register_agent=agent_info,
-            source=new_source,
-            ip=probe.get("ip"),
-            adb_port=probe.get("adb_port", 5555),
-            android_version=probe.get("android_version"),
-            build_fingerprint=probe.get("build_fingerprint"),
-            last_seen_at=now if probe.get("level") == HealthLevel.L3 else None,
-            created_at=now,
-        )
-        session.add(device)
-        session.flush()
-        matched_as = "new"
+            new_mac = probe.get("mac") if is_usable_mac(probe.get("mac")) else None
+            device = Device(
+                device_id=new_device_id(),
+                display_name=resolved_name,
+                model_class=final_model if final_model != "unknown_model" else None,
+                mac=new_mac,
+                sn=probe.get("sn"),
+                asset_tag=probe.get("asset_tag"),
+                position_code=position_code,
+                owner=owner,
+                status=DeviceStatus.PENDING,
+                health_level=probe.get("level", HealthLevel.L0),
+                registered_by=actor_email,
+                register_channel=RegisterChannel.MCP_AGENT,
+                register_agent=agent_info,
+                source=new_source,
+                ip=probe.get("ip"),
+                adb_port=probe.get("adb_port", 5555),
+                android_version=probe.get("android_version"),
+                build_fingerprint=probe.get("build_fingerprint"),
+                last_seen_at=now if probe.get("level") == HealthLevel.L3 else None,
+                created_at=now,
+            )
+            session.add(device)
+            session.flush()
+            matched_as = "new"
 
     # 入池门槛：L3 才 available，否则 pending（10 §5）
     if device.health_level == HealthLevel.L3:
@@ -1170,6 +1276,126 @@ def device_unregister(session: Session, device_id: str, actor_email: str, is_adm
     _retire_device(session, d, actor_email)
     session.commit()
     return {"device_id": device_id, "status": DeviceStatus.RETIRED}
+
+
+def device_duplicate_merge(
+    session: Session,
+    source_id: str,
+    target_id: str,
+    actor_email: str,
+    is_admin: bool = False,
+) -> dict:
+    """v0.54.32：存量重复登记合并——把 source（重复行）并入 target，source 置 retired。
+
+    前置：管理员操作；两台都存在且非 retired；同 (ip, adb_port)；source 无活跃租约。
+    合并：target 缺失的非空字段（MAC/SN/asset_tag/firmware/位置/负责人等）由 source 补齐；
+    source 置 retired 并释放串口绑定；审计 action=device_duplicate_merge。
+    """
+    if not is_admin:
+        raise DomainError("FORBIDDEN", "只有管理员可以执行重复设备合并")
+    from app.constants import LeaseState
+    if source_id == target_id:
+        raise DomainError("VALIDATION_ERROR", "source 与 target 不能是同一台设备")
+    src = session.get(Device, source_id)
+    tgt = session.get(Device, target_id)
+    if src is None or tgt is None:
+        raise DomainError("NOT_FOUND", f"device {source_id if src is None else target_id} not found")
+    for d in (src, tgt):
+        if d.status == DeviceStatus.RETIRED or d.retired_at is not None:
+            raise DomainError(
+                "VALIDATION_ERROR",
+                f"设备 {d.device_id} 已注销（retired），无需合并",
+            )
+    # 必须是同一 ADB 地址的重复行（或同 MAC）
+    same_addr = (
+        (src.ip or "").strip()
+        and (src.ip or "").strip() == (tgt.ip or "").strip()
+        and (src.adb_port or 5555) == (tgt.adb_port or 5555)
+    )
+    same_mac = (
+        is_usable_mac(src.mac)
+        and is_usable_mac(tgt.mac)
+        and mac_match_key(src.mac) == mac_match_key(tgt.mac)
+    )
+    if not (same_addr or same_mac):
+        raise DomainError(
+            "DEVICE_ADB_MISMATCH",
+            f"设备 {source_id}({src.adb_address}) 与 {target_id}({tgt.adb_address}) "
+            "不是同一 ADB 地址/MAC，拒绝合并（避免误并不同实物）",
+            {"source_id": source_id, "target_id": target_id},
+        )
+    # 两边都有可用但不同的 MAC → 大概率是两台不同实物（DHCP 复用 IP），拒绝合并
+    if (
+        same_addr
+        and is_usable_mac(src.mac) and is_usable_mac(tgt.mac)
+        and mac_match_key(src.mac) != mac_match_key(tgt.mac)
+    ):
+        raise DomainError(
+            "DEVICE_ADB_MISMATCH",
+            f"设备 {source_id} 与 {target_id} 可用 MAC 不同（{src.mac} vs {tgt.mac}），"
+            "可能是 DHCP 复用 IP 导致的两台不同设备，请人工核实后处理",
+            {"source_id": source_id, "target_id": target_id,
+             "source_mac": src.mac, "target_mac": tgt.mac},
+        )
+
+    active = (
+        session.query(Lease)
+        .filter(Lease.device_id == source_id, Lease.state.in_(LeaseState.ACTIVE))
+        .first()
+    )
+    if active is not None:
+        raise DomainError(
+            "DEVICE_HAS_ACTIVE_LEASE",
+            f"设备 {source_id} 有活跃租约 {active.lease_id}，请等租约结束后再合并",
+            {"lease_id": active.lease_id, "target_id": target_id},
+        )
+    tgt_lease = (
+        session.query(Lease)
+        .filter(Lease.device_id == target_id, Lease.state.in_(LeaseState.ACTIVE))
+        .first()
+    )
+
+    # 字段补齐：target 空/占位，而 source 非空 → 搬过去（不覆盖 target 已有值）
+    merged_fields: list[str] = []
+    if (not tgt.mac or is_placeholder_mac(tgt.mac)) and is_usable_mac(src.mac):
+        tgt.mac = src.mac
+        merged_fields.append("mac")
+    for attr in ("sn", "asset_tag", "firmware_version", "position_code", "owner",
+                 "android_version", "build_fingerprint", "model_class"):
+        s_val = getattr(src, attr, None)
+        t_val = getattr(tgt, attr, None)
+        if s_val and not t_val:
+            setattr(tgt, attr, s_val)
+            merged_fields.append(attr)
+
+    # 强身份字段搬到 target 后必须从 source 清掉，否则撞 uq_device_mac / uq_device_sn
+    src.mac = None
+    src.sn = None
+
+    # source 置 retired + 释放串口绑定
+    released_bindings = _release_serial_bindings_for_device(session, source_id)
+    src.status = DeviceStatus.RETIRED
+    src.retired_at = utcnow()
+    audit.record(
+        session,
+        actor=actor_email,
+        action="device_duplicate_merge",
+        device_id=source_id,
+        detail={
+            "target_id": target_id,
+            "merged_fields": merged_fields,
+            "released_bindings": released_bindings,
+            "source_had_lease": False,
+            "target_lease_id": tgt_lease.lease_id if tgt_lease else None,
+        },
+    )
+    session.commit()
+    return {
+        "device_id": source_id,
+        "status": DeviceStatus.RETIRED,
+        "target_id": target_id,
+        "merged_fields": merged_fields,
+    }
 
 
 def _release_serial_bindings_for_device(session: Session, device_id: str) -> list[dict]:
@@ -1349,10 +1575,16 @@ def device_update(
             if mc is not None and session.get(ProductType, mc) is None:
                 raise DomainError("UNKNOWN_MODEL", f"机型 {mc} 不在机型字典中；请先在「设置 → 设备类型」新增或派生该机型")
             d.model_class = mc
+        # v0.54.32：改 ip/port 前先算目标值，避免与其它设备 ADB 地址重复
+        new_ip = str(take("ip")).strip() if take("ip") is not None else d.ip
+        new_port = int(take("adb_port")) if take("adb_port") is not None else d.adb_port
+        conflicts = _adb_conflict_devices(session, new_ip, new_port, exclude_id=d.device_id)
+        if conflicts:
+            raise _conflict_error(session, {}, conflicts[0])
         if take("ip") is not None:
-            d.ip = str(take("ip")).strip() or None
+            d.ip = new_ip or None
         if take("adb_port") is not None:
-            d.adb_port = int(take("adb_port"))
+            d.adb_port = new_port
         if take("mac") is not None:
             d.mac = str(take("mac")).strip() or None
 

@@ -53,6 +53,9 @@ def _make_device(db, model: str = "QM102V", firmware: str | None = None) -> str:
     session = db.session()
     try:
         device_id = new_device_id()
+        # v0.54.32 起 ADB 地址唯一闸会拦截同 ip:port 的重复登记设备，
+        # 这里给每台设备唯一 IP，避免被当作重复登记而不可申请。
+        seq = session.query(Device).filter(Device.ip.like("10.1.2.%")).count()
         session.add(
             Device(
                 device_id=device_id,
@@ -61,7 +64,7 @@ def _make_device(db, model: str = "QM102V", firmware: str | None = None) -> str:
                 owner="owner@corp.com",
                 status=DeviceStatus.AVAILABLE,
                 health_level=HealthLevel.L3,
-                ip="10.1.2.3",
+                ip=f"10.1.2.{seq + 3}",
                 adb_port=5555,
                 firmware_version=firmware,
                 source="mock",
