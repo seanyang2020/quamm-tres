@@ -1200,18 +1200,21 @@ async function restoreTombstone(row) {
 }
 
 async function removeDevice(row) {
+  const placeholder = isComresPlaceholder(row)
   try {
     await ElMessageBox.confirm(
-      `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
-      + '若该设备仍有活动租约，会先标记待下架、租约结束后自动摘除。',
-      '移除设备',
-      { type: 'warning', confirmButtonText: '移除', cancelButtonText: '取消' },
+      placeholder
+        ? `确定忽略设备「${row.device_id}」（${row.display_name || ''}）？将不再自动登记；不会删除历史记录，可在忽略名单恢复。`
+        : `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
+          + '若该设备仍有活动租约，会先标记待下架、租约结束后自动摘除。',
+      placeholder ? '忽略（不再自动登记）' : '移除设备',
+      { type: 'warning', confirmButtonText: placeholder ? '忽略' : '移除', cancelButtonText: '取消' },
     )
     await api('/api/devices/' + encodeURIComponent(row.device_id), { method: 'DELETE' })
-    ElMessage.success('设备已移除')
+    ElMessage.success(placeholder ? '已忽略，可在忽略名单恢复' : '设备已移除')
     await loadDevices()
   } catch (e) {
-    if (e !== 'cancel') ElMessage.error(e.message || '移除失败')
+    if (e !== 'cancel') ElMessage.error(e.message || '操作失败')
   }
 }
 
@@ -5571,6 +5574,11 @@ function offerCountdown(row) {
 const statusTag = {
   available: 'success', occupied: 'warning', pending: 'info',
   pending_removal: 'warning', retired: 'info', offline: 'danger', maintenance: 'danger',
+  ignored: 'info',
+}
+function statusText(row) { return row.status === 'ignored' ? '已忽略' : row.status }
+function isComresPlaceholder(row) {
+  return !!(row.display_name && String(row.display_name).startsWith('comres-'))
 }
 const legendHealth = [
   { level: 'L3', meaning: '健康，默认可申请' },
@@ -5794,7 +5802,7 @@ const legendRole = [
                       @click="openDeviceWlBindings(row)">串口</el-button>
                   </span>
                 </el-tooltip>
-                <el-button v-if="canEditDevice(row)" link type="danger" size="small" @click="removeDevice(row)">移除</el-button>
+                <el-button v-if="canEditDevice(row)" link type="danger" size="small" @click="removeDevice(row)">{{ isComresPlaceholder(row) ? '忽略' : '移除' }}</el-button>
               </template>
             </el-table-column>
             <el-table-column prop="device_id" label="ID" width="115" show-overflow-tooltip>
@@ -5830,7 +5838,8 @@ const legendRole = [
             </el-table-column>
             <el-table-column label="状态" width="110">
               <template #default="{ row }">
-                <el-tag size="small" :type="statusTag[row.status] || 'info'">{{ row.status }}</el-tag>
+                <el-tag size="small" :type="statusTag[row.status] || 'info'"
+                  :effect="row.status === 'ignored' ? 'plain' : 'light'">{{ statusText(row) }}</el-tag>
                 <el-tooltip v-if="row.locked" :content="'已锁定' + (row.locked_reason ? '：' + row.locked_reason : '') + (row.locked_by ? '（' + row.locked_by + '）' : '')" placement="top">
                   <el-tag size="small" type="warning" style="margin-left: 4px">锁定</el-tag>
                 </el-tooltip>
@@ -9163,17 +9172,20 @@ const legendRole = [
         <el-button :loading="tombLoading" @click="loadTombstones">搜索</el-button>
       </div>
       <el-table :data="tombItems" v-loading="tombLoading" border size="small" max-height="480">
-        <el-table-column prop="match_key" label="match_key" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="display_name" label="设备名" width="160" show-overflow-tooltip>
+        <el-table-column prop="match_key" label="match_key (mac/sn)" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="display_name" label="来源设备名" width="160" show-overflow-tooltip>
           <template #default="{ row }">{{ row.display_name || '-' }}</template>
         </el-table-column>
-        <el-table-column prop="device_id" label="ID" width="130" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.device_id || '-' }}</template>
+        <el-table-column prop="node_id" label="来源节点" width="110" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.node_id || '-' }}</template>
         </el-table-column>
-        <el-table-column prop="reason" label="原因" width="110" />
-        <el-table-column prop="updated_at" label="更新时间" width="160">
-          <template #default="{ row }">{{ formatLocal(row.updated_at) }}</template>
+        <el-table-column prop="created_by" label="操作人" width="120" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.created_by || '-' }}</template>
         </el-table-column>
+        <el-table-column prop="created_at" label="忽略时间" width="150">
+          <template #default="{ row }">{{ formatLocal(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column prop="reason" label="原因" width="100" />
         <el-table-column label="操作" width="120">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="restoreTombstone(row)">恢复自动登记</el-button>

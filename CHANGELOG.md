@@ -3,6 +3,21 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.37] - 2026-12-03
+
+### 移除语义纠偏：占位设备改「忽略（ignored）」，不再借用 retired；人工登记可清忽略名单
+- `DeviceStatus` 新增 `ignored`：`retired` 只表示真退役/报废；手动移除 COMRes 自动占位设备
+  → `status=ignored`（不写 retired_at，保留 owner/registered_by 追溯）+ 写 tombstone。
+- 触发 retired 的路径保持不变：真实设备注销、pending_removal 租约到期、
+  `_retire_superseded_placeholder`、duplicate_merge 源行。
+- 心跳匹配/复用/建档全面跳过 `ignored` 记录（tombstone + status 双保险），端口保持未绑定。
+- 人工入口不受忽略名单拦截：`device_register` / 串口手工登记命中同 MAC/SN 的 tombstone 时
+  自动清除并复活（ignored→pending），审计 `tombstone_cleared_by_manual_register` + 服务日志；
+  恢复按钮（删 tombstone）同样把原记录改回 pending。
+- 列表/统计口径：`ignored` 不进设备总量/离线/待检，只在忽略名单展示。
+- 前端：占位设备按钮改「忽略（不再自动登记）」+ 说明文案；状态列灰色「已忽略」；
+  忽略名单页增加来源节点 / 操作人 / 忽略时间列。
+
 ## [0.54.36] - 2026-12-03
 
 ### 手动移除的 COMRes 自动占位设备不再被心跳复活（忽略名单/tombstone）

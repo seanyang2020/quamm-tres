@@ -694,7 +694,7 @@ def _device_by_mac_key(session: Session, mac_key: str | None) -> "Device | None"
         return None
     rows = (
         session.query(Device)
-        .filter(Device.mac.isnot(None), Device.status != DeviceStatus.RETIRED)
+        .filter(Device.mac.isnot(None), Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
         .all()
     )
     for dev in rows:
@@ -709,7 +709,7 @@ def _device_by_sn(session: Session, sn: str) -> "Device | None":
     for cand in _sn_variants(sn):
         device = (
             session.query(Device)
-            .filter(Device.sn == cand, Device.status != DeviceStatus.RETIRED)
+            .filter(Device.sn == cand, Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
             .first()
         )
         if device is not None:
@@ -722,7 +722,7 @@ def _device_by_ip(session: Session, ip: str) -> "Device | None":
         return None
     return (
         session.query(Device)
-        .filter(Device.ip == ip, Device.status != DeviceStatus.RETIRED)
+        .filter(Device.ip == ip, Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
         .first()
     )
 
@@ -743,7 +743,11 @@ _tombstone_audited: set[str] = set()
 
 def _tombstoned_identity(session: Session, mac: str | None = None,
                          sn: str | None = None) -> str | None:
-    """命中忽略名单返回 match_key，否则 None（mac 归一化 + sn 双键）。"""
+    """命中忽略名单返回 match_key，否则 None（mac 归一化 + sn 双键）。
+
+    v0.54.37 双保险：除 tombstone 表外，status=ignored 的既有记录同样视为
+    命中（防止 tombstone 缺行时自动建档撞唯一索引或复活）。
+    """
     keys: list[str] = []
     if is_usable_mac(mac):
         mk = mac_match_key(mac)
@@ -759,7 +763,20 @@ def _tombstoned_identity(session: Session, mac: str | None = None,
         .filter(ComresDeviceTombstone.match_key.in_(keys))
         .first()
     )
-    return row.match_key if row is not None else None
+    if row is not None:
+        return row.match_key
+    # ignored 记录兜底：同 mac / 同 sn 已被忽略 → 视同 tombstone
+    q = session.query(Device).filter(Device.status == DeviceStatus.IGNORED)
+    if is_usable_mac(mac):
+        mk = mac_match_key(mac)
+        for d in q.filter(Device.mac.isnot(None)).all():
+            if is_usable_mac(d.mac) and mac_match_key(d.mac) == mk:
+                return f"mac:{mk}"
+    if sn_val:
+        d = q.filter(Device.sn == sn_val).first()
+        if d is not None:
+            return f"sn:{sn_val}"
+    return None
 
 
 def _revive_retired_device(device: "Device") -> "Device":

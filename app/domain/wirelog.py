@@ -1169,6 +1169,10 @@ def create_device_from_binding(session, node_id, slot, owner=None,
 
     now = utcnow()
     if existing is not None:
+        # v0.54.37：人工串口登记命中忽略名单 → 清 tombstone 并复活 ignored 记录
+        # （人工入口不拦；心跳自动建档路径不走本函数）
+        from app.domain.catalog import _clear_tombstones_for_device
+        _clear_tombstones_for_device(session, existing, actor or "manual-enroll")
         binding.bound_device_id = existing.device_id
         if existing.ip is None and use_ip:
             existing.ip = use_ip

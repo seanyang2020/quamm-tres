@@ -39,6 +39,9 @@ class DeviceStatus:
     PENDING = "pending"                # 已登记但探不到 / 非 L3，不进可用池
     PENDING_REMOVAL = "pending_removal"  # 有活动租约，挂待下架
     RETIRED = "retired"
+    # v0.54.37：用户手动移除 COMRes 自动占位设备 → 已忽略（不再自动登记）；
+    # 与 retired（真退役）语义分离，不写 retired_at，可在忽略名单恢复。
+    IGNORED = "ignored"
     OFFLINE = "offline"
     MAINTENANCE = "maintenance"
 

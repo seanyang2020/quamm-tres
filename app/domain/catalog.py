@@ -21,6 +21,8 @@ from app.constants import (
     is_claimable,
 )
 import json
+import logging
+
 from app.domain import audit, device_acl
 from app.domain.device_naming import (
     SOURCE_EXPLICIT,
@@ -44,6 +46,8 @@ from app.models import (
 )
 from app.runtime_config import get_runtime_value
 from app.utils import new_device_id, new_flash_id, new_form_id, utcnow
+
+logger = logging.getLogger("quamm-res.catalog")
 
 # 端口健康态：这些视为不可开串口（与 COMRes 灰显口径对齐）
 _SERIAL_BAD_HEALTH = frozenset({"offline", "no_listen"})
@@ -295,7 +299,7 @@ def list_products(session: Session, keyword: str | None = None, only_available: 
     products = q.order_by(ProductType.type_code).all()
 
     # 每个机型统计：总数 / 可用 / 占用 / leased / queued（量级小，Python 侧计数，跨库一致）
-    devices = session.query(Device).filter(Device.status != DeviceStatus.RETIRED).all()
+    devices = session.query(Device).filter(Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED])).all()
     stats: dict[str, dict] = {
         p.type_code: {"total": 0, "available": 0, "occupied": 0, "leased": 0, "queued": 0}
         for p in products
@@ -556,8 +560,8 @@ def list_devices(
     if status:
         q = q.filter(Device.status == status)
     else:
-        # 默认不展示已注销（retired）设备；显式传 status 仍可查询
-        q = q.filter(Device.status != DeviceStatus.RETIRED)
+        # 默认不展示已注销（retired）/已忽略（ignored）设备；显式传 status 仍可查询
+        q = q.filter(Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
     devices = q.order_by(Device.device_id).all()
     if claimable_only:
         # 只把"当前真正可申请"的设备返回给 Agent，避免拿到连不上的机器。
@@ -842,7 +846,7 @@ def _adb_conflict_devices(
     q = session.query(Device).filter(
         Device.ip == ip_n,
         Device.adb_port == (adb_port or 5555),
-        Device.status != DeviceStatus.RETIRED,
+        Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]),
     )
     if exclude_id:
         q = q.filter(Device.device_id != exclude_id)
@@ -1069,6 +1073,10 @@ def device_register(
             adb_matched = True
 
     now = utcnow()
+    # v0.54.37：人工登记命中忽略名单（tombstone）→ 自动清除并复活 ignored 设备。
+    # 只拦自动建档，不拦任何人工登记；心跳自动路径不经过此处。
+    if existing is not None:
+        _clear_tombstones_for_device(session, existing, actor_email)
     if existing is not None:
         # 认定为已有设备：更新 IP/版本/位置，不新建（10 §4 结果 A）
         device = existing
@@ -1280,22 +1288,32 @@ def device_unregister(session: Session, device_id: str, actor_email: str, is_adm
             {"lease_id": active.lease_id},
         )
 
-    _retire_device(session, d, actor_email)
-
-    # v0.54.36：COMRes 自动占位设备（comres_tcp + comres- 前缀名）手动移除时写
-    # 忽略名单（tombstone），防止下一轮心跳按 mac/sn 复活 retired 记录。
-    # 普通设备只 retire，不写 tombstone（保持原行为）。
+    # v0.54.37：语义分流——COMRes 自动占位设备（comres_tcp + comres- 前缀）手动移除
+    # → status=ignored（不借 retired），写忽略名单（tombstone），可恢复；
+    # 普通设备仍走真退役 retired（行为不变）。
     tombstone_written = False
     if (
         d.register_channel == RegisterChannel.COMRES_TCP
         and str(d.display_name or "").startswith("comres-")
     ):
+        # 占位不占位置；释放串口绑定但保留 owner / registered_by 以便追溯
+        d.position_code = None
+        _release_serial_bindings_for_device(session, d.device_id)
+        d.status = DeviceStatus.IGNORED
+        d.retired_at = None
         tombstone_written = _write_comres_tombstones(session, d, actor_email)
+        audit.record(
+            session, actor=actor_email, action="unregister_ignored",
+            device_id=d.device_id,
+            detail={"reason": "user_removed", "tombstoned": tombstone_written},
+        )
+    else:
+        _retire_device(session, d, actor_email)
 
     session.commit()
     return {
         "device_id": device_id,
-        "status": DeviceStatus.RETIRED,
+        "status": DeviceStatus.IGNORED if tombstone_written or d.status == DeviceStatus.IGNORED else DeviceStatus.RETIRED,
         "tombstoned": tombstone_written,
     }
 
@@ -1319,6 +1337,14 @@ def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> b
     if not keys:
         return False
     now = utcnow()
+    # 来源节点：取该设备最近一次串口绑定的 node_id（可空）
+    last_binding = (
+        session.query(WireLogPortBinding)
+        .filter(WireLogPortBinding.bound_device_id == d.device_id)
+        .order_by(WireLogPortBinding.id.desc())
+        .first()
+    )
+    node_id = last_binding.node_id if last_binding is not None else None
     for key in keys:
         row = (
             session.query(ComresDeviceTombstone)
@@ -1330,6 +1356,7 @@ def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> b
                 match_key=key,
                 device_id=d.device_id,
                 display_name=d.display_name,
+                node_id=node_id,
                 created_by=actor_email,
                 reason="user_removed",
                 created_at=now,
@@ -1340,6 +1367,8 @@ def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> b
             row.created_by = actor_email
             row.device_id = d.device_id
             row.display_name = d.display_name
+            if node_id:
+                row.node_id = node_id
         audit.record(
             session, actor=actor_email, action="comres_tombstone_written",
             device_id=d.device_id, detail={"match_key": key, "reason": "user_removed"},
@@ -1365,6 +1394,7 @@ def comres_tombstone_list(session: Session, q: str | None = None) -> list[dict]:
             "match_key": t.match_key,
             "device_id": t.device_id,
             "display_name": t.display_name,
+            "node_id": t.node_id,
             "created_by": t.created_by,
             "reason": t.reason,
             "created_at": t.created_at.isoformat() if t.created_at else None,
@@ -1374,10 +1404,58 @@ def comres_tombstone_list(session: Session, q: str | None = None) -> list[dict]:
     ]
 
 
+def _tombstone_keys_for_device(d: Device) -> list[str]:
+    """设备身份对应的 tombstone 键（mac 归一化 / sn）。"""
+    keys: list[str] = []
+    if is_usable_mac(d.mac):
+        mk = mac_match_key(d.mac)
+        if mk:
+            keys.append(f"mac:{mk}")
+    sn = (d.sn or "").strip()
+    if sn:
+        keys.append(f"sn:{sn}")
+    return keys
+
+
+def _clear_tombstones_for_device(session: Session, d: Device, actor_email: str) -> int:
+    """人工登记命中忽略名单时清除 tombstone 并复活 ignored 设备（pending）。
+
+    只在人工入口调用（device_register）；心跳自动建档不得调用。
+    """
+    keys = _tombstone_keys_for_device(d)
+    if not keys:
+        return 0
+    rows = (
+        session.query(ComresDeviceTombstone)
+        .filter(ComresDeviceTombstone.match_key.in_(keys))
+        .all()
+    )
+    cleared = []
+    for row in rows:
+        cleared.append(row.match_key)
+        session.delete(row)
+    if not cleared:
+        return 0
+    if d.status == DeviceStatus.IGNORED:
+        d.status = DeviceStatus.PENDING
+        d.retired_at = None
+    audit.record(
+        session, actor=actor_email, action="tombstone_cleared_by_manual_register",
+        device_id=d.device_id,
+        detail={"match_keys": cleared, "cleared_by": actor_email},
+    )
+    logger.info(
+        "人工登记清除忽略名单: device=%s match_keys=%s actor=%s",
+        d.device_id, cleared, actor_email,
+    )
+    return len(cleared)
+
+
 def comres_tombstone_remove(
     session: Session, match_key: str, actor_email: str
 ) -> dict:
-    """恢复自动登记：删除 tombstone；下一轮心跳才会重建设备。"""
+    """恢复自动登记：删除 tombstone；原记录 ignored → pending、清 retired_at，
+    下一轮心跳才会重新接管绑定。"""
     key = (match_key or "").strip()
     row = (
         session.query(ComresDeviceTombstone)
@@ -1386,13 +1464,22 @@ def comres_tombstone_remove(
     )
     if row is None:
         raise DomainError("NOT_FOUND", f"tombstone {key} not found")
+    device_id = row.device_id
     session.delete(row)
+    revived = False
+    if device_id:
+        dev = session.get(Device, device_id)
+        if dev is not None and dev.status == DeviceStatus.IGNORED:
+            dev.status = DeviceStatus.PENDING
+            dev.retired_at = None
+            revived = True
     audit.record(
         session, actor=actor_email, action="comres_tombstone_removed",
-        detail={"match_key": key},
+        device_id=device_id,
+        detail={"match_key": key, "revived": revived},
     )
     session.commit()
-    return {"match_key": key, "removed": True}
+    return {"match_key": key, "removed": True, "revived": revived}
 
 
 def device_duplicate_merge(
