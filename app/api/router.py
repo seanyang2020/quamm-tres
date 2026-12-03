@@ -414,15 +414,18 @@ def web_device_update(
 @router.delete("/devices/{device_id}")
 def delete_device_route(
     device_id: str,
+    ignore_port: bool = False,
     identity: web_auth.WebIdentity = Depends(web_auth.require_login),
     session: Session = Depends(get_session),
 ):
+    """0.54.40：comres 占位移除时可通过 ignore_port=false 跳过端口级忽略。"""
     try:
         return catalog.device_unregister(
             session,
             device_id,
             actor_email=identity.email,
             is_admin=(identity.role == "admin"),
+            ignore_port=ignore_port,
         )
     except DomainError as e:
         raise _domain_http(e)
@@ -459,6 +462,27 @@ def web_comres_tombstone_list(
 ):
     """v0.54.36：COMRes 自动占位设备忽略名单（tombstone）。"""
     return {"items": catalog.comres_tombstone_list(session, q=q)}
+
+
+@router.post("/comres/tombstones/port")
+def web_comres_port_tombstone_add(
+    payload: dict = Body(...),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """0.54.40：手动忽略某端口（port:<node_id>:<usb_serial 或 com_name>），
+    该端口换板/换 MAC 也不再自动登记。"""
+    try:
+        return catalog.comres_port_tombstone_add(
+            session,
+            node_id=str(payload.get("node_id") or "").strip(),
+            com_name=str(payload.get("com_name") or "").strip() or None,
+            usb_serial=str(payload.get("usb_serial") or "").strip() or None,
+            actor_email=identity.email,
+            reason=str(payload.get("reason") or "").strip() or "manual",
+        )
+    except DomainError as e:
+        raise _domain_http(e)
 
 
 @router.delete("/comres/tombstones/{match_key}")

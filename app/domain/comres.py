@@ -28,6 +28,7 @@ from app.domain.catalog import DomainError
 from app.domain import wirelog
 from app.domain.identity import (
     comres_tombstone_keys,
+    comres_port_tombstone_key,
     is_usable_mac,
     mac_match_key,
 )
@@ -780,6 +781,22 @@ def _tombstoned_identity(session: Session, mac: str | None = None,
     return None
 
 
+def _tombstoned_port(session: Session, node_id: str | None,
+                     usb_serial: str | None = None,
+                     com_name: str | None = None) -> str | None:
+    """端口级忽略名单命中（0.54.40）：port:<node_id>:<usb_serial 或 com_name>。"""
+    key = comres_port_tombstone_key(node_id, usb_serial=usb_serial,
+                                    com_name=com_name)
+    if not key:
+        return None
+    row = (
+        session.query(ComresDeviceTombstone)
+        .filter(ComresDeviceTombstone.match_key == key)
+        .first()
+    )
+    return row.match_key if row is not None else None
+
+
 def _revive_retired_device(device: "Device") -> "Device":
     """复活 retired 设备：与 catalog 注册命中已有记录一致，落 pending 并清 retired_at。
 
@@ -1287,12 +1304,15 @@ def _fill_device_missing(session: Session, device: Device, port: dict) -> list[s
 
 
 def _create_device_from_port(session: Session, port: dict,
-                             actor: str | None = None) -> Device:
+                             actor: str | None = None,
+                             node_id: str | None = None) -> Device:
     """port 带设备身份（mac，或 fingerprint/device_sn 的 SN）时建档。
 
     ``port.sn`` 是 USB 适配器序列号，不算身份，避免造出 comres-<适配器SN> 这类假设备。
     INSERT 前含 retired 查重：同 mac/sn 已被占用则复用（复活）该记录，避免
     ``uq_device_mac`` / ``uq_device_sn`` 撞唯一索引导致心跳 500。
+    0.54.40：把来源端口写进 device.eng_config.comres_origin（JSON 合并），
+    便于移除占位时反查端口写端口级 tombstone。
     """
     sn, mac, ip = _port_identity(port)
     if not sn and not mac:
@@ -1316,6 +1336,19 @@ def _create_device_from_port(session: Session, port: dict,
         if existed is not None:
             return existed
     now = utcnow()
+    # 0.54.40：来源端口（node_id + COM + 适配器序列号），供移除占位时反查端口
+    origin: dict = {}
+    if node_id and str(node_id).strip():
+        origin["node_id"] = str(node_id).strip()
+    com_val = str(port.get("com") or port.get("com_name") or "").strip()
+    if com_val:
+        origin["com_name"] = com_val
+    usv = str(port.get("usb_serial") or "").strip()
+    if usv:
+        origin["usb_serial"] = usv
+    eng_config = None
+    if origin:
+        eng_config = {"comres_origin": origin}  # 新设备无既有 eng_config，直接写
     device = Device(
         device_id=new_device_id(),
         display_name=f"comres-{sn or mac}",
@@ -1330,6 +1363,8 @@ def _create_device_from_port(session: Session, port: dict,
         source="serial",
         last_seen_at=now,
         created_at=now,
+        eng_config=json.dumps(eng_config, ensure_ascii=False)
+        if eng_config else None,
     )
     session.add(device)
     session.flush()
@@ -1648,13 +1683,34 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
                            })
                 return {"basis": "tombstoned", "device_id": None,
                         "allocated": False, "bound": False}
+            # 0.54.40：设备级未命中再查端口级——同端口换板/换 MAC 也不再建档
+            port_key = _tombstoned_port(
+                session, binding.node_id,
+                usb_serial=port.get("usb_serial"),
+                com_name=binding.com_name,
+            )
+            if port_key:
+                now = utcnow()
+                last = _tombstone_audit_at.get(port_key)
+                if last is None or (now - last).total_seconds() >= _TOMBSTONE_AUDIT_WINDOW_S:
+                    _tombstone_audit_at[port_key] = now
+                    _audit(session, binding.node_id, "comres_auto_skip_port_tombstoned",
+                           result="skip", detail={
+                               "com": binding.com_name, "com_key": binding.com_key,
+                               "match_key": port_key, "sn": sn, "mac": mac,
+                               "usb_serial": port.get("usb_serial"),
+                               "ip": port_ip,
+                           })
+                return {"basis": "port_tombstoned", "device_id": None,
+                        "allocated": False, "bound": False}
             device = _reuse_retired_by_identity(
                 session, mac=mac, sn=sn, ip=port_ip,
             )
             if device is not None:
                 basis = "reused_retired"
             else:
-                device = _create_device_from_port(session, port, actor=local_ip)
+                device = _create_device_from_port(session, port, actor=local_ip,
+                                                  node_id=binding.node_id)
                 basis = "created"
             binding.bound_device_id = device.device_id
             _mark_allocated(binding, by=f"auto:{basis}")

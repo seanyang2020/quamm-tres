@@ -93,6 +93,24 @@ def comres_tombstone_keys(mac: str | None, sn: str | None) -> list[str]:
     return keys
 
 
+def comres_port_tombstone_key(
+    node_id: str | None, usb_serial: str | None = None,
+    com_name: str | None = None,
+) -> str | None:
+    """端口级忽略名单 match_key（0.54.40）：``port:<node_id>:<usb_serial 或 com_name>``。
+
+    优先 usb_serial（适配器序列号，换板不变）；缺 usb_serial 用 com_name 兜底。
+    catalog（写）与 comres（心跳查询）共用，禁止各自另拼。
+    """
+    nid = (node_id or "").strip()
+    if not nid:
+        return None
+    ident = (usb_serial or "").strip() or (com_name or "").strip()
+    if not ident:
+        return None
+    return f"port:{nid}:{ident}"
+
+
 def match_device_by_identity(
     session: Session,
     probe: dict,

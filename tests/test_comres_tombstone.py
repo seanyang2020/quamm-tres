@@ -396,3 +396,188 @@ def test_create_device_from_port_rejects_tombstoned(session):
     with pytest.raises(comres.DomainError):
         comres._create_device_from_port(
             session, {"identity": {"mac": MAC, "sn": SN}}, actor="t")
+
+
+# ---------- 0.54.40：端口级忽略 ----------
+
+USB = "1a86:7523:1-9.2"
+NODE_PORT_KEY = None  # 每用例按 node_id 现算
+
+
+def _port_key(session, p, *, usb=USB, com="COM4"):
+    from app.domain.identity import comres_port_tombstone_key
+    return comres_port_tombstone_key(p["node_id"], usb_serial=usb, com_name=com)
+
+
+def _hb2(session, p, *, com="COM4", mac="", sn="", ip="", usb=USB,
+         local_ip="172.16.1.10"):
+    return comres.heartbeat(session, p["node_token"], {
+        "node_id": p["node_id"], "local_ip": local_ip,
+        "ports": [{
+            "com": com, "endpoint": f"tcp://{local_ip}:9204",
+            "health_state": "online", "usb_serial": usb,
+            "fingerprint": _fp(mac=mac, sn=sn, ip=ip),
+        }],
+    })
+
+
+def test_port_tombstone_blocks_heartbeat_even_new_mac(session):
+    """端口级 tombstone 命中 → 心跳不建档；同端口换 MAC 也不建。"""
+    p = wirelog.provision_host(session, display_name="port-t1", operator="t")
+    key = _port_key(session, p)
+    catalog.comres_port_tombstone_add(
+        session, node_id=p["node_id"], com_name="COM4", usb_serial=USB,
+        actor_email="a@x")
+    session.expire_all()
+    assert session.query(ComresDeviceTombstone).filter_by(
+        match_key=key, kind="port").one() is not None
+
+    n_before = session.query(Device).count()
+    r = _hb2(session, p, mac=MAC, sn=SN)
+    session.expire_all()
+    assert r["ports"][0].get("device_id") is None
+    assert session.query(Device).count() == n_before
+    # 换一块板（新 MAC）也不建档
+    r = _hb2(session, p, mac="aa:bb:cc:99:88:77")
+    session.expire_all()
+    assert r["ports"][0].get("device_id") is None
+    assert session.query(Device).count() == n_before
+    evs = session.query(WireLogAudit).filter_by(
+        action="comres_auto_skip_port_tombstoned").all()
+    assert evs
+    assert key in json.loads(evs[-1].detail or "{}")["match_key"]
+
+
+def test_unregister_placeholder_writes_port_tombstone(session):
+    """移除占位（心跳建档，带 usb_serial）→ 同时写设备级 + 端口级 key。"""
+    p = wirelog.provision_host(session, display_name="port-t2", operator="t")
+    hb = _hb2(session, p, mac=MAC, sn=SN)
+    device_id = hb["ports"][0]["bound_device_id"]
+    session.expire_all()
+    d = session.get(Device, device_id)
+    # 建档时记录来源端口
+    origin = (json.loads(d.eng_config) or {}).get("comres_origin")
+    assert origin["node_id"] == p["node_id"]
+    assert origin["com_name"] == "COM4"
+    assert origin["usb_serial"] == USB
+
+    _unregister(session, device_id)
+    session.expire_all()
+    rows = session.query(ComresDeviceTombstone).all()
+    kinds = {t.match_key: t.kind for t in rows}
+    assert kinds.get(f"mac:{mac_match_key(MAC)}") == "device"
+    assert kinds.get(_port_key(session, p)) == "port"
+    port_row = session.query(ComresDeviceTombstone).filter_by(
+        kind="port").one()
+    assert port_row.node_id == p["node_id"]
+    assert port_row.com_name == "COM4"
+    assert port_row.usb_serial == USB
+
+
+def test_restore_port_tombstone_then_heartbeat_creates(session):
+    """恢复端口级 → 下一轮心跳可建档（换板新 MAC 也建）。"""
+    p = wirelog.provision_host(session, display_name="port-t3", operator="t")
+    key = _port_key(session, p)
+    catalog.comres_port_tombstone_add(
+        session, node_id=p["node_id"], com_name="COM4", usb_serial=USB,
+        actor_email="a@x")
+    n_before = session.query(Device).count()
+    _hb2(session, p, mac=MAC, sn=SN)
+    session.expire_all()
+    assert session.query(Device).count() == n_before
+
+    r = catalog.comres_tombstone_remove(session, key, actor_email="a@x")
+    assert r["kind"] == "port" and r["removed"] is True
+    hb = _hb2(session, p, mac="aa:bb:cc:99:88:66")
+    session.expire_all()
+    assert hb["ports"][0]["bound_device_id"]
+    assert session.query(Device).count() == n_before + 1
+
+
+def test_manual_register_clears_port_tombstone(session):
+    """人工登记命中端口级 → 清 tombstone（detail 带 kind）+ 审计。"""
+    from datetime import timedelta
+    from app.domain.catalog import form_store, _RegistrationForm
+    from app.utils import new_form_id
+    from app.models import AuditEvent
+
+    p = wirelog.provision_host(session, display_name="port-t4", operator="t")
+    hb = _hb2(session, p, mac=MAC, sn=SN)
+    device_id = hb["ports"][0]["bound_device_id"]
+    _unregister(session, device_id)
+    session.expire_all()
+    assert session.query(ComresDeviceTombstone).filter_by(kind="port").count() == 1
+
+    form_id = new_form_id()
+    form_store.put(_RegistrationForm(
+        form_id=form_id, ip="10.0.0.9", port=5555,
+        probe={"ip": "10.0.0.9", "adb_port": 5555, "source": "real",
+               "level": "L3", "mac": MAC, "sn": SN, "model": None},
+        created_at=utcnow(), expires_at=utcnow() + timedelta(minutes=30),
+        agent_info="pytest/1",
+    ))
+    catalog.device_register(session, form_id, position_code="P1", owner="t",
+                            actor_email="a@x", display_name="REAL-PORT",
+                            agent_info="tester/1.0")
+    session.expire_all()
+    assert session.query(ComresDeviceTombstone).count() == 0
+    evs = session.query(AuditEvent).filter_by(
+        action="tombstone_cleared_by_manual_register").all()
+    assert evs
+    detail = evs[-1].detail if isinstance(evs[-1].detail, dict) else json.loads(evs[-1].detail or "{}")
+    kinds = detail.get("kinds") or {}
+    assert "port" in kinds.values() and "device" in kinds.values()
+
+
+def test_tombstone_list_kind_fields_and_port_api_acl(db, session):
+    """GET 返回 kind/com_name/usb_serial；POST /port 非 admin 403、未登录 401。"""
+    from fastapi.testclient import TestClient
+    from app import web_auth
+    from app.models import Credential
+
+    p = wirelog.provision_host(session, display_name="port-t5", operator="t")
+    key = _port_key(session, p)
+    catalog.comres_port_tombstone_add(
+        session, node_id=p["node_id"], com_name="COM4", usb_serial=USB,
+        actor_email="a@x")
+    items = catalog.comres_tombstone_list(session, q=key)
+    assert len(items) == 1
+    it = items[0]
+    assert it["kind"] == "port"
+    assert it["node_id"] == p["node_id"]
+    assert it["com_name"] == "COM4"
+    assert it["usb_serial"] == USB
+
+    s = db.session()
+    try:
+        cred = s.query(Credential).filter(Credential.role != "admin").first()
+        if cred is None:
+            pytest.skip("no non-admin credential seeded")
+        cookie = {web_auth.SESSION_COOKIE: web_auth.make_session(cred.id)}
+    finally:
+        s.close()
+    from app.main import app
+    client = TestClient(app)
+    r = client.post("/api/comres/tombstones/port", cookies=cookie,
+                    json={"node_id": "wlx", "com_name": "COM9"})
+    assert r.status_code == 403
+    assert client.post("/api/comres/tombstones/port",
+                       json={"node_id": "wlx", "com_name": "COM9"}).status_code == 401
+
+
+def test_legacy_tombstone_rows_default_kind_device(session):
+    """存量 kind 默认值 'device'：直接 SQL 插入旧行（不带 kind）后仍按 device 语义。"""
+    from sqlalchemy import text
+    dev = _seed_placeholder(session)
+    _unregister(session, dev.device_id)
+    session.execute(text(
+        "INSERT INTO comres_device_tombstone (match_key, device_id, kind, "
+        "created_by, reason, created_at, updated_at) "
+        "VALUES ('mac:aa:bb:cc:11:22:33', NULL, 'device', 't', 'x', "
+        "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
+    session.commit()
+    rows = session.query(ComresDeviceTombstone).all()
+    assert all((t.kind or "device") == "device" for t in rows)
+    # 设备级查询路径不受端口级引入影响
+    assert comres._tombstoned_identity(session, mac=MAC, sn=SN) is not None
+    assert comres._tombstoned_port(session, "no-such-node", usb_serial="x") is None

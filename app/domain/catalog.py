@@ -31,6 +31,7 @@ from app.domain.device_naming import (
 )
 from app.domain.identity import (
     comres_tombstone_keys,
+    comres_port_tombstone_key,
     is_placeholder_mac,
     is_usable_mac,
     mac_match_key,
@@ -1258,7 +1259,8 @@ def device_confirm(flash_id: str, code: str) -> dict:
     return {"verified": False, "confidence": "medium", "attempts_left": 3 - rec["attempts"]}
 
 
-def device_unregister(session: Session, device_id: str, actor_email: str, is_admin: bool = False) -> dict:
+def device_unregister(session: Session, device_id: str, actor_email: str,
+                      is_admin: bool = False, ignore_port: bool = False) -> dict:
     d = session.get(Device, device_id)
     if d is None:
         raise DomainError("NOT_FOUND", f"device {device_id} not found")
@@ -1303,7 +1305,8 @@ def device_unregister(session: Session, device_id: str, actor_email: str, is_adm
         _release_serial_bindings_for_device(session, d.device_id)
         d.status = DeviceStatus.IGNORED
         d.retired_at = None
-        tombstone_written = _write_comres_tombstones(session, d, actor_email)
+        tombstone_written = _write_comres_tombstones(
+            session, d, actor_email, include_port=not ignore_port)
         audit.record(
             session, actor=actor_email, action="unregister_ignored",
             device_id=d.device_id,
@@ -1325,8 +1328,124 @@ def _comres_tombstone_keys(d: Device) -> list[str]:
     return comres_tombstone_keys(d.mac, d.sn)
 
 
-def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> bool:
-    """按 match_key upsert tombstone；重复移除只更新 updated_at / created_by。"""
+def _comres_port_origin(d: Device) -> dict | None:
+    """device.eng_config.comres_origin（0.54.40 建档时记录的来源端口）。"""
+    try:
+        eng = json.loads(d.eng_config or "{}")
+    except (ValueError, TypeError):
+        return None
+    origin = eng.get("comres_origin") if isinstance(eng, dict) else None
+    if isinstance(origin, dict) and (origin.get("node_id") or "").strip():
+        return origin
+    return None
+
+
+def _usb_serial_from_json(raw: str | None) -> str | None:
+    """从 probe_json / fingerprint_json 浅层提取 usb_serial（适配器序列号）。"""
+    try:
+        val = json.loads(raw) if raw else None
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(val, dict):
+        return None
+    for src in (val, val.get("fingerprint"), val.get("probe")):
+        if isinstance(src, dict):
+            usv = str(src.get("usb_serial") or "").strip()
+            if usv:
+                return usv
+    return None
+
+
+def _comres_port_targets(session: Session, d: Device) -> list[dict]:
+    """推出占位设备的来源端口（0.54.40）：eng_config.comres_origin 优先，
+    其次 wl_port_binding 反查（usb_serial 从 probe/fingerprint JSON 提取，
+    缺失用 com_name 兜底）；推不出的端口不硬猜、不返回。"""
+    targets: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    origin = _comres_port_origin(d)
+    if origin:
+        nid = str(origin["node_id"]).strip()
+        usv = str(origin.get("usb_serial") or "").strip()
+        com = str(origin.get("com_name") or "").strip()
+        ident = usv or com
+        if ident:
+            targets.append({"node_id": nid, "com_name": com or None, "usb_serial": usv or None})
+            seen.add((nid, ident))
+    for b in (
+        session.query(WireLogPortBinding)
+        .filter(WireLogPortBinding.bound_device_id == d.device_id)
+        .all()
+    ):
+        usv = _usb_serial_from_json(b.probe_json) or _usb_serial_from_json(b.fingerprint_json)
+        com = (b.com_name or "").strip()
+        ident = usv or com
+        if not ident or (b.node_id, ident) in seen:
+            continue
+        seen.add((b.node_id, ident))
+        targets.append({"node_id": b.node_id, "com_name": com or None, "usb_serial": usv})
+    return targets
+
+
+def _upsert_comres_tombstone(
+    session: Session, key: str, *, kind: str = "device",
+    d: Device | None = None, node_id: str | None = None,
+    com_name: str | None = None, usb_serial: str | None = None,
+    actor_email: str | None = None, reason: str = "user_removed",
+) -> None:
+    """按 match_key upsert tombstone（kind=device/port）；重复写只更新元数据。"""
+    now = utcnow()
+    row = (
+        session.query(ComresDeviceTombstone)
+        .filter(ComresDeviceTombstone.match_key == key)
+        .first()
+    )
+    if row is None:
+        # P2（0.54.38）：并发写者撞 uq_comres_tombstone_key 唯一索引时，
+        # savepoint 内捕获 IntegrityError 后回退走更新分支（一行防御）
+        try:
+            with session.begin_nested():
+                session.add(ComresDeviceTombstone(
+                    match_key=key, kind=kind,
+                    device_id=d.device_id if d is not None else None,
+                    display_name=d.display_name if d is not None else None,
+                    node_id=node_id, com_name=com_name, usb_serial=usb_serial,
+                    created_by=actor_email, reason=reason,
+                    created_at=now, updated_at=now,
+                ))
+            return
+        except IntegrityError:
+            # begin_nested 上下文已回滚 savepoint，外层事务不受影响
+            row = (
+                session.query(ComresDeviceTombstone)
+                .filter(ComresDeviceTombstone.match_key == key)
+                .first()
+            )
+            if row is None:
+                raise
+    row.updated_at = now
+    row.created_by = actor_email
+    row.kind = kind
+    if d is not None:
+        row.device_id = d.device_id
+        row.display_name = d.display_name
+    if node_id:
+        row.node_id = node_id
+    if com_name:
+        row.com_name = com_name
+    if usb_serial:
+        row.usb_serial = usb_serial
+
+
+def _write_comres_tombstones(
+    session: Session, d: Device, actor_email: str,
+    include_port: bool = True,
+) -> bool:
+    """按 match_key upsert tombstone；重复移除只更新 updated_at / created_by。
+
+    0.54.40：设备级（mac/sn）之外，同时写端口级 key（port:<node>:<usb_serial 或
+    com_name>），同端口换板/换 MAC 也不再自动建档。来源端口取 eng_config.comres_origin，
+    其次 wl_port_binding 反查；推不出端口则不写（不硬猜）。
+    """
     keys = _comres_tombstone_keys(d)
     if not keys:
         return False
@@ -1340,46 +1459,33 @@ def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> b
     )
     node_id = last_binding.node_id if last_binding is not None else None
     for key in keys:
-        row = (
-            session.query(ComresDeviceTombstone)
-            .filter(ComresDeviceTombstone.match_key == key)
-            .first()
+        _upsert_comres_tombstone(
+            session, key, kind="device", d=d, node_id=node_id,
+            actor_email=actor_email,
         )
-        if row is None:
-            # P2（0.54.38）：并发写者撞 uq_comres_tombstone_key 唯一索引时，
-            # savepoint 内捕获 IntegrityError 后回退走更新分支（一行防御）
-            try:
-                with session.begin_nested():
-                    session.add(ComresDeviceTombstone(
-                        match_key=key,
-                        device_id=d.device_id,
-                        display_name=d.display_name,
-                        node_id=node_id,
-                        created_by=actor_email,
-                        reason="user_removed",
-                        created_at=now,
-                        updated_at=now,
-                    ))
-            except IntegrityError:
-                # begin_nested 上下文已回滚 savepoint，外层事务不受影响
-                row = (
-                    session.query(ComresDeviceTombstone)
-                    .filter(ComresDeviceTombstone.match_key == key)
-                    .first()
-                )
-                if row is None:
-                    raise
-        else:
-            row.updated_at = now
-            row.created_by = actor_email
-            row.device_id = d.device_id
-            row.display_name = d.display_name
-            if node_id:
-                row.node_id = node_id
         audit.record(
             session, actor=actor_email, action="comres_tombstone_written",
-            device_id=d.device_id, detail={"match_key": key, "reason": "user_removed"},
+            device_id=d.device_id,
+            detail={"match_key": key, "kind": "device", "reason": "user_removed"},
         )
+    if include_port:
+        for t in _comres_port_targets(session, d):
+            port_key = comres_port_tombstone_key(
+                t["node_id"], usb_serial=t["usb_serial"], com_name=t["com_name"])
+            if not port_key:
+                continue
+            _upsert_comres_tombstone(
+                session, port_key, kind="port", d=d,
+                node_id=t["node_id"], com_name=t["com_name"],
+                usb_serial=t["usb_serial"], actor_email=actor_email,
+            )
+            audit.record(
+                session, actor=actor_email, action="comres_tombstone_written",
+                device_id=d.device_id,
+                detail={"match_key": port_key, "kind": "port",
+                        "reason": "user_removed", "node_id": t["node_id"],
+                        "com_name": t["com_name"], "usb_serial": t["usb_serial"]},
+            )
     return True
 
 
@@ -1399,9 +1505,12 @@ def comres_tombstone_list(session: Session, q: str | None = None) -> list[dict]:
     return [
         {
             "match_key": t.match_key,
+            "kind": getattr(t, "kind", None) or "device",
             "device_id": t.device_id,
             "display_name": t.display_name,
             "node_id": t.node_id,
+            "com_name": t.com_name,
+            "usb_serial": t.usb_serial,
             "created_by": t.created_by,
             "reason": t.reason,
             "created_at": t.created_at.isoformat() if t.created_at else None,
@@ -1420,8 +1529,14 @@ def _clear_tombstones_for_device(session: Session, d: Device, actor_email: str) 
     """人工登记命中忽略名单时清除 tombstone 并复活 ignored 设备（pending）。
 
     只在人工入口调用（device_register）；心跳自动建档不得调用。
+    0.54.40：设备级 key 之外，同时清来源端口级 key（origin/绑定反推，推不出不猜）。
     """
-    keys = _tombstone_keys_for_device(d)
+    keys = list(_tombstone_keys_for_device(d))
+    for t in _comres_port_targets(session, d):
+        pk = comres_port_tombstone_key(
+            t["node_id"], usb_serial=t["usb_serial"], com_name=t["com_name"])
+        if pk:
+            keys.append(pk)
     if not keys:
         return 0
     rows = (
@@ -1429,9 +1544,11 @@ def _clear_tombstones_for_device(session: Session, d: Device, actor_email: str) 
         .filter(ComresDeviceTombstone.match_key.in_(keys))
         .all()
     )
-    cleared = []
+    cleared: list[str] = []
+    kinds: dict[str, str] = {}
     for row in rows:
         cleared.append(row.match_key)
+        kinds[row.match_key] = getattr(row, "kind", None) or "device"
         session.delete(row)
     if not cleared:
         return 0
@@ -1441,7 +1558,7 @@ def _clear_tombstones_for_device(session: Session, d: Device, actor_email: str) 
     audit.record(
         session, actor=actor_email, action="tombstone_cleared_by_manual_register",
         device_id=d.device_id,
-        detail={"match_keys": cleared, "cleared_by": actor_email},
+        detail={"match_keys": cleared, "kinds": kinds, "cleared_by": actor_email},
     )
     logger.info(
         "人工登记清除忽略名单: device=%s match_keys=%s actor=%s",
@@ -1453,8 +1570,11 @@ def _clear_tombstones_for_device(session: Session, d: Device, actor_email: str) 
 def comres_tombstone_remove(
     session: Session, match_key: str, actor_email: str
 ) -> dict:
-    """恢复自动登记：删除 tombstone；原记录 ignored → pending、清 retired_at，
-    下一轮心跳才会重新接管绑定。"""
+    """恢复自动登记：按 match_key 精确删除 tombstone（0.54.40 支持 device/port）。
+
+    kind=device：原记录 ignored → pending、清 retired_at；
+    kind=port：只删端口级 key，不动设备行——下一轮心跳该端口即可正常自动建档。
+    """
     key = (match_key or "").strip()
     row = (
         session.query(ComresDeviceTombstone)
@@ -1463,10 +1583,11 @@ def comres_tombstone_remove(
     )
     if row is None:
         raise DomainError("NOT_FOUND", f"tombstone {key} not found")
+    kind = getattr(row, "kind", None) or "device"
     device_id = row.device_id
     session.delete(row)
     revived = False
-    if device_id:
+    if kind == "device" and device_id:
         dev = session.get(Device, device_id)
         if dev is not None and dev.status == DeviceStatus.IGNORED:
             dev.status = DeviceStatus.PENDING
@@ -1475,10 +1596,39 @@ def comres_tombstone_remove(
     audit.record(
         session, actor=actor_email, action="comres_tombstone_removed",
         device_id=device_id,
-        detail={"match_key": key, "revived": revived},
+        detail={"match_key": key, "kind": kind, "revived": revived},
     )
     session.commit()
-    return {"match_key": key, "removed": True, "revived": revived}
+    return {"match_key": key, "kind": kind, "removed": True, "revived": revived}
+
+
+def comres_port_tombstone_add(
+    session: Session, *, node_id: str, com_name: str | None = None,
+    usb_serial: str | None = None, actor_email: str,
+    reason: str = "manual",
+) -> dict:
+    """0.54.40：手动忽略某端口（admin）。port:<node_id>:<usb_serial 或 com_name>。"""
+    key = comres_port_tombstone_key(node_id, usb_serial=usb_serial,
+                                    com_name=com_name)
+    if not key:
+        raise DomainError(
+            "COMRES_PORT_KEY_EMPTY",
+            "node_id + (usb_serial 或 com_name) 必填，无法构造端口级 match_key",
+        )
+    _upsert_comres_tombstone(
+        session, key, kind="port",
+        node_id=(node_id or "").strip(),
+        com_name=(com_name or "").strip() or None,
+        usb_serial=(usb_serial or "").strip() or None,
+        actor_email=actor_email, reason=reason,
+    )
+    audit.record(
+        session, actor=actor_email, action="comres_port_tombstone_written",
+        detail={"match_key": key, "kind": "port", "reason": reason,
+                "node_id": node_id, "com_name": com_name, "usb_serial": usb_serial},
+    )
+    session.commit()
+    return {"match_key": key, "kind": "port", "removed": False}
 
 
 def device_duplicate_merge(

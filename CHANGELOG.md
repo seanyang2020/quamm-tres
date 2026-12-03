@@ -3,6 +3,28 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.40] - 2026-12-03
+
+### 忽略扩展为端口级，换板不再产生新占位
+
+- 忽略名单（tombstone）支持 `kind` 区分：`device`（`mac:`/`sn:` key，语义不变）
+  与 `port`（`port:<node_id>:<usb_serial 或 com_name>`）；存量行默认 `device`
+  （幂等 ADD COLUMN `kind`/`com_name`/`usb_serial`）。
+- 心跳自动建档/复活前先查设备级 key，再查端口级 key（`node_id` 取 binding，
+  `usb_serial` 取 port 上报、缺省用 `com_name` 兜底）；命中端口级 →
+  `basis=port_tombstoned`，审计 `comres_auto_skip_port_tombstoned`（24h 时间窗去重）。
+  同端口换板/换 MAC 不再冒出新 `comres-<mac>` 占位。
+- 移除 comres 占位时同时写端口级 key：来源端口优先 `device.eng_config.comres_origin`
+  （建档时记录 node_id/com_name/usb_serial，JSON 合并不覆盖其它键），
+  其次 `wl_port_binding` 反查（usb_serial 从 probe/fingerprint JSON 提取）；
+  推不出端口不写（不硬猜）。前端忽略确认框可取消勾选跳过（`DELETE ?ignore_port=false`）。
+- 恢复按 match_key 精确删除；端口级恢复后下一轮心跳即可正常自动建档。
+  人工登记命中设备级或端口级 tombstone 时按 0.54.37 规则清除（审计 detail 带 kind）。
+- API：`GET /api/comres/tombstones` 返回带 `kind`/`node_id`/`com_name`/`usb_serial`；
+  新增 `POST /api/comres/tombstones/port`（admin）手动忽略端口。
+- 前端：忽略名单弹窗分「设备忽略 / 端口忽略」两组，各带恢复；设备详情页
+  （comres 占位）新增「忽略该端口」；端口级行展示 节点+COM+适配器序列号。
+
 ## [0.54.39] - 2026-12-03
 
 ### 修正 0.54.38 存量回填判定（节点标识 registered_by）

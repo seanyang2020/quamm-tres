@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, h } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   SLOT_MAX as PR_SLOT_MAX,
@@ -1169,6 +1169,10 @@ const tombLoading = ref(false)
 const tombQuery = ref('')
 const tombItems = ref([])
 
+// 0.54.40：忽略名单分设备级 / 端口级两组
+const tombDeviceItems = computed(() => tombItems.value.filter((t) => (t.kind || 'device') === 'device'))
+const tombPortItems = computed(() => tombItems.value.filter((t) => t.kind === 'port'))
+
 async function loadTombstones() {
   tombLoading.value = true
   try {
@@ -1201,18 +1205,63 @@ async function restoreTombstone(row) {
 
 async function removeDevice(row) {
   const placeholder = isComresPlaceholder(row)
+  // 0.54.40：comres 占位忽略时可选同时忽略来源端口（默认勾选）
+  const ignorePort = ref(true)
+  let message
+  let title
+  let confirmText
+  if (placeholder) {
+    message = h('div', null, [
+      h('p', { style: 'margin:0 0 8px' },
+        `确定忽略设备「${row.device_id}」（${row.display_name || ''}）？将不再自动登记；不会删除历史记录，可在忽略名单恢复。`),
+      h('label', { style: 'display:flex;align-items:center;gap:6px;font-size:13px;color:#606266' }, [
+        h('input', {
+          type: 'checkbox',
+          checked: ignorePort.value,
+          onChange: (e) => { ignorePort.value = e.target.checked },
+        }),
+        '同时忽略来源端口（该端口不再自动登记，换板也不重建）',
+      ]),
+    ])
+    title = '忽略（不再自动登记）'
+    confirmText = '忽略'
+  } else {
+    message = `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
+      + '若该设备仍有活动租约，会先标记待下架、租约结束后自动摘除。'
+    title = '移除设备'
+    confirmText = '移除'
+  }
   try {
-    await ElMessageBox.confirm(
-      placeholder
-        ? `确定忽略设备「${row.device_id}」（${row.display_name || ''}）？将不再自动登记；不会删除历史记录，可在忽略名单恢复。`
-        : `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
-          + '若该设备仍有活动租约，会先标记待下架、租约结束后自动摘除。',
-      placeholder ? '忽略（不再自动登记）' : '移除设备',
-      { type: 'warning', confirmButtonText: placeholder ? '忽略' : '移除', cancelButtonText: '取消' },
+    await ElMessageBox.confirm(message, title,
+      { type: 'warning', confirmButtonText: confirmText, cancelButtonText: '取消' },
     )
-    await api('/api/devices/' + encodeURIComponent(row.device_id), { method: 'DELETE' })
+    const qs = placeholder && !ignorePort.value ? '?ignore_port=false' : ''
+    await api('/api/devices/' + encodeURIComponent(row.device_id) + qs, { method: 'DELETE' })
     ElMessage.success(placeholder ? '已忽略，可在忽略名单恢复' : '设备已移除')
     await loadDevices()
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error(e.message || '操作失败')
+  }
+}
+
+// 0.54.40：设备详情页（comres 占位）手动「忽略该端口」
+async function ignoreDevicePort(row) {
+  const origin = (row && row.eng_config && row.eng_config.comres_origin) || {}
+  if (!origin.node_id) {
+    ElMessage.error('未记录来源端口，无法忽略该端口（可到忽略名单手动登记）')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定忽略来源端口？节点 ${origin.node_id} · COM ${origin.com_name || '?'} · 适配器 ${origin.usb_serial || '未知'}。该端口换板/换 MAC 也不再自动登记，可在忽略名单恢复。`,
+      '忽略该端口',
+      { type: 'warning', confirmButtonText: '忽略端口', cancelButtonText: '取消' },
+    )
+    await api('/api/comres/tombstones/port', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ node_id: origin.node_id, com_name: origin.com_name || '', usb_serial: origin.usb_serial || '', reason: 'manual' }),
+    })
+    ElMessage.success('已忽略该端口，可在忽略名单恢复')
   } catch (e) {
     if (e !== 'cancel') ElMessage.error(e.message || '操作失败')
   }
@@ -6057,6 +6106,8 @@ const legendRole = [
               @click="openScreenshotHistory(devicePage)">记录</el-button>
             <el-button size="small" :disabled="!devicePage.serial_openable"
               @click="openDeviceWlBindings(devicePage)">串口控制台</el-button>
+            <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="warning"
+              @click="ignoreDevicePort(devicePage)">忽略该端口</el-button>
             <el-button size="small" :loading="devicePageLoading || deviceCapsLoading || deviceSerialLoading || devicePowerLoading"
               @click="refreshDevicePage">刷新</el-button>
           </div>
@@ -9174,7 +9225,8 @@ const legendRole = [
           style="flex: 1" @keyup.enter="loadTombstones" @clear="loadTombstones" />
         <el-button :loading="tombLoading" @click="loadTombstones">搜索</el-button>
       </div>
-      <el-table :data="tombItems" v-loading="tombLoading" border size="small" max-height="480">
+      <div style="font-weight:600;margin:4px 0 6px">设备忽略（按 MAC / SN，换板会产生新设备）</div>
+      <el-table :data="tombDeviceItems" v-loading="tombLoading" border size="small" max-height="260">
         <el-table-column prop="match_key" label="match_key (mac/sn)" min-width="150" show-overflow-tooltip />
         <el-table-column prop="display_name" label="来源设备名" width="160" show-overflow-tooltip>
           <template #default="{ row }">{{ row.display_name || '-' }}</template>
@@ -9192,6 +9244,27 @@ const legendRole = [
         <el-table-column label="操作" width="120">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="restoreTombstone(row)">恢复自动登记</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div style="font-weight:600;margin:14px 0 6px">端口忽略（按 节点+COM+适配器，换板也不再登记）</div>
+      <el-table :data="tombPortItems" v-loading="tombLoading" border size="small" max-height="220">
+        <el-table-column prop="match_key" label="match_key (port:...)" min-width="170" show-overflow-tooltip />
+        <el-table-column label="端口" min-width="200" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ [row.node_id, row.com_name, row.usb_serial].filter(Boolean).join(' · ') || '-' }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="created_by" label="操作人" width="120" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.created_by || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="created_at" label="忽略时间" width="150">
+          <template #default="{ row }">{{ formatLocal(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column prop="reason" label="原因" width="100" />
+        <el-table-column label="操作" width="120">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="restoreTombstone(row)">恢复该端口</el-button>
           </template>
         </el-table-column>
       </el-table>

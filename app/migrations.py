@@ -228,6 +228,7 @@ def migrate(session: Session) -> None:
     _ensure_powerres_tables(session)
     _ensure_columns(session, "power_res_inventory", _POWERRES_INV_COLUMNS)
     _ensure_comres_tombstone_table(session)
+    _ensure_columns(session, "comres_device_tombstone", _COMRES_TOMBSTONE_KIND_COLUMNS)
     _backfill_comres_tombstones(session)
     _migrate_product_type_flash_unified(session)
 
@@ -243,6 +244,14 @@ def _ensure_comres_tombstone_table(session: Session) -> None:
     Base.metadata.tables["comres_device_tombstone"].create(
         bind=engine, checkfirst=True
     )
+
+
+# 0.54.40：端口级忽略（kind 列区分 device/port）；存量行默认 kind='device' 不动。
+_COMRES_TOMBSTONE_KIND_COLUMNS = {
+    "kind": "VARCHAR(16) NOT NULL DEFAULT 'device'",
+    "com_name": "VARCHAR(64)",
+    "usb_serial": "VARCHAR(128)",
+}
 
 
 def _backfill_comres_tombstones(session: Session) -> None:

@@ -865,16 +865,23 @@ class ComresDeviceTombstone(Base):
 
     用户在设备中心手动移除 comres- 前缀的自动占位设备时写入；
     心跳自动建档/复活在命中 tombstone 时直接跳过，避免"移除→复活"死循环。
-    match_key 唯一：``mac:<归一化mac>`` 或 ``sn:<sn>``；重复移除只更新 updated_at。
+    match_key 唯一：``mac:<归一化mac>`` / ``sn:<sn>``（kind=device）或
+    ``port:<node_id>:<usb_serial 或 com_name>``（kind=port，0.54.40）；
+    重复移除只更新 updated_at。
     """
 
     __tablename__ = "comres_device_tombstone"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     match_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(16), default="device", server_default="device", nullable=False
+    )
     device_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     display_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     node_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    com_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    usb_serial: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
