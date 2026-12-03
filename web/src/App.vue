@@ -2762,8 +2762,12 @@ const prFilteredDevices = computed(() => {
 const prSelectedDevice = computed(() => {
   const key = prSelectedKey.value
   if (!key) return null
-  return (prDeviceOverview.value || []).find((d) =>
-    (d.node_id + '\0' + d.power_dev) === key) || null
+  // 只在当前节点筛选后的集合里取，避免「筛选 A 节点、详情显示 B 节点设备」
+  let list = prDeviceOverview.value || []
+  if (prPoolNodeFilter.value) {
+    list = list.filter((d) => d && d.node_id === prPoolNodeFilter.value)
+  }
+  return list.find((d) => (d.node_id + '\0' + d.power_dev) === key) || null
 })
 
 const prSelectedChannels = computed(() => {
@@ -2794,6 +2798,10 @@ function selectPrDevice(row) {
   if (!row) {
     prSelectedKey.value = ''
     return
+  }
+  // 选中设备若不属于当前筛选节点，先把筛选切到该节点，避免「筛选 A、详情 B」
+  if (row.node_id && prPoolNodeFilter.value && row.node_id !== prPoolNodeFilter.value) {
+    prPoolNodeFilter.value = row.node_id
   }
   prSelectedKey.value = prDeviceKey(row)
   if (row.node_id && row.node_id !== prNodeId.value) {
@@ -4638,6 +4646,11 @@ function openPrBind(row) {
 
 watch(prNodeId, () => {
   if (prBindDlg.visible) loadPrBindPowerCounts()
+})
+
+// 切换节点筛选 chip 时清空选中，避免总览与详情不一致
+watch(prPoolNodeFilter, () => {
+  prSelectedKey.value = ''
 })
 
 async function submitPrBind() {
