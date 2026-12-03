@@ -17,7 +17,7 @@ import logging
 import re
 import socket
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,11 @@ from app.constants import DeviceStatus, HealthLevel, RegisterChannel
 from app.domain import audit as audit_log
 from app.domain.catalog import DomainError
 from app.domain import wirelog
-from app.domain.identity import is_usable_mac, mac_match_key
+from app.domain.identity import (
+    comres_tombstone_keys,
+    is_usable_mac,
+    mac_match_key,
+)
 from app.models import (
     ComresDeviceTombstone,
     Device,
@@ -737,8 +741,11 @@ def _sn_taken_by_other(session: Session, sn: str, device: "Device") -> bool:
     return False
 
 
-# v0.54.36：忽略名单（tombstone）——每轮心跳同一 match_key 只审计一次
-_tombstone_audited: set[str] = set()
+# v0.54.36：忽略名单（tombstone）审计去重。
+# v0.54.38：从"每轮 clear 的 set"改为按 match_key 记 last_audit_at 的 dict + 24h
+# 时间窗——多节点/多轮心跳在同一 24h 内对同一 match_key 只写一条审计，不刷屏。
+_TOMBSTONE_AUDIT_WINDOW_S = 24 * 3600
+_tombstone_audit_at: dict[str, "datetime"] = {}
 
 
 def _tombstoned_identity(session: Session, mac: str | None = None,
@@ -748,14 +755,8 @@ def _tombstoned_identity(session: Session, mac: str | None = None,
     v0.54.37 双保险：除 tombstone 表外，status=ignored 的既有记录同样视为
     命中（防止 tombstone 缺行时自动建档撞唯一索引或复活）。
     """
-    keys: list[str] = []
-    if is_usable_mac(mac):
-        mk = mac_match_key(mac)
-        if mk:
-            keys.append(f"mac:{mk}")
-    sn_val = (sn or "").strip()
-    if sn_val:
-        keys.append(f"sn:{sn_val}")
+    # 0.54.38：match_key 拼装统一走 identity 共享函数（mac 归一化 + sn 大写）
+    keys = comres_tombstone_keys(mac, sn)
     if not keys:
         return None
     row = (
@@ -772,10 +773,10 @@ def _tombstoned_identity(session: Session, mac: str | None = None,
         for d in q.filter(Device.mac.isnot(None)).all():
             if is_usable_mac(d.mac) and mac_match_key(d.mac) == mk:
                 return f"mac:{mk}"
-    if sn_val:
+    if sn_val := (sn or "").strip():
         d = q.filter(Device.sn == sn_val).first()
         if d is not None:
-            return f"sn:{sn_val}"
+            return f"sn:{sn_val.upper()}"
     return None
 
 
@@ -804,6 +805,10 @@ def _reuse_retired_by_identity(
       wirelog 建机可显式走 IP 唯一复活。
     命中唯一一条 retired → status=pending、retired_at=None；否则返回 None。
     """
+    # 0.54.38 防御下沉：函数内部自查 tombstone/ignored，不依赖调用方先查
+    # （防止未来新调用点绕过外层检查复活被忽略设备）
+    if _tombstoned_identity(session, mac=mac, sn=sn):
+        return None
     mac_key = mac_match_key(mac) if is_usable_mac(mac) else None
     if mac_key:
         hits = [
@@ -1292,6 +1297,12 @@ def _create_device_from_port(session: Session, port: dict,
     sn, mac, ip = _port_identity(port)
     if not sn and not mac:
         raise DomainError("COMRES_NO_IDENTITY", "自动建档需要 sn 或 mac")
+    # 0.54.38 防御下沉：命中 tombstone / ignored 一律拒绝建档，不依赖调用方先查
+    if _tombstoned_identity(session, mac=mac, sn=sn):
+        raise DomainError(
+            "COMRES_TOMBSTONED",
+            f"设备已被忽略（tombstone/ignored），拒绝自动建档: sn={sn} mac={mac}",
+        )
     # 兜底防撞：含 retired 的同 mac / 同 sn → 复用，不 INSERT
     reused = _reuse_retired_by_identity(session, mac=mac, sn=sn, ip=None)
     if reused is not None:
@@ -1625,8 +1636,10 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             tomb_key = _tombstoned_identity(session, mac=mac, sn=sn)
             if tomb_key:
                 # v0.54.36：用户手动移除的占位设备 → 跳过建档/复活，端口保持未绑定
-                if tomb_key not in _tombstone_audited:
-                    _tombstone_audited.add(tomb_key)
+                now = utcnow()
+                last = _tombstone_audit_at.get(tomb_key)
+                if last is None or (now - last).total_seconds() >= _TOMBSTONE_AUDIT_WINDOW_S:
+                    _tombstone_audit_at[tomb_key] = now
                     _audit(session, binding.node_id, "comres_auto_skip_tombstoned",
                            result="skip", detail={
                                "com": binding.com_name, "com_key": binding.com_key,
@@ -1860,7 +1873,6 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     无 ports 时仅刷新节点心跳并回该节点全部资源 allocated（不停报）。
     """
     expire_allocations(session)
-    _tombstone_audited.clear()
     node = _auth_and_resolve_node(session, token, payload.get("node_id"))
     interval_s = resolve_heartbeat_interval_s(payload, node)
     now = utcnow()

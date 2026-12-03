@@ -228,6 +228,7 @@ def migrate(session: Session) -> None:
     _ensure_powerres_tables(session)
     _ensure_columns(session, "power_res_inventory", _POWERRES_INV_COLUMNS)
     _ensure_comres_tombstone_table(session)
+    _backfill_comres_tombstones(session)
     _migrate_product_type_flash_unified(session)
 
 
@@ -242,6 +243,88 @@ def _ensure_comres_tombstone_table(session: Session) -> None:
     Base.metadata.tables["comres_device_tombstone"].create(
         bind=engine, checkfirst=True
     )
+
+
+def _backfill_comres_tombstones(session: Session) -> None:
+    """v0.54.38：存量 retired comres 占位设备回填忽略名单（幂等）。
+
+    0.54.36 之前手工移除的 comres 占位设备是旧语义（retired + retired_at、无
+    tombstone），升级后下一轮心跳会按身份复活——用户报的"移除→复活"在存量
+    数据上原样复现。这里按保守判定回填：
+
+    全部满足才写 tombstone（reason=migration_backfill，created_by=migration）：
+      - status == retired 且 retired_at 非空
+      - register_channel == comres_tcp
+      - display_name 以 comres- 开头
+      - 无任何 Lease 记录（真退役设备几乎必有租约历史）
+      - registered_by 为 None / system（人工注册的真机不回填）
+
+    match_key 复用 identity.comres_tombstone_keys 同一规则；已存在同 key 跳过；
+    只写 tombstone 行，不改设备行（retired_at 保持不动）。幂等：重复跑 0 新增。
+    """
+    import logging
+
+    from app.constants import DeviceStatus
+    from app.domain import audit
+    from app.domain.identity import comres_tombstone_keys
+    from app.models import ComresDeviceTombstone, Device, Lease
+    from app.utils import utcnow
+
+    logger = logging.getLogger(__name__)
+    rows = (
+        session.query(Device)
+        .filter(Device.status == DeviceStatus.RETIRED)
+        .filter(Device.retired_at.isnot(None))
+        .filter(Device.register_channel == "comres_tcp")
+        .all()
+    )
+    now = utcnow()
+    backfilled: list[str] = []
+    for d in rows:
+        if not (d.display_name or "").startswith("comres-"):
+            continue
+        rb = (d.registered_by or "").strip().lower()
+        if rb not in ("", "system"):
+            continue
+        if session.query(Lease).filter(Lease.device_id == d.device_id).first() is not None:
+            continue
+        keys = comres_tombstone_keys(d.mac, d.sn)
+        if not keys:
+            continue
+        written = False
+        for key in keys:
+            exists = (
+                session.query(ComresDeviceTombstone)
+                .filter(ComresDeviceTombstone.match_key == key)
+                .first()
+            )
+            if exists is not None:
+                continue
+            session.add(ComresDeviceTombstone(
+                match_key=key,
+                device_id=d.device_id,
+                display_name=d.display_name,
+                node_id=None,
+                created_by="migration",
+                reason="migration_backfill",
+                created_at=now,
+                updated_at=now,
+            ))
+            backfilled.append(key)
+            written = True
+        if written:
+            audit.record(
+                session, actor="migration",
+                action="tombstone_backfilled_by_migration",
+                device_id=d.device_id,
+                detail={"match_keys": keys, "reason": "migration_backfill"},
+            )
+    if backfilled:
+        session.commit()
+        logger.info(
+            "存量 comres 占位忽略名单回填: %d 条 -> %s",
+            len(backfilled), ", ".join(backfilled),
+        )
 
 
 # PT5a / PT8-tres：电源 inventory 补充列（幂等 ADD COLUMN）

@@ -5574,11 +5574,12 @@ function offerCountdown(row) {
 const statusTag = {
   available: 'success', occupied: 'warning', pending: 'info',
   pending_removal: 'warning', retired: 'info', offline: 'danger', maintenance: 'danger',
-  ignored: 'info',
+  ignored: 'info', // 已忽略：灰色 info + plain 空心（与 retired 的 light 实心、offline 的 danger 区分）
 }
 function statusText(row) { return row.status === 'ignored' ? '已忽略' : row.status }
 function isComresPlaceholder(row) {
-  return !!(row.display_name && String(row.display_name).startsWith('comres-'))
+  return !!(row && row.register_channel === 'comres_tcp'
+    && row.display_name && String(row.display_name).startsWith('comres-'))
 }
 const legendHealth = [
   { level: 'L3', meaning: '健康，默认可申请' },
@@ -5732,7 +5733,10 @@ const legendRole = [
               <h2 style="margin: 0">设备中心</h2>
               <span style="color: #909399; font-size: 12px">登记新设备：探测 → 确认注册（两步）</span>
             </div>
-            <el-button type="primary" @click="openDeviceAdd('')">＋ 添加设备</el-button>
+            <div style="display: flex; gap: 8px">
+              <el-button v-if="me.role === 'admin'" plain @click="openTombDialog">忽略名单</el-button>
+              <el-button type="primary" @click="openDeviceAdd('')">＋ 添加设备</el-button>
+            </div>
           </div>
 
           <p style="color: #909399; margin: 12px 0 8px">共 {{ deviceOverview.length }} 个品类，点击卡片或上方机型 chip 查看明细。</p>
@@ -5764,7 +5768,6 @@ const legendRole = [
             <h2 style="margin: 0">{{ detailTitle }}</h2>
             <el-tag size="small" type="info">共 {{ detailCounts.all }} 台</el-tag>
             <el-button size="small" plain :loading="cfgAuditBusy" @click="showConfigAudit">配置体检</el-button>
-            <el-button v-if="me.role === 'admin'" size="small" plain @click="openTombDialog">忽略名单</el-button>
             <el-button type="primary" style="margin-left: auto"
               @click="openDeviceAdd(prefillType)">＋ 添加 {{ detailTitle }} 设备</el-button>
           </div>

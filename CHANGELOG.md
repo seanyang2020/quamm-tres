@@ -3,6 +3,29 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.38] - 2026-12-03
+
+### 0.54.36/0.54.37 review 收口：存量回填迁移 + 审计时间窗 + 防御下沉
+
+- **升级含存量回填迁移（关键）**：`migrate()` 新增 `_backfill_comres_tombstones`——
+  0.54.36 之前手工移除的 comres 占位设备（旧语义 retired + retired_at、无 tombstone）
+  升级后会被心跳复活；迁移按保守判定回填（status=retired 且 retired_at 非空、
+  register_channel=comres_tcp、display_name 以 comres- 开头、无任何 Lease、
+  registered_by 为空/system），reason=migration_backfill、created_by=migration；
+  幂等，只写 tombstone 行不改设备行（retired_at 保持不动），并记审计
+  `tombstone_backfilled_by_migration`。
+- 心跳审计去重改时间窗：`comres_auto_skip_tombstoned` 从"每轮 clear 的 set"改为按
+  match_key 记 last_audit_at + 24h 时间窗，多节点/多轮心跳不再每轮刷审计。
+- tombstone 防御下沉：`_reuse_retired_by_identity` / `_create_device_from_port`
+  内部各自自查 tombstone/ignored，不再依赖 `_apply_auto_match` 的调用顺序。
+- 统一拼 key：`_tombstoned_identity` 与 `_comres_tombstone_keys` 抽成共享函数
+  `identity.comres_tombstone_keys(mac, sn)`，sn 统一大写归一（写表与查询同源）。
+- tombstone upsert 捕获 IntegrityError 走更新分支（并发写者撞唯一索引防御）。
+- 前端：忽略名单入口提升到设备中心工具栏常驻；占位判定补 register_channel；
+  ignored 标签灰色 info + plain 空心，与 offline（红）/retired（灰实心）区分。
+- `tombstone.node_id` 保留并写入（0.54.37 起写来源节点，忽略名单列表已展示）；
+  不删列，理由：来源节点列已在 UI 使用且对排障有价值。
+
 ## [0.54.37] - 2026-12-03
 
 ### 移除语义纠偏：占位设备改「忽略（ignored）」，不再借用 retired；人工登记可清忽略名单

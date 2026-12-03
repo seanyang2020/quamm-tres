@@ -8,6 +8,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -29,6 +30,7 @@ from app.domain.device_naming import (
     resolve_device_display_name,
 )
 from app.domain.identity import (
+    comres_tombstone_keys,
     is_placeholder_mac,
     is_usable_mac,
     mac_match_key,
@@ -1319,16 +1321,8 @@ def device_unregister(session: Session, device_id: str, actor_email: str, is_adm
 
 
 def _comres_tombstone_keys(d: Device) -> list[str]:
-    """占位设备的忽略名单键：mac 归一化 + sn，都写（有哪个写哪个）。"""
-    keys: list[str] = []
-    if is_usable_mac(d.mac):
-        mk = mac_match_key(d.mac)
-        if mk:
-            keys.append(f"mac:{mk}")
-    sn = (d.sn or "").strip()
-    if sn:
-        keys.append(f"sn:{sn}")
-    return keys
+    """占位设备的忽略名单键：mac 归一化 + sn（0.54.38 起统一走 identity 共享函数）。"""
+    return comres_tombstone_keys(d.mac, d.sn)
 
 
 def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> bool:
@@ -1352,16 +1346,29 @@ def _write_comres_tombstones(session: Session, d: Device, actor_email: str) -> b
             .first()
         )
         if row is None:
-            session.add(ComresDeviceTombstone(
-                match_key=key,
-                device_id=d.device_id,
-                display_name=d.display_name,
-                node_id=node_id,
-                created_by=actor_email,
-                reason="user_removed",
-                created_at=now,
-                updated_at=now,
-            ))
+            # P2（0.54.38）：并发写者撞 uq_comres_tombstone_key 唯一索引时，
+            # savepoint 内捕获 IntegrityError 后回退走更新分支（一行防御）
+            try:
+                with session.begin_nested():
+                    session.add(ComresDeviceTombstone(
+                        match_key=key,
+                        device_id=d.device_id,
+                        display_name=d.display_name,
+                        node_id=node_id,
+                        created_by=actor_email,
+                        reason="user_removed",
+                        created_at=now,
+                        updated_at=now,
+                    ))
+            except IntegrityError:
+                # begin_nested 上下文已回滚 savepoint，外层事务不受影响
+                row = (
+                    session.query(ComresDeviceTombstone)
+                    .filter(ComresDeviceTombstone.match_key == key)
+                    .first()
+                )
+                if row is None:
+                    raise
         else:
             row.updated_at = now
             row.created_by = actor_email
@@ -1405,16 +1412,8 @@ def comres_tombstone_list(session: Session, q: str | None = None) -> list[dict]:
 
 
 def _tombstone_keys_for_device(d: Device) -> list[str]:
-    """设备身份对应的 tombstone 键（mac 归一化 / sn）。"""
-    keys: list[str] = []
-    if is_usable_mac(d.mac):
-        mk = mac_match_key(d.mac)
-        if mk:
-            keys.append(f"mac:{mk}")
-    sn = (d.sn or "").strip()
-    if sn:
-        keys.append(f"sn:{sn}")
-    return keys
+    """设备身份对应的 tombstone 键（mac 归一化 / sn；与写入侧同一共享函数）。"""
+    return comres_tombstone_keys(d.mac, d.sn)
 
 
 def _clear_tombstones_for_device(session: Session, d: Device, actor_email: str) -> int:

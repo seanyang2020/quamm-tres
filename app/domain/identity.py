@@ -75,6 +75,24 @@ def is_usable_mac(value: str | None) -> bool:
     return mac_match_key(value) is not None and not is_placeholder_mac(value)
 
 
+def comres_tombstone_keys(mac: str | None, sn: str | None) -> list[str]:
+    """COMRes 忽略名单 match_key 共享拼装（0.54.38 统一口径）。
+
+    - mac：``mac_match_key`` 归一化（占位/非法 MAC 不作键）；
+    - sn：strip 后统一大写归一（写表与查询两侧同源，避免大小写漂移）。
+    catalog（写/清 tombstone）与 comres（心跳查询）共用，禁止各自另拼。
+    """
+    keys: list[str] = []
+    if is_usable_mac(mac):
+        mk = mac_match_key(mac)
+        if mk:
+            keys.append(f"mac:{mk}")
+    sn_val = (sn or "").strip().upper()
+    if sn_val:
+        keys.append(f"sn:{sn_val}")
+    return keys
+
+
 def match_device_by_identity(
     session: Session,
     probe: dict,

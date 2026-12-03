@@ -247,3 +247,123 @@ def test_tombstone_list_and_remove_api(session):
     assert session.query(ComresDeviceTombstone).count() == 1
     with pytest.raises(catalog.DomainError):
         catalog.comres_tombstone_remove(session, key, actor_email="a@x")
+
+
+# ---------- 0.54.38 ----------
+
+def _seed_retired_comres(session, *, mac, sn, name="comres-legacy",
+                         registered_by=None, with_lease=False):
+    """旧语义存量占位：retired + retired_at、register_channel=comres_tcp。"""
+    now = utcnow()
+    d = Device(
+        device_id=new_device_id(),
+        display_name=name,
+        sn=sn, mac=mac,
+        owner="system", status=DeviceStatus.RETIRED,
+        health_level="L0", source="serial",
+        register_channel="comres_tcp",
+        registered_by=registered_by,
+        retired_at=now,
+        created_at=now, last_seen_at=now,
+    )
+    session.add(d)
+    session.commit()
+    if with_lease:
+        from app.models import Lease, Principal
+        principal = session.query(Principal).first()
+        session.add(Lease(
+            lease_id=f"l-{d.device_id}", device_id=d.device_id,
+            principal_id=principal.id, ttl_minutes=10,
+            state="RELEASED", created_at=utcnow(),
+        ))
+        session.commit()
+    return d
+
+
+def test_migration_backfills_retired_placeholders(session):
+    """P0-1：存量 retired comres 占位（无 Lease / system 注册）→ migrate() 回填 2 条。"""
+    from app.models import Principal
+    d = _seed_retired_comres(session, mac=MAC, sn="legacy-sn-001")
+    retired_at = d.retired_at
+    assert session.query(ComresDeviceTombstone).count() == 0
+
+    migrate(session)
+    session.expire_all()
+    ts = session.query(ComresDeviceTombstone).all()
+    keys = {t.match_key for t in ts}
+    assert MAC_KEY in keys
+    assert f"sn:LEGACY-SN-001" in keys  # sn 大写归一
+    assert len(ts) == 2
+    assert all(t.reason == "migration_backfill" and t.created_by == "migration"
+               for t in ts)
+    # 只写 tombstone，设备行不动
+    assert session.get(Device, d.device_id).retired_at == retired_at
+    evs = session.query(AuditEvent).filter_by(
+        action="tombstone_backfilled_by_migration").all()
+    assert evs
+
+    # 幂等：重复 migrate 不新增
+    migrate(session)
+    assert session.query(ComresDeviceTombstone).count() == 2
+
+
+def test_migration_skips_real_retired_devices(session):
+    """真实 retired 设备（有 Lease 或人工 registered_by）不回填。"""
+    from app.models import Principal
+    d1 = _seed_retired_comres(session, mac="aa:bb:cc:00:00:01", sn="REAL-1",
+                              name="QUAMING-1", registered_by="boss@x")
+    d2 = _seed_retired_comres(session, mac="aa:bb:cc:00:00:02", sn="REAL-2",
+                              name="comres-leased", with_lease=True)
+    migrate(session)
+    session.expire_all()
+    assert session.query(ComresDeviceTombstone).count() == 0
+    assert session.get(Device, d1.device_id).retired_at is not None
+    assert session.get(Device, d2.device_id).retired_at is not None
+
+
+def test_heartbeat_audit_dedup_time_window(session):
+    """P1-1：24h 时间窗内同一 tombstone match_key 连续心跳只写 1 条审计。"""
+    p = wirelog.provision_host(session, display_name="tomb-window", operator="t")
+    comres._tombstone_audit_at.clear()  # 进程级时间窗状态，仅本用例隔离
+    dev = _seed_placeholder(session)
+    _unregister(session, dev.device_id)
+    r1 = _hb(session, p, mac=MAC, sn=SN)
+    r2 = _hb(session, p, mac=MAC, sn=SN)
+    assert r1["ports"][0].get("device_id") is None
+    assert r2["ports"][0].get("device_id") is None
+    session.expire_all()
+    evs = session.query(WireLogAudit).filter_by(
+        action="comres_auto_skip_tombstoned").all()
+    assert len(evs) == 1
+
+
+def test_tombstone_api_requires_admin(db, session):
+    """P1 测试4：GET/DELETE /api/comres/tombstones 非 admin → 403。"""
+    from fastapi.testclient import TestClient
+    from app import web_auth
+    from app.models import Credential
+
+    s = db.session()
+    try:
+        cred = s.query(Credential).filter(Credential.role != "admin").first()
+        if cred is None:
+            pytest.skip("no non-admin credential seeded")
+        cookie = {web_auth.SESSION_COOKIE: web_auth.make_session(cred.id)}
+    finally:
+        s.close()
+    from app.main import app
+    client = TestClient(app)
+    assert client.get("/api/comres/tombstones", cookies=cookie).status_code == 403
+    assert client.delete(
+        "/api/comres/tombstones/sn:NOPE", cookies=cookie).status_code == 403
+    # 未登录 → 401
+    assert client.get("/api/comres/tombstones").status_code == 401
+
+
+def test_create_device_from_port_rejects_tombstoned(session):
+    """P1-2 防御下沉：_create_device_from_port 命中 tombstone 直接拒绝。"""
+    _seed_placeholder(session)
+    _unregister(session, session.query(Device).filter_by(sn=SN).first().device_id)
+    with pytest.raises(comres.DomainError):
+        comres._create_device_from_port(
+            session, {"identity": {"mac": MAC, "sn": SN}}, actor="t")
