@@ -2824,7 +2824,13 @@ const prRebootStatusText = computed(() => {
   if (st.last_result === 'ok') tail = '最近一次 OK'
   else if (st.last_result === 'failed') tail = '失败：' + (st.last_error || '未知原因')
   else if (!st.running && total) tail = st.cancelled ? '已停止' : '已结束'
-  return '第 ' + round + '/' + total + ' 次 · 已用 ' + elapsed + ' 秒 · ' + tail
+  let leaseTail = ''
+  if (st.lease && st.lease.holder) {
+    const remain = prLeaseRemainingSec(st.lease)
+    leaseTail = ' · 租约 ' + st.lease.holder
+      + (remain != null ? '（剩 ' + remain + 's，每轮续约）' : '（每轮续约）')
+  }
+  return '第 ' + round + '/' + total + ' 次 · 已用 ' + elapsed + ' 秒 · ' + tail + leaseTail
 })
 const prAddDlg = reactive({
   visible: false,
@@ -4336,6 +4342,65 @@ function prBindingEnabled(row) {
   return true
 }
 
+// ---- 0.54.42：通道租约（三态：未绑定 / 已绑定 / 租借中） ----------------
+
+function prRowLease(row) {
+  return (row && row.lease && row.lease.holder) ? row.lease : null
+}
+
+function prLeaseIsMine(lease) {
+  return !!(lease && me.value && lease.holder === 'web:' + me.value.email)
+}
+
+function prLeaseRemainingSec(lease) {
+  if (!lease || !lease.expire_at) return null
+  let t = Date.parse(lease.expire_at)
+  if (Number.isNaN(t)) return null
+  return Math.max(0, Math.round((t - Date.now()) / 1000))
+}
+
+function prLeaseText(row) {
+  const lease = prRowLease(row)
+  if (!lease) return ''
+  const remain = prLeaseRemainingSec(lease)
+  return (prLeaseIsMine(lease) ? '我租用' : '租借中 ' + lease.holder)
+    + (remain != null ? ' · 剩 ' + remain + 's' : '')
+}
+
+/** 已绑定通道点击开/关/重启前自动 acquire 300s 租约；他人持有 → 可填原因 force 抢租 */
+async function prEnsureLease(row) {
+  if (!prRowBound(row) || !prBindingEnabled(row) || !prNodeId.value) return
+  const base = {
+    node_id: prNodeId.value,
+    power_dev: row.power_dev,
+    channel: row.channel,
+    ttl_sec: 300,
+  }
+  const call = (b) => api('/api/powerres/lease/acquire', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(b),
+  })
+  try {
+    await call(base)
+  } catch (e) {
+    if (!e || e.code !== 'POWERRES_LEASE_HELD') throw e
+    const holder = (e.detail && e.detail.holder) || '他人'
+    let reason = ''
+    try {
+      const r = await ElMessageBox.prompt(
+        '通道正被 ' + holder + ' 租用。要强制接管请填写原因（必填）：',
+        '强制操作',
+        { inputValidator: (v) => (v && v.trim() ? true : '原因必填'), type: 'warning' },
+      )
+      reason = String(r.value || '').trim()
+    } catch (c) {
+      throw e
+    }
+    await call({ ...base, force: true, reason })
+  }
+}
+
 /** PT7a：管理员通道级动作（未绑定也可直控；已绑定受 enabled 闸） */
 async function runPrChannelAction(row, actionKey) {
   if (!row || !prNodeId.value) return
@@ -4346,6 +4411,8 @@ async function runPrChannelAction(row, actionKey) {
   const k = prRowKey(row)
   if (prActionBusy[k]) return
   const holdMs = prGetHoldMs(row)
+  // 0.54.42：已绑定通道先自动 acquire 租约（未绑定不发 lease）
+  await prEnsureLease(row)
   const body = {
     node_id: prNodeId.value,
     power_dev: row.power_dev,
@@ -4397,6 +4464,9 @@ async function runPrChannelAction(row, actionKey) {
       tip = '端点缺失，请检查 hub 上报'
     } else if (code === 'POWER_DISABLED') {
       tip = '该通道已停用'
+    } else if (code === 'POWERRES_LEASE_HELD') {
+      const holder = (e.detail && e.detail.holder) || '他人'
+      tip = '通道被 ' + holder + ' 租用，请稍后再试或强制接管'
     } else if (code === 'CONFIRM_REQUIRED') {
       tip = '需要确认'
     }
@@ -8087,11 +8157,13 @@ const legendRole = [
                 <el-table-column prop="state" label="当前状态" width="100">
                   <template #default="{ row }">{{ row.state || '—' }}</template>
                 </el-table-column>
-                <el-table-column label="启用" width="80">
+                <el-table-column label="通道状态" width="170">
                   <template #default="{ row }">
-                    <el-tag v-if="prRowBound(row) && !prBindingEnabled(row)" size="small" type="info">停用</el-tag>
-                    <el-tag v-else-if="prRowBound(row)" size="small" type="success">启用</el-tag>
-                    <span v-else class="comres-muted">—</span>
+                    <el-tag v-if="!prRowBound(row)" size="small" type="info">未绑定</el-tag>
+                    <el-tag v-else-if="prRowLease(row)" size="small" type="warning"
+                            :title="prLeaseText(row)">{{ prLeaseText(row) }}</el-tag>
+                    <el-tag v-else-if="prRowBound(row) && !prBindingEnabled(row)" size="small" type="info">停用</el-tag>
+                    <el-tag v-else size="small" type="success">已绑定</el-tag>
                   </template>
                 </el-table-column>
                 <el-table-column label="绑定目标" min-width="160" show-overflow-tooltip>

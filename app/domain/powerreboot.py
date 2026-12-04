@@ -10,9 +10,10 @@ import time
 from datetime import datetime, timezone
 
 from app.db import get_session_factory
-from app.domain import audit, powerres
+from app.domain import audit, powerres, powerres_lease
 from app.domain.catalog import DomainError
 from app.domain.serial import _clamp_hold_ms
+from app.models import PowerResBinding
 
 KIND = "powerres-reboot"
 DEFAULT_HOLD_MS = 3000
@@ -54,6 +55,8 @@ def _empty_status() -> dict:
         "last_result": None,
         "last_error": None,
         "cancelled": False,
+        "lease_required": False,
+        "lease": None,
     }
 
 
@@ -150,6 +153,96 @@ def _audit_start(by: str, state: dict) -> None:
             pass
 
 
+def _binding_exists(node_id: str, power_dev: str, channel: int) -> bool:
+    """0.54.42：已绑定通道要求业务租约；未绑定 → admin 直操作。
+
+    best effort：session 不可用（测试 FakeSession / 库不可达）视为未绑定。
+    """
+    session = None
+    try:
+        session = _new_session()
+        b = (
+            session.query(PowerResBinding)
+            .filter_by(
+                node_id=node_id, power_dev=power_dev, channel=channel,
+            )
+            .one_or_none()
+        )
+        return b is not None
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _acquire_lease(state: dict) -> dict | None:
+    """启动即获取通道租约（已绑定通道）；他人持有 → 抛 POWERRES_LEASE_HELD。"""
+    if not _binding_exists(state["node_id"], state["power_dev"], state["channel"]):
+        return None
+    session = None
+    try:
+        session = _new_session()
+        return powerres_lease.acquire(
+            session,
+            state["node_id"],
+            state["power_dev"],
+            state["channel"],
+            state["by"],
+        )
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _release_lease(state: dict) -> None:
+    """释放租约（best effort；无 active 租约时静默跳过）。"""
+    session = None
+    try:
+        session = _new_session()
+        from app.models import PowerResLease
+
+        existing = (
+            session.query(PowerResLease)
+            .filter_by(
+                node_id=state["node_id"],
+                power_dev=state["power_dev"],
+                channel=state["channel"],
+                state=powerres_lease.STATE_ACTIVE,
+            )
+            .one_or_none()
+        )
+        if existing is None:
+            return
+        powerres_lease.release(
+            session,
+            state["node_id"],
+            state["power_dev"],
+            state["channel"],
+            state["by"],
+        )
+    except DomainError:
+        pass
+    except Exception:  # noqa: BLE001
+        try:
+            if session is not None:
+                session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _run(state: dict, interval_s: int, total_rounds: int, hold_ms: int,
          by: str) -> None:
     global _THREAD
@@ -166,6 +259,15 @@ def _run(state: dict, interval_s: int, total_rounds: int, hold_ms: int,
             session = None
             try:
                 session = _new_session()
+                # 0.54.42：已绑定通道每轮续约租约（失败即停）
+                if state.get("lease_required"):
+                    powerres_lease.renew(
+                        session,
+                        state["node_id"],
+                        state["power_dev"],
+                        state["channel"],
+                        by,
+                    )
                 result = powerres.channel_action(
                     session,
                     state["node_id"],
@@ -204,6 +306,12 @@ def _run(state: dict, interval_s: int, total_rounds: int, hold_ms: int,
             if r < total_rounds and _STOP.wait(interval_s):
                 break
     finally:
+        # 0.54.42：全程持租，退出（自然结束/被打断/失败）即释放
+        try:
+            if state.get("lease_required"):
+                _release_lease(state)
+        except Exception:  # noqa: BLE001
+            pass
         with _LOCK:
             _STATE["running"] = False
             _STATE["elapsed_s"] = int(time.monotonic() - t0)
@@ -261,6 +369,15 @@ def start(
             {"repeat": total_rounds},
         )
 
+    # 0.54.42：已绑定通道启动即取租约（他人持有 → POWERRES_LEASE_HELD）
+    by = str(by or "").strip()
+    lease = _acquire_lease({
+        "node_id": node_id, "power_dev": power_dev, "channel": channel, "by": by,
+    })
+    lease_required = lease is not None or _binding_exists(
+        node_id, power_dev, channel
+    )
+
     with _LOCK:
         if _STATE.get("running"):
             raise DomainError(
@@ -286,6 +403,9 @@ def start(
             "last_result": None,
             "last_error": None,
             "cancelled": False,
+            "by": by,
+            "lease_required": lease_required,
+            "lease": lease,
         })
         state = dict(_STATE)
         _THREAD = threading.Thread(
@@ -301,11 +421,19 @@ def start(
 
 
 def stop() -> dict:
-    """请求停止；等待中的间隔会被立即打断。"""
+    """请求停止；等待中的间隔会被立即打断，并释放通道租约。"""
     with _LOCK:
         if _STATE.get("running"):
             _STOP.set()
             _STATE["cancelled"] = True
+            state = dict(_STATE)
+        else:
+            state = None
+    if state and state.get("lease_required"):
+        try:
+            _release_lease(state)
+        except Exception:  # noqa: BLE001
+            pass
     return {"ok": True, **_snapshot()}
 
 

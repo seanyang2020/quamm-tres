@@ -111,6 +111,8 @@ def list_bindings(session: Session, node_id: str) -> list[dict]:
 
 
 def list_inventory(session: Session, node_id: str) -> list[dict]:
+    from app.domain import powerres_lease
+
     _require_node(session, node_id)
     inv_rows = (
         session.query(PowerResInventory)
@@ -124,9 +126,14 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
         .filter(PowerResBinding.node_id == node_id)
         .all()
     }
+    leases = {
+        (l.power_dev, l.channel): l
+        for l in powerres_lease.list_leases(session, node_id)
+    }
     out: list[dict] = []
     for row in inv_rows:
         bound = bindings.get((row.power_dev, row.channel))
+        lease = leases.get((row.power_dev, row.channel))
         out.append({
             "node_id": row.node_id,
             "power_dev": row.power_dev,
@@ -138,10 +145,19 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
             "location": row.location,
             "driver": row.driver,
             "restart_hold_ms": row.restart_hold_ms,
+            "registered": bool(row.registered),
             "bound": bound is not None,
             "bound_slot": bound.slot if bound else None,
             "bound_device_id": bound.device_id if bound else None,
             "enabled": bool(bound.enabled) if bound is not None else None,
+            "lease": (
+                {
+                    "holder": lease.holder,
+                    "expire_at": lease.expire_at,
+                }
+                if lease is not None
+                else None
+            ),
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         })
     return out
@@ -387,7 +403,14 @@ def delete_inventory_item(
 
 
 def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
-    """节点侧覆盖写 inventory：幂等 upsert；消失的 (power_dev, channel) 清理。"""
+    """节点侧覆盖写 inventory：幂等 upsert；消失的 (power_dev, channel) 清理。
+
+    0.54.42：每通道可带 ``register``（缺省 True 兼容老 hub）。写 ``registered``
+    列，不再因未注册而删除行；true→false 翻转禁用 binding + 释放租约，
+    false→true 翻转恢复 binding（endpoint 刷新，slot/SerialAction 原样保留）。
+    """
+    from app.domain import powerres_lease
+
     _require_node(session, node_id)
     if not isinstance(devices, list):
         raise DomainError("POWERRES_BAD_PAYLOAD", "devices 必须是数组")
@@ -395,6 +418,7 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
     now = utcnow()
     seen: set[tuple[str, int]] = set()
     upserted = 0
+    disabled_bindings: list[dict] = []
     for raw in devices:
         if not isinstance(raw, dict):
             continue
@@ -426,6 +450,8 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
             state = ch_raw.get("state")
             state_s = (str(state).strip() if state is not None and str(state).strip() else None)
             hold_ms = _parse_restart_hold_ms(ch_raw.get("restart_hold_ms"))
+            reg_raw = ch_raw.get("register")
+            register = True if reg_raw is None else bool(reg_raw)
             key = (power_dev, channel)
             seen.add(key)
             row = (
@@ -433,6 +459,7 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
                 .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
                 .one_or_none()
             )
+            prev_registered = bool(row.registered) if row is not None else True
             if row is None:
                 row = PowerResInventory(
                     node_id=node_id,
@@ -448,8 +475,20 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
             row.location = location_s
             row.driver = driver_s
             row.restart_hold_ms = hold_ms
+            row.registered = register
             row.updated_at = now
             upserted += 1
+
+            # 注册状态翻转：disable / restore binding（行不删，slot 不漂移）
+            if not register and prev_registered:
+                disabled_bindings.extend(
+                    _disable_binding_for_channel(session, node_id, power_dev, channel)
+                )
+                powerres_lease.release_forced_by_node(
+                    session, node_id, power_dev, channel
+                )
+            elif register and not prev_registered:
+                _restore_binding_for_channel(session, node_id, power_dev, channel, endpoint)
 
     # 清理本节点未再上报的 inventory 行
     existing = (
@@ -468,8 +507,80 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
         "node_id": node_id,
         "upserted": upserted,
         "removed": removed,
+        "disabled_bindings": disabled_bindings,
         "inventory": list_inventory(session, node_id),
     }
+
+
+def _disable_binding_for_channel(
+    session: Session, node_id: str, power_dev: str, channel: int
+) -> list[dict]:
+    """注册 true→false：binding 保留但置 enabled=False，并禁用对应 DeviceSerialPort。"""
+    binding = (
+        session.query(PowerResBinding)
+        .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
+        .one_or_none()
+    )
+    if binding is None:
+        return []
+    if bool(binding.enabled):
+        binding.enabled = False
+        binding.updated_at = utcnow()
+    _disable_power_port(session, binding.device_id, binding.slot)
+    session.flush()
+    return [_binding_dict(binding)]
+
+
+def _restore_binding_for_channel(
+    session: Session,
+    node_id: str,
+    power_dev: str,
+    channel: int,
+    endpoint: str | None,
+) -> None:
+    """注册 false→true：binding 命中 → 恢复 + 刷新 endpoint/port（幂等）。
+
+    binding 缺失 → 只写 inventory 等人工 bind；目标 Device 已删 →
+    保持 enabled=False + 审计 powerres_restore_target_missing。
+    """
+    binding = (
+        session.query(PowerResBinding)
+        .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
+        .one_or_none()
+    )
+    if binding is None:
+        return
+    device = session.get(Device, binding.device_id)
+    if device is None:
+        binding.enabled = False
+        binding.updated_at = utcnow()
+        audit.record(
+            session,
+            actor="node",
+            action="powerres_restore_target_missing",
+            detail={
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "device_id": binding.device_id,
+            },
+        )
+        session.flush()
+        return
+    binding.enabled = True
+    if endpoint:
+        binding.endpoint = endpoint
+    binding.updated_at = utcnow()
+    _upsert_power_port(
+        session,
+        device_id=binding.device_id,
+        slot=binding.slot,
+        endpoint=binding.endpoint,
+        channel=channel,
+        label=binding.label or f"{power_dev} CH{channel}",
+        com=binding.com,
+    )
+    session.flush()
 
 
 def bind(
@@ -620,11 +731,15 @@ def channel_action(
     *,
     by: str,
     hold_ms: int | None = None,
+    force: bool = False,
+    reason: str | None = None,
 ) -> dict:
     """PT7a：管理员通道级动作——直接对通道 endpoint 发继电器帧，不经 DeviceSerialPort。
 
     占用键 ``powerres:{node_id}:{power_dev}:{channel}``，与设备串口 holder 隔离。
     已绑定且 ``enabled=False`` → ``POWER_DISABLED``；未绑定可直接执行。
+    0.54.42：已绑定通道要求业务租约（无/他人持有 → 409 POWERRES_LEASE_HELD）；
+    ``force=true`` + ``reason`` 必填可抢租并审计 ``powerres_force_action``。
     """
     _require_node(session, node_id)
     power_dev = str(power_dev or "").strip()
@@ -699,6 +814,82 @@ def channel_action(
             "POWER_DISABLED",
             f"通道 {power_dev} CH{channel} 已停用，拒绝电源动作",
         )
+
+    # 0.54.42：已绑定通道要求业务租约；无 binding → admin 直操作（保留审计）
+    if binding is not None:
+        from app.domain import powerres_lease
+
+        lease = powerres_lease.active_lease_dict(
+            session, node_id, power_dev, channel
+        )
+        if force:
+            if not (reason and str(reason).strip()):
+                _reject("BAD_PARAM", "force=true 时 reason 必填")
+            powerres_lease.force_steal(
+                session, node_id, power_dev, channel, by, str(reason).strip()
+            )
+            audit.record(
+                session,
+                actor=by,
+                action="powerres_force_action",
+                detail={
+                    **detail_base,
+                    "prev_holder": (lease or {}).get("holder"),
+                    "reason": str(reason).strip(),
+                },
+            )
+            session.commit()
+        elif lease is None:
+            audit.record(
+                session,
+                actor=by,
+                action="powerres_lease_denied",
+                detail={
+                    **detail_base,
+                    "result": "failed",
+                    "error_code": "POWERRES_LEASE_HELD",
+                    "holder": None,
+                    "expire_at": None,
+                    "reason": "no_active_lease",
+                },
+            )
+            session.commit()
+            raise DomainError(
+                "POWERRES_LEASE_HELD",
+                f"通道 {power_dev} CH{channel} 尚无租约，请先 acquire",
+                {
+                    "node_id": node_id,
+                    "power_dev": power_dev,
+                    "channel": channel,
+                    "holder": None,
+                    "expire_at": None,
+                },
+            )
+        elif lease.get("holder") != by:
+            audit.record(
+                session,
+                actor=by,
+                action="powerres_lease_denied",
+                detail={
+                    **detail_base,
+                    "result": "failed",
+                    "error_code": "POWERRES_LEASE_HELD",
+                    "holder": lease.get("holder"),
+                    "expire_at": lease.get("expire_at"),
+                },
+            )
+            session.commit()
+            raise DomainError(
+                "POWERRES_LEASE_HELD",
+                f"通道 {power_dev} CH{channel} 已被 {lease.get('holder')} 租用",
+                {
+                    "node_id": node_id,
+                    "power_dev": power_dev,
+                    "channel": channel,
+                    "holder": lease.get("holder"),
+                    "expire_at": lease.get("expire_at"),
+                },
+            )
 
     # PT8-tres：已注册通道强制用 inventory.restart_hold_ms；手工通道仍用请求 hold
     if inv.restart_hold_ms is not None:
@@ -963,7 +1154,11 @@ def _allocate_slot(
         # 启用中的 power 口占用中 → 跳过
         continue
 
-    raise DomainError("POWERRES_NO_SLOT", "no free slot")
+    raise DomainError(
+        "POWERRES_NO_SLOT",
+        f"被测设备最多 {SLOT_MAX} 个电源口（slot {SLOT_MIN}..{SLOT_MAX}）；"
+        "32 通道插线板不能全部绑定到同一台被测设备，请分摊到多台设备",
+    )
 
 
 def _upsert_power_port(

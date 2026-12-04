@@ -273,7 +273,7 @@ def test_bind_no_free_slot_does_not_overwrite(session):
             device_id=dev.device_id,
         )
     assert ei.value.code == "POWERRES_NO_SLOT"
-    assert "no free slot" in ei.value.message
+    assert "32 通道" in ei.value.message and "16" in ei.value.message
 
     after = {
         (p.slot, p.role, p.endpoint)

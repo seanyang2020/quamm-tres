@@ -853,10 +853,46 @@ class PowerResInventory(Base):
     driver: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # PT8-tres：hub 注册的重启间隔；NULL = 手工通道（非注册）
     restart_hold_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 0.54.42：通道注册状态（hub 上报 register=false → False；老行视为注册）
+    registered: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="1", nullable=False
+    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
 
     __table_args__ = (
         Index("uq_power_res_inventory", "node_id", "power_dev", "channel", unique=True),
+    )
+
+
+class PowerResLease(Base):
+    """0.54.42：PowerRes 通道业务租约（分钟级，人/任务粒度；与帧互斥 hold_key 无关）。
+
+    同一 (node_id, power_dev, channel) 同时只允许一条 state=active 行（应用层先查后插兜底）。
+    """
+
+    __tablename__ = "power_res_lease"
+
+    lease_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("wl_node.node_id"), nullable=False
+    )
+    power_dev: Mapped[str] = mapped_column(String(64), nullable=False)
+    channel: Mapped[int] = mapped_column(Integer, nullable=False)
+    holder: Mapped[str] = mapped_column(String(128), nullable=False)
+    ttl_sec: Mapped[int] = mapped_column(Integer, nullable=False)
+    expire_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    # active / released / expired；历史留痕
+    state: Mapped[str] = mapped_column(
+        String(16), default="active", server_default="active", nullable=False
+    )
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+    __table_args__ = (
+        Index("ix_power_res_lease_channel", "node_id", "power_dev", "channel", "state"),
+        Index("ix_power_res_lease_expire", "expire_at"),
     )
 
 

@@ -3,6 +3,49 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.42] - 2026-12-04
+
+### 通道注册状态（registered）
+
+- `power_res_inventory` 新增 `registered` 列（老行视为已注册；幂等迁移）。sync payload
+  每通道可带 `register`（缺省 true 兼容老 hub）；未注册通道**不再删行**，只翻状态。
+- `register true→false`：binding 保留但置 `enabled=False` + 禁用对应 DeviceSerialPort +
+  释放该通道全部 active 租约（reason=forced_by_node，审计 `powerres_forced_release_by_node`），
+  返回体带 `disabled_bindings`；此后 `/action` 报 `POWER_DISABLED`。
+- `register false→true`：binding 命中 → 恢复 enabled + 刷新 endpoint + 幂等刷新
+  DeviceSerialPort（slot 不漂移、SerialAction 不重复）；binding 缺失 → 等人工 bind；
+  目标 Device 已删 → 保持禁用 + 审计 `powerres_restore_target_missing`。
+- `POWERRES_NO_SLOT` 文案说明：被测设备最多 16 个电源口，32 通道插线板不能全绑一台设备。
+
+### 通道租约（power_res_lease）
+
+- 新表 `power_res_lease` + `app/domain/powerres_lease.py`：acquire / renew / release /
+  list / expire_lazy，TTL 默认 300s（`RES_POWERRES_LEASE_TTL_SEC` 可配）；同 holder
+  重复 acquire 视为幂等续约；到期惰性失效（读时置 expired + 审计）。
+- 触发条件：仅当通道存在 PowerResBinding 时 `/action` 与 `/reboot-test` 要求租约；
+  无 binding → admin 直操作（保留审计）。已绑定无租约/他人持有 → 409
+  `POWERRES_LEASE_HELD`（detail 带 holder/expire_at）；`force=true` + `reason`（必填）
+  可抢租并审计 `powerres_force_action`，缺 reason → 400。
+- 路由：`POST /api/powerres/lease/acquire|renew|release`、`GET /api/powerres/leases`；
+  `_domain_http` 409 映射扩展至含 `HELD` 的错误码。
+- 审计事件：`powerres_lease_acquired/renewed/released/expired/denied`、
+  `powerres_force_action`、`powerres_forced_release_by_node`。
+- reboot-test：启动即取租约，运行期每轮 renew，stop/结束即释放；状态快照带 lease 信息。
+- 前端：通道行三态（未绑定 / 已绑定 / 租借中 holder+剩余秒数）；已绑定通道点击
+  开/关/重启前自动 acquire 300s，他人持有可填原因强制接管；重启测试状态行显示租约
+  holder 与续约说明。
+
+### 绑定禁用/恢复
+
+- 解注册走「禁用」而非「解绑」：slot、DeviceSerialPort、SerialAction 全部原样保留，
+  重新注册时按恢复键 `(node_id, power_dev, channel)` 原位恢复；解/重注册循环不增减
+  binding 行、slot 不漂移。
+
+### 测试
+
+- 新增 `tests/test_powerres_lease.py`（T1~T8：禁用/恢复/10 次循环不漂移/未绑定免租约/
+  租约生命周期/force 抢租/解注册强制释放/reboot-test 全程持租）。
+
 ## [0.54.41] - 2026-12-03
 
 ### 占位设备支持彻底移除（硬删 + 端口级规则）

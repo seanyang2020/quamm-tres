@@ -360,6 +360,8 @@ _POWERRES_INV_COLUMNS = {
     "location": "VARCHAR(64)",
     "driver": "VARCHAR(32)",
     "restart_hold_ms": "INTEGER",
+    # 0.54.42：通道注册状态；老行视为已注册
+    "registered": "BOOLEAN NOT NULL DEFAULT 1",
 }
 
 
@@ -424,7 +426,7 @@ def _ensure_powerres_tables(session: Session) -> None:
 
     engine = session.get_bind()
     names = set(inspect(engine).get_table_names())
-    for table in ("power_res_binding", "power_res_inventory"):
+    for table in ("power_res_binding", "power_res_inventory", "power_res_lease"):
         if table not in names and table in Base.metadata.tables:
             Base.metadata.tables[table].create(bind=engine, checkfirst=True)
 

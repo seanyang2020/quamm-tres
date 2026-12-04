@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     lease_scan_seconds: int = 10         # 租约到期扫描周期
     # Web admin 自动短租 TTL（串口 shell / 串口动作 / ADB / 抓屏）
     web_admin_auto_lease_ttl_minutes: int = 30
+    # 0.54.42：PowerRes 通道业务租约 TTL（秒）
+    powerres_lease_ttl_sec: int = 300
 
     # 心跳（v0.18）：Agent 必须周期性确认仍在使用，超时未心跳由 worker 强制回收
     heartbeat_required: bool = True

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app import web_auth
 from app.db import get_session
-from app.domain import powerres, wirelog
+from app.domain import powerres, powerres_lease, wirelog
 from app.domain import powerreboot
 from app.domain.catalog import DomainError
 
@@ -32,7 +32,7 @@ def _domain_http(fn, *args, **kwargs):
             status = 401
         elif "NOT_FOUND" in code or code == "POWERRES_UNKNOWN_CHANNEL":
             status = 404
-        elif "BUSY" in code:
+        elif "BUSY" in code or "HELD" in code:
             status = 409
         else:
             status = 400
@@ -158,7 +158,73 @@ def channel_action(
         payload.get("action"),
         by=f"web:{identity.email}",
         hold_ms=payload.get("hold_ms"),
+        force=bool(payload.get("force")),
+        reason=payload.get("reason"),
     )
+
+
+@router.post("/lease/acquire")
+def lease_acquire(
+    payload: dict = Body(...),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_admin),
+):
+    """0.54.42：获取/续约通道业务租约（同 holder 幂等续约；他人持有 → 409）。"""
+    return _domain_http(
+        powerres_lease.acquire,
+        session,
+        payload.get("node_id"),
+        payload.get("power_dev"),
+        payload.get("channel"),
+        f"web:{identity.email}",
+        ttl_sec=payload.get("ttl_sec"),
+        created_by=f"web:{identity.email}",
+        reason=payload.get("reason"),
+    )
+
+
+@router.post("/lease/renew")
+def lease_renew(
+    payload: dict = Body(...),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_admin),
+):
+    return _domain_http(
+        powerres_lease.renew,
+        session,
+        payload.get("node_id"),
+        payload.get("power_dev"),
+        payload.get("channel"),
+        f"web:{identity.email}",
+        ttl_sec=payload.get("ttl_sec"),
+    )
+
+
+@router.post("/lease/release")
+def lease_release(
+    payload: dict = Body(...),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_admin),
+):
+    return _domain_http(
+        powerres_lease.release,
+        session,
+        payload.get("node_id"),
+        payload.get("power_dev"),
+        payload.get("channel"),
+        f"web:{identity.email}",
+        reason=payload.get("reason"),
+    )
+
+
+@router.get("/leases")
+def leases(
+    node_id: str = Query(...),
+    session: Session = Depends(get_session),
+    _id=Depends(web_auth.require_login),
+):
+    """当前节点 active 租约列表（供前端通道行渲染）。"""
+    return _domain_http(powerres_lease.list_leases, session, node_id)
 
 
 @router.post("/sync")
