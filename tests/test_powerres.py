@@ -940,3 +940,184 @@ def test_pt8_sync_restart_hold_ms(session):
         if r["power_dev"] == "relayManual"
     ][0]
     assert manual["restart_hold_ms"] is None
+
+
+# ---- 0.54.44：增量协议 / change_log / changes / 能力位 / 状态来源 -------------
+
+def _ok_action_result(response_tail: str = ""):
+    return serial_tcp.ActionResult(
+        ok=True, transport="tcp", target="tcp://x",
+        steps=[], response_tail=response_tail, duration_ms=1,
+    )
+
+
+def test_05444_delta_does_not_prune_and_removed_explicit(session):
+    from app.models import PowerResChangeLog
+
+    node = _add_node(session, "pwr-delta")
+    nid = node["node_id"]
+    powerres.sync_inventory(session, nid, [{
+        "id": "relay1", "driver": "relay4",
+        "channels": [
+            {"ch": 1, "endpoint": "tcp://127.0.0.1:9901", "state": "on"},
+            {"ch": 2, "endpoint": "tcp://127.0.0.1:9902", "state": "off"},
+        ],
+    }])
+
+    # delta 只带 ch1 变更：不删 ch2（P0-2）
+    r = powerres.sync_inventory(session, nid, [{
+        "id": "relay1",
+        "channels": [{"ch": 1, "endpoint": "tcp://127.0.0.1:9901", "state": "off"}],
+    }], mode="delta")
+    assert r["removed"] == 0
+    assert sorted(x["channel"] for x in powerres.list_inventory(session, nid)) == [1, 2]
+
+    # 显式 removed[] 删 ch2；重复删幂等（不产生额外删除）
+    r2 = powerres.sync_inventory(session, nid, [], mode="delta",
+                                 removed=[{"node_id": nid, "power_dev": "relay1", "channel": 2}])
+    assert r2["removed"] == 1
+    assert sorted(x["channel"] for x in powerres.list_inventory(session, nid)) == [1]
+    assert session.query(PowerResChangeLog).filter_by(
+        node_id=nid, power_dev="relay1", channel=2, op="remove").count() == 1
+    r3 = powerres.sync_inventory(session, nid, [], mode="delta",
+                                 removed=[{"node_id": nid, "power_dev": "relay1", "channel": 2}])
+    assert r3["removed"] == 0
+
+
+def test_05444_sync_capability_and_node_cap(session):
+    node = _add_node(session, "pwr-cap")
+    nid = node["node_id"]
+    r = powerres.sync_inventory(session, nid, [], incremental_declared=True)
+    assert r["incremental"] is True
+    assert r["incremental_declared"] is True
+    assert powerres._get_node_cap(session, nid) is True
+
+    # 老 hub（不传声明）不动历史记录
+    r2 = powerres.sync_inventory(session, nid, [])
+    assert r2["incremental"] is True
+    assert r2["incremental_declared"] is True
+
+
+def test_05444_inventory_returns_rev_and_state_fields(session):
+    node = _add_node(session, "pwr-inv-rev")
+    nid = node["node_id"]
+    powerres.sync_inventory(session, nid, [{
+        "id": "relay1", "driver": "relay4",
+        "channels": [{
+            "ch": 1, "endpoint": "tcp://127.0.0.1:9901", "state": "on",
+            "state_src": "confirmed", "state_at": 1700000000,
+        }],
+    }])
+    inv = powerres.get_inventory(session, nid)
+    assert isinstance(inv["rev"], int) and inv["rev"] >= 1
+    row = inv["channels"][0]
+    assert row["state_src"] == "confirmed"
+    assert row["state_at"] == 1700000000
+
+
+def test_05444_changes_full_row_and_truncated(session):
+    from app.domain import powerres_lease
+    from app.models import PowerResChangeLog
+
+    node = _add_node(session, "pwr-changes")
+    nid = node["node_id"]
+    _add_device(session, "dev_chg")
+    session.commit()
+
+    powerres.sync_inventory(session, nid, [{
+        "id": "relay1", "driver": "relay4",
+        "channels": [{"ch": 2, "endpoint": "tcp://127.0.0.1:9902", "state": "on"}],
+    }])
+    powerres.bind(session, nid, "relay1", 2, "tcp://127.0.0.1:9902", device_id="dev_chg")
+    powerres_lease.acquire(session, nid, "relay1", 2, "web:a@x")
+
+    # 再触发一次变更（on→off）
+    powerres.sync_inventory(session, nid, [{
+        "id": "relay1",
+        "channels": [{"ch": 2, "endpoint": "tcp://127.0.0.1:9902", "state": "off"}],
+    }], mode="delta")
+
+    # since=0 < 最小保留 id → truncated
+    ch0 = powerres.changes(session, nid, 0)
+    assert ch0["truncated"] is True
+
+    min_id = session.query(PowerResChangeLog.id).filter_by(node_id=nid).order_by(
+        PowerResChangeLog.id).first()[0]
+    ch = powerres.changes(session, nid, min_id)
+    assert ch["truncated"] is False
+    rows = [c for c in ch["channels"] if c["channel"] == 2]
+    assert rows
+    r = rows[-1]
+    # P0-4：/changes 行与 /inventory 同构，含 lease/binding 快照
+    assert r["bound"] is True
+    assert r["bound_device_id"] == "dev_chg"
+    assert r["lease"] is not None and r["lease"]["holder"] == "web:a@x"
+    assert "state_src" in r and "state_at" in r
+    assert r["state"] == "off"
+
+
+def test_05444_change_log_prune(session):
+    from app.models import PowerResChangeLog
+
+    node = _add_node(session, "pwr-prune")
+    nid = node["node_id"]
+    now = utcnow()
+    for _ in range(1005):
+        session.add(PowerResChangeLog(
+            node_id=nid, power_dev="relay1", channel=1, op="upsert",
+            payload_json="{}", created_at=now,
+        ))
+    session.commit()
+    powerres.prune_change_log(session, nid, keep=1000)
+    cnt = session.query(PowerResChangeLog).filter_by(node_id=nid).count()
+    assert cnt == 1000
+
+
+def test_05444_migration_idempotent(session):
+    from sqlalchemy import inspect
+
+    # session fixture 已跑过 migrate；重复执行不报错（幂等）
+    migrate(session)
+    cols = {c["name"] for c in inspect(session.get_bind()).get_columns("power_res_inventory")}
+    assert {"state_src", "state_at"} <= cols
+    tables = set(inspect(session.get_bind()).get_table_names())
+    assert {"power_res_change_log", "power_res_node_cap"} <= tables
+
+
+def test_05444_power_query_lease_exempt_and_refresh_audit(session, monkeypatch):
+    from app.domain import powerres_lease
+    from app.models import AuditEvent
+
+    node = _add_node(session, "pwr-refresh")
+    nid = node["node_id"]
+    _add_device(session, "dev_ref")
+    session.commit()
+
+    powerres.sync_inventory(session, nid, [{
+        "id": "relay1", "driver": "relay4",
+        "channels": [{"ch": 2, "endpoint": "tcp://127.0.0.1:9902", "state": "on"}],
+    }])
+    powerres.bind(session, nid, "relay1", 2, "tcp://127.0.0.1:9902", device_id="dev_ref")
+
+    monkeypatch.setattr(serial_tcp, "execute_steps", lambda *a, **k: _ok_action_result())
+    monkeypatch.setattr(serial_tcp, "acquire_wait", lambda *a, **k: None)
+    monkeypatch.setattr(serial_tcp, "release", lambda *a, **k: None)
+
+    # 无租约也能 query（P1-6：power_query 豁免租约）
+    out = powerres.channel_action(session, nid, "relay1", 2, "power_query",
+                                  by="web:a@x", refresh=True)
+    assert out["result"] == "ok"
+
+    # 审计事件独立化为 powerres_state_refresh
+    ev = session.query(AuditEvent).filter_by(action="powerres_state_refresh").order_by(
+        AuditEvent.created_at.desc()).first()
+    assert ev is not None
+    assert ev.actor == "web:a@x"
+    assert ev.detail["node_id"] == nid
+    assert ev.detail["channel"] == 2
+
+    # 刷新成功后 inventory 来源更新为 observed + state_at
+    row = session.query(PowerResInventory).filter_by(
+        node_id=nid, power_dev="relay1", channel=2).one()
+    assert row.state_src == "observed"
+    assert row.state_at is not None

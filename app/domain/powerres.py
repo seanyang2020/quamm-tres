@@ -5,6 +5,7 @@ DeviceSerialPort(role=power)，供 capabilities 产出 power item。
 """
 from __future__ import annotations
 
+import json
 import time
 
 from sqlalchemy.orm import Session
@@ -18,7 +19,9 @@ from app.models import (
     Device,
     DeviceSerialPort,
     PowerResBinding,
+    PowerResChangeLog,
     PowerResInventory,
+    PowerResNodeCap,
     SerialAction,
     WireLogNode,
 )
@@ -84,6 +87,34 @@ def _parse_restart_hold_ms(value) -> int | None:
     return v
 
 
+_STATE_SRC_VALUES = frozenset({
+    "confirmed", "observed", "cached", "stale", "unknown",
+})
+
+
+def _clean_state_src(value) -> str | None:
+    """0.54.44：状态来源白名单归一；非法/缺失 → None（前端视为 unknown）。"""
+    s = str(value).strip().lower() if value is not None and str(value).strip() else None
+    if s not in _STATE_SRC_VALUES:
+        return None
+    return s
+
+
+def _parse_state_at(value) -> int | None:
+    """0.54.44：状态时间（hub epoch 秒）；非法/缺失/负值 → None。"""
+    if value is None or value is False:
+        return None
+    if isinstance(value, bool):
+        return None
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return None
+    if v < 0:
+        return None
+    return v
+
+
 def _inventory_meta(session: Session, node_id: str, power_dev: str) -> dict:
     """从 inventory 同 (node_id, power_dev) 行取设备级 location/driver（缺省 None）。"""
     row = (
@@ -111,16 +142,12 @@ def list_bindings(session: Session, node_id: str) -> list[dict]:
     return [_binding_dict(b) for b in rows]
 
 
-def list_inventory(session: Session, node_id: str) -> list[dict]:
+def _load_inventory_context(
+    session: Session, node_id: str
+) -> tuple[dict, dict]:
+    """加载节点 bindings / leases 映射，供行渲染复用（list_inventory / changes 同源）。"""
     from app.domain import powerres_lease
 
-    _require_node(session, node_id)
-    inv_rows = (
-        session.query(PowerResInventory)
-        .filter(PowerResInventory.node_id == node_id)
-        .order_by(PowerResInventory.power_dev, PowerResInventory.channel)
-        .all()
-    )
     bindings = {
         (b.power_dev, b.channel): b
         for b in session.query(PowerResBinding)
@@ -128,43 +155,67 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
         .all()
     }
     leases = {
-        (l.power_dev, l.channel): l
+        (l["power_dev"], l["channel"]): l
         for l in powerres_lease.list_leases(session, node_id)
     }
-    out: list[dict] = []
-    for row in inv_rows:
-        bound = bindings.get((row.power_dev, row.channel))
-        lease = leases.get((row.power_dev, row.channel))
-        reason = _channel_disabled_reason(session, row, bound)
-        out.append({
-            "node_id": row.node_id,
-            "power_dev": row.power_dev,
-            "name": row.name,
-            "com": row.com,
-            "channel": row.channel,
-            "endpoint": row.endpoint,
-            "state": row.state,
-            "location": row.location,
-            "driver": row.driver,
-            "restart_hold_ms": row.restart_hold_ms,
-            "registered": bool(row.registered),
-            "online": not _channel_offline_row(row),
-            "disabled_reason": reason,
-            "bound": bound is not None,
-            "bound_slot": bound.slot if bound else None,
-            "bound_device_id": bound.device_id if bound else None,
-            "enabled": bool(bound.enabled) if bound is not None else None,
-            "lease": (
-                {
-                    "holder": lease.holder,
-                    "expire_at": lease.expire_at,
-                }
-                if lease is not None
-                else None
-            ),
-            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-        })
-    return out
+    return bindings, leases
+
+
+def _inventory_row_dict(
+    session: Session,
+    row: PowerResInventory,
+    bindings: dict,
+    leases: dict,
+) -> dict:
+    """把 inventory 行渲染成与 GET /inventory 完全同构的完整行 dict（含 lease/binding 快照）。
+
+    0.54.44：/changes 复用本构造，保证增量 patch 不会擦掉 bound/lease 等 join 字段。
+    """
+    bound = bindings.get((row.power_dev, row.channel))
+    lease = leases.get((row.power_dev, row.channel))
+    reason = _channel_disabled_reason(session, row, bound)
+    return {
+        "node_id": row.node_id,
+        "power_dev": row.power_dev,
+        "name": row.name,
+        "com": row.com,
+        "channel": row.channel,
+        "endpoint": row.endpoint,
+        "state": row.state,
+        "location": row.location,
+        "driver": row.driver,
+        "restart_hold_ms": row.restart_hold_ms,
+        "registered": bool(row.registered),
+        "online": not _channel_offline_row(row),
+        "disabled_reason": reason,
+        "bound": bound is not None,
+        "bound_slot": bound.slot if bound else None,
+        "bound_device_id": bound.device_id if bound else None,
+        "enabled": bool(bound.enabled) if bound is not None else None,
+        "lease": (
+            {
+                "holder": lease["holder"],
+                "expire_at": lease["expire_at"],
+            }
+            if lease is not None
+            else None
+        ),
+        "state_src": row.state_src,
+        "state_at": row.state_at,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def list_inventory(session: Session, node_id: str) -> list[dict]:
+    _require_node(session, node_id)
+    inv_rows = (
+        session.query(PowerResInventory)
+        .filter(PowerResInventory.node_id == node_id)
+        .order_by(PowerResInventory.power_dev, PowerResInventory.channel)
+        .all()
+    )
+    bindings, leases = _load_inventory_context(session, node_id)
+    return [_inventory_row_dict(session, row, bindings, leases) for row in inv_rows]
 
 
 _FAIL_STATES = frozenset({
@@ -438,23 +489,248 @@ def delete_inventory_item(
     }
 
 
-def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
-    """节点侧覆盖写 inventory：幂等 upsert；消失的 (power_dev, channel) 清理。
+_CHANGE_LOG_KEEP = 1000
+
+
+def _norm(v):
+    """比较用归一：None 与空串等价（避免已存 NULL 与空串误判为变更）。"""
+    return v if v is not None else None
+
+
+def _inv_changed(row, *, name, com, endpoint, state_s, location_s, driver_s,
+                 hold_ms, register, state_src_s, state_at) -> bool:
+    """判定 upsert 是否为「实际变更」（决定是否写 change_log）。"""
+    if row is None:
+        return True
+    return (
+        row.name != name
+        or row.com != com
+        or row.endpoint != endpoint
+        or row.state != state_s
+        or row.location != location_s
+        or row.driver != driver_s
+        or row.restart_hold_ms != hold_ms
+        or bool(row.registered) != bool(register)
+        or row.state_src != state_src_s
+        or row.state_at != state_at
+    )
+
+
+def _new_change_row(
+    now, node_id: str, power_dev: str, channel: int, op: str, payload: dict
+) -> PowerResChangeLog:
+    return PowerResChangeLog(
+        node_id=node_id,
+        power_dev=power_dev,
+        channel=channel,
+        op=op,
+        payload_json=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        created_at=now,
+    )
+
+
+def _node_latest_rev(session: Session, node_id: str) -> int:
+    """节点内最新 rev = change_log 最新 id（无记录为 0）。"""
+    row = (
+        session.query(PowerResChangeLog.id)
+        .filter(PowerResChangeLog.node_id == node_id)
+        .order_by(PowerResChangeLog.id.desc())
+        .first()
+    )
+    return int(row[0]) if row else 0
+
+
+def _get_node_cap(session: Session, node_id: str) -> bool:
+    row = session.get(PowerResNodeCap, node_id)
+    return bool(row.incremental_declared) if row is not None else False
+
+
+def _set_node_cap(session: Session, node_id: str, declared: bool) -> bool:
+    row = session.get(PowerResNodeCap, node_id)
+    if row is None:
+        row = PowerResNodeCap(
+            node_id=node_id,
+            incremental_declared=bool(declared),
+            updated_at=utcnow(),
+        )
+        session.add(row)
+    else:
+        row.incremental_declared = bool(declared)
+        row.updated_at = utcnow()
+    return bool(declared)
+
+
+def _prune_node_change_log(session: Session, node_id: str, keep: int) -> int:
+    ids = [
+        r[0]
+        for r in session.query(PowerResChangeLog.id)
+        .filter(PowerResChangeLog.node_id == node_id)
+        .order_by(PowerResChangeLog.id.desc())
+        .limit(keep)
+        .all()
+    ]
+    if not ids:
+        return 0
+    min_keep = min(ids)
+    return (
+        session.query(PowerResChangeLog)
+        .filter(
+            PowerResChangeLog.node_id == node_id,
+            PowerResChangeLog.id < min_keep,
+        )
+        .delete(synchronize_session=False)
+    )
+
+
+def prune_change_log(session: Session, node_id: str, keep: int = _CHANGE_LOG_KEEP) -> int:
+    """裁剪单节点 change_log：只保留最近 ``keep`` 行（返回删除行数，自动提交）。"""
+    n = _prune_node_change_log(session, node_id, keep)
+    if n:
+        session.commit()
+    return n
+
+
+def prune_change_logs_all(session: Session, keep: int = _CHANGE_LOG_KEEP) -> int:
+    """裁剪全部节点 change_log（启动时由 migrate 调用）。"""
+    node_ids = [
+        r[0]
+        for r in session.query(PowerResChangeLog.node_id).distinct().all()
+    ]
+    total = 0
+    for (node_id,) in node_ids:
+        total += _prune_node_change_log(session, node_id, keep)
+    if total:
+        session.commit()
+    return total
+
+
+def get_inventory(session: Session, node_id: str) -> dict:
+    """GET /inventory 响应：节点级 rev + 通道完整行（0.54.44）。"""
+    _require_node(session, node_id)
+    return {
+        "rev": _node_latest_rev(session, node_id),
+        "channels": list_inventory(session, node_id),
+    }
+
+
+def changes(session: Session, node_id: str, since) -> dict:
+    """GET /changes?since=<rev>：返回本节点 since 之后变更的完整行 + removed。
+
+    - 每个变更行与 GET /inventory 完全同构（含 lease/binding 快照）。
+    - ``since < 最小保留 id`` → truncated=true，前端强制回退全量。
+    - 窗口内同一通道多次 upsert/remove 收敛为最终态（last-write-wins）。
+    """
+    _require_node(session, node_id)
+    try:
+        since_i = int(since)
+    except (TypeError, ValueError) as e:
+        raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 since: {since!r}") from e
+    if since_i < 0:
+        since_i = 0
+
+    prune_change_log(session, node_id, keep=_CHANGE_LOG_KEEP)
+    max_rev = _node_latest_rev(session, node_id)
+
+    min_row = (
+        session.query(PowerResChangeLog.id)
+        .filter(PowerResChangeLog.node_id == node_id)
+        .order_by(PowerResChangeLog.id.asc())
+        .first()
+    )
+    min_id = int(min_row[0]) if min_row else None
+    if min_id is not None and since_i < min_id:
+        return {"max_rev": max_rev, "truncated": True, "channels": [], "removed": []}
+
+    log_rows = (
+        session.query(PowerResChangeLog)
+        .filter(
+            PowerResChangeLog.node_id == node_id,
+            PowerResChangeLog.id > since_i,
+        )
+        .order_by(PowerResChangeLog.id.asc())
+        .all()
+    )
+
+    # last-write-wins：窗口内 upsert/remove 收敛为最终态
+    final_present: dict[tuple[str, int], None] = {}
+    final_removed: dict[tuple[str, int], None] = {}
+    for lg in log_rows:
+        key = (lg.power_dev, lg.channel)
+        if lg.op == "remove":
+            final_present.pop(key, None)
+            final_removed[key] = None
+        else:
+            final_removed.pop(key, None)
+            final_present[key] = None
+
+    bindings, leases = _load_inventory_context(session, node_id)
+    channels: list[dict] = []
+    for key in sorted(final_present.keys()):
+        pd, ch = key
+        row = (
+            session.query(PowerResInventory)
+            .filter_by(node_id=node_id, power_dev=pd, channel=ch)
+            .one_or_none()
+        )
+        if row is not None:
+            channels.append(_inventory_row_dict(session, row, bindings, leases))
+
+    removed = [
+        {"node_id": node_id, "power_dev": pd, "channel": ch}
+        for pd, ch in sorted(final_removed.keys())
+    ]
+    return {
+        "max_rev": max_rev,
+        "truncated": False,
+        "channels": channels,
+        "removed": removed,
+    }
+
+
+def sync_inventory(
+    session: Session,
+    node_id: str,
+    devices: list,
+    *,
+    mode: str = "full",
+    removed: list | None = None,
+    revision: int | None = None,
+    incremental_declared: bool | None = None,
+) -> dict:
+    """节点侧覆盖写 inventory。
 
     0.54.42：每通道可带 ``register``（缺省 True 兼容老 hub）。写 ``registered``
     列，不再因未注册而删除行；true→false 翻转禁用 binding + 释放租约，
     false→true 翻转恢复 binding（endpoint 刷新，slot/SerialAction 原样保留）。
+
+    0.54.44（P0-2/P0-3/P1-2）：
+      - mode=full（缺省，兼容旧 hub）：幂等 upsert + 清理本节点未再出现的行。
+      - mode=delta：只 upsert 变更行；删除只走显式 ``removed[]``
+        （``{node_id,power_dev,channel}``），绝不自动清理；upsert 幂等、删除幂等，
+        重复/乱序不产生额外删除。
+      - 每次 sync 在同一事务内为每个「实际变更通道 / 删除」插入一行 change_log；
+        rev 即 change_log.id（禁止应用层 max+1）。
     """
     from app.domain import powerres_lease
 
     _require_node(session, node_id)
     if not isinstance(devices, list):
         raise DomainError("POWERRES_BAD_PAYLOAD", "devices 必须是数组")
+    mode_s = str(mode or "full").strip().lower()
+    if mode_s not in ("full", "delta"):
+        raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 mode: {mode!r}（允许 full/delta）")
+    if removed is None:
+        removed = []
+    if not isinstance(removed, list):
+        raise DomainError("POWERRES_BAD_PAYLOAD", "removed 必须是数组")
 
     now = utcnow()
     seen: set[tuple[str, int]] = set()
     upserted = 0
+    removed_n = 0
     disabled_bindings: list[dict] = []
+    change_rows: list[PowerResChangeLog] = []
+
     for raw in devices:
         if not isinstance(raw, dict):
             continue
@@ -488,6 +764,8 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
             hold_ms = _parse_restart_hold_ms(ch_raw.get("restart_hold_ms"))
             reg_raw = ch_raw.get("register")
             register = True if reg_raw is None else bool(reg_raw)
+            state_src_s = _clean_state_src(ch_raw.get("state_src"))
+            state_at = _parse_state_at(ch_raw.get("state_at"))
             key = (power_dev, channel)
             seen.add(key)
             row = (
@@ -496,6 +774,19 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
                 .one_or_none()
             )
             prev_registered = bool(row.registered) if row is not None else True
+            changed = _inv_changed(
+                row,
+                name=name,
+                com=com,
+                endpoint=endpoint,
+                state_s=state_s,
+                location_s=location_s,
+                driver_s=driver_s,
+                hold_ms=hold_ms,
+                register=register,
+                state_src_s=state_src_s,
+                state_at=state_at,
+            )
             if row is None:
                 row = PowerResInventory(
                     node_id=node_id,
@@ -512,8 +803,24 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
             row.driver = driver_s
             row.restart_hold_ms = hold_ms
             row.registered = register
+            row.state_src = state_src_s
+            row.state_at = state_at
             row.updated_at = now
             upserted += 1
+
+            if changed:
+                change_rows.append(_new_change_row(
+                    now, node_id, power_dev, channel, "upsert",
+                    {
+                        "power_dev": power_dev,
+                        "channel": channel,
+                        "state": state_s,
+                        "state_src": state_src_s,
+                        "state_at": state_at,
+                        "register": register,
+                        "endpoint": endpoint,
+                    },
+                ))
 
             # 注册状态翻转：disable / restore binding（行不删，slot 不漂移）
             if not register and prev_registered:
@@ -526,26 +833,77 @@ def sync_inventory(session: Session, node_id: str, devices: list) -> dict:
             elif register and not prev_registered:
                 _restore_binding_for_channel(session, node_id, power_dev, channel, endpoint)
 
-    # 清理本节点未再上报的 inventory 行
-    existing = (
-        session.query(PowerResInventory)
-        .filter(PowerResInventory.node_id == node_id)
-        .all()
-    )
-    removed = 0
-    for row in existing:
-        if (row.power_dev, row.channel) not in seen:
-            session.delete(row)
-            removed += 1
+    if mode_s == "delta":
+        # P0-2：delta 不自动清理；删除语义由显式 removed[] 承载（幂等）。
+        for rem in removed:
+            if not isinstance(rem, dict):
+                continue
+            r_power_dev = str(rem.get("power_dev") or "").strip()
+            if not r_power_dev:
+                raise DomainError("POWERRES_BAD_PAYLOAD", "removed[].power_dev 不能为空")
+            try:
+                r_ch = int(rem.get("channel"))
+            except (TypeError, ValueError) as e:
+                raise DomainError(
+                    "POWERRES_BAD_PAYLOAD",
+                    f"非法 removed channel: {rem.get('channel')!r}",
+                ) from e
+            r_row = (
+                session.query(PowerResInventory)
+                .filter_by(node_id=node_id, power_dev=r_power_dev, channel=r_ch)
+                .one_or_none()
+            )
+            if r_row is None:
+                continue
+            disabled_bindings.extend(
+                _disable_binding_for_channel(session, node_id, r_power_dev, r_ch)
+            )
+            powerres_lease.release_forced_by_node(session, node_id, r_power_dev, r_ch)
+            session.delete(r_row)
+            removed_n += 1
+            change_rows.append(_new_change_row(
+                now, node_id, r_power_dev, r_ch, "remove",
+                {"power_dev": r_power_dev, "channel": r_ch},
+            ))
+    else:
+        # full：清理本节点未再上报的 inventory 行（旧行为）
+        existing = (
+            session.query(PowerResInventory)
+            .filter(PowerResInventory.node_id == node_id)
+            .all()
+        )
+        for row in existing:
+            if (row.power_dev, row.channel) not in seen:
+                session.delete(row)
+                removed_n += 1
+                change_rows.append(_new_change_row(
+                    now, node_id, row.power_dev, row.channel, "remove",
+                    {"power_dev": row.power_dev, "channel": row.channel},
+                ))
 
+    # 记录 hub 增量能力声明（P0-3：老 hub 不传则不动历史记录）
+    if incremental_declared is not None:
+        declared = _set_node_cap(session, node_id, incremental_declared)
+    else:
+        declared = _get_node_cap(session, node_id)
+
+    session.add_all(change_rows)
     session.commit()
-    return {
+
+    prune_change_log(session, node_id, keep=_CHANGE_LOG_KEEP)
+
+    out = {
         "node_id": node_id,
         "upserted": upserted,
-        "removed": removed,
+        "removed": removed_n,
         "disabled_bindings": disabled_bindings,
-        "inventory": list_inventory(session, node_id),
+        "incremental": True,
+        "incremental_declared": declared,
+        "rev": _node_latest_rev(session, node_id),
     }
+    if mode_s == "full":
+        out["inventory"] = list_inventory(session, node_id)
+    return out
 
 
 def _disable_binding_for_channel(
@@ -802,6 +1160,7 @@ def channel_action(
     hold_ms: int | None = None,
     force: bool = False,
     reason: str | None = None,
+    refresh: bool = False,
 ) -> dict:
     """PT7a：管理员通道级动作——直接对通道 endpoint 发继电器帧，不经 DeviceSerialPort。
 
@@ -820,6 +1179,12 @@ def channel_action(
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
     action_key = str(action or "").strip()
+    # 0.54.44：前端「刷新状态」= power_query 且 refresh=true → 审计事件独立化
+    audit_action = (
+        "powerres_state_refresh"
+        if (refresh and action_key == "power_query")
+        else "powerres_channel_action"
+    )
     detail_base = {
         "node_id": node_id,
         "power_dev": power_dev,
@@ -839,7 +1204,7 @@ def channel_action(
         audit.record(
             session,
             actor=by,
-            action="powerres_channel_action",
+            action=audit_action,
             detail=d,
         )
         session.commit()
@@ -907,7 +1272,7 @@ def channel_action(
         audit.record(
             session,
             actor=by,
-            action="powerres_channel_action",
+            action=audit_action,
             detail={
                 **detail_base,
                 "result": "failed",
@@ -935,7 +1300,8 @@ def channel_action(
         )
 
     # 0.54.42：已绑定通道要求业务租约；无 binding → admin 直操作（保留审计）
-    if binding is not None:
+    # 0.54.44（P1-6）：power_query 为只读「刷新状态」，豁免租约检查。
+    if binding is not None and action_key != "power_query":
         from app.domain import powerres_lease
 
         lease = powerres_lease.active_lease_dict(
@@ -1135,6 +1501,10 @@ def channel_action(
         # 成功：更新 inventory.state / updated_at
         if state_out is not None:
             inv.state = state_out
+        if action_key == "power_query":
+            # 0.54.44：TRES 本地 query 成功即视为「查询(observed)」，刷新来源与相对时间
+            inv.state_src = "observed"
+            inv.state_at = int(time.time())
         inv.updated_at = utcnow()
         duration_ms = int((time.monotonic() - t0) * 1000)
         audit_detail = {
@@ -1149,7 +1519,7 @@ def channel_action(
         audit.record(
             session,
             actor=by,
-            action="powerres_channel_action",
+            action=audit_action,
             detail=audit_detail,
         )
         session.commit()

@@ -2738,6 +2738,10 @@ const PR_TABS = [
 const prNodeId = ref('')
 const prNodes = ref([]) // overview：仅有 power 资源或绑定的节点
 const prItems = ref([])
+/** 当前节点 inventory 的 rev（change_log 最新 id；0.54.44 增量预留） */
+const prRev = ref(0)
+/** 相对时间刷新基准（1s 推进，驱动「12s 前」类文案重渲染） */
+const prNow = ref(Date.now())
 /** 跨节点通道行缓存（资源视图总览用） */
 const prAllItems = ref([])
 const prDevSearch = ref('')
@@ -2999,10 +3003,11 @@ function prIsUnsupportedStatus(status) {
 }
 
 function prNormalizeInventory(raw) {
-  // 后端 list_inventory 直接返回数组；兼容 {items|inventory: [...]} 兜底
+  // 后端 list_inventory 直接返回数组；兼容 {items|inventory|channels: [...]} 兜底
   if (Array.isArray(raw)) return raw
   if (raw && Array.isArray(raw.items)) return raw.items
   if (raw && Array.isArray(raw.inventory)) return raw.inventory
+  if (raw && Array.isArray(raw.channels)) return raw.channels
   return []
 }
 
@@ -4364,6 +4369,72 @@ function prStateTag(row) {
   return { text: '已绑定', type: 'success' }
 }
 
+// ---- 0.54.44：状态来源标签 + 相对时间 + 刷新能力边界 ----------------------
+
+const PR_SRC_TAGS = {
+  confirmed: { text: '确认', type: 'success' },
+  observed: { text: '查询', type: 'primary' },
+  cached: { text: '缓存', type: 'warning' },
+  stale: { text: '失效', type: 'danger' },
+  unknown: { text: '未知', type: 'info' },
+}
+
+function prStateSrcTag(row) {
+  const src = (row && row.state_src) || ''
+  return PR_SRC_TAGS[src] || PR_SRC_TAGS.unknown
+}
+
+function prStateAgeSec(row) {
+  const at = row && row.state_at
+  if (at == null || at === '') return null
+  const n = Number(at)
+  if (!Number.isFinite(n) || n <= 0) return null
+  // 时钟漂移防护：hub 时间超前时夹到 0，不出现负值/跳变
+  return Math.max(0, Math.floor((prNow.value / 1000) - n))
+}
+
+function prStateAgeText(row) {
+  const s = prStateAgeSec(row)
+  if (s == null) return ''
+  if (s < 60) return s + 's 前'
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟前'
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前'
+  return Math.floor(s / 86400) + ' 天前'
+}
+
+/** unknown，或 cached 超过 30 分钟 → 显示「待确认」灰标 */
+function prStateStaleMark(row) {
+  if (!row) return false
+  const src = String(row.state_src || '').toLowerCase()
+  if (src === 'unknown') return true
+  if (src === 'cached') {
+    const s = prStateAgeSec(row)
+    return s != null && s > 1800
+  }
+  return false
+}
+
+/** 刷新状态能力边界：仅 relay4 且 registered && online（cmd 驱动本批不支持） */
+function prRefreshable(row) {
+  if (!row) return false
+  return row.driver === 'relay4' && !!row.registered && !row.disabled_reason
+}
+
+function prRefreshDisabledReason(row) {
+  if (!row) return '未知通道'
+  if (row.driver !== 'relay4') {
+    return '该通道驱动为 ' + (row.driver || '未知') + '，本批不支持刷新（仅 relay4）'
+  }
+  if (!row.registered) return '通道未注册（本机使用中），不可刷新'
+  if (row.disabled_reason === 'offline') return '通道离线，不可刷新'
+  if (row.disabled_reason === 'device_missing') return '绑定设备已删除，不可刷新'
+  if (row.disabled_reason) return '通道不可用（' + row.disabled_reason + '）'
+  return ''
+}
+
+const prHasRefreshable = computed(() =>
+  (prItems.value || []).some((r) => prRefreshable(r)))
+
 // ---- 0.54.42：通道租约（三态：未绑定 / 已绑定 / 租借中） ----------------
 
 function prRowLease(row) {
@@ -4424,8 +4495,11 @@ async function prEnsureLease(row) {
   }
 }
 
-/** PT7a：管理员通道级动作（未绑定也可直控；已绑定受 enabled 闸） */
-async function runPrChannelAction(row, actionKey) {
+/** PT7a：管理员通道级动作（未绑定也可直控；已绑定受 enabled 闸）
+ * 0.54.44：opts.refresh=true → power_query 标记为「刷新状态」（审计 powerres_state_refresh）；
+ *          opts.quiet=true → 整台刷新时抑制逐通道 toast 与逐通道 reload。
+ */
+async function runPrChannelAction(row, actionKey, opts) {
   if (!row || !prNodeId.value) return
   if (prBlockedReason(row)) {
     ElMessage.warning(prBlockedReason(row))
@@ -4438,8 +4512,11 @@ async function runPrChannelAction(row, actionKey) {
   const k = prRowKey(row)
   if (prActionBusy[k]) return
   const holdMs = prGetHoldMs(row)
+  const quiet = !!(opts && opts.quiet)
+  const refresh = !!(opts && opts.refresh)
   // 0.54.42：已绑定通道先自动 acquire 租约（未绑定不发 lease）
-  await prEnsureLease(row)
+  // 0.54.44（P1-6）：power_query 只读刷新，豁免租约（不 acquire）
+  if (actionKey !== 'power_query') await prEnsureLease(row)
   const body = {
     node_id: prNodeId.value,
     power_dev: row.power_dev,
@@ -4447,6 +4524,7 @@ async function runPrChannelAction(row, actionKey) {
     action: actionKey,
   }
   if (actionKey === 'power_cycle') body.hold_ms = holdMs
+  if (refresh) body.refresh = true
   prActionBusy[k] = true
   prActionFail[k] = null
   try {
@@ -4466,19 +4544,21 @@ async function runPrChannelAction(row, actionKey) {
       ElMessage.error(tip)
       return
     }
-    if (actionKey === 'power_query') {
-      const st = (out && out.state) || '—'
-      ElMessage.success('当前状态：' + st)
-    } else {
-      ElMessage.success(
-        actionKey === 'power_on' ? '已开'
-          : actionKey === 'power_off' ? '已关'
-            : actionKey === 'power_cycle' ? ('已重启（间隔 ' + holdMs + ' ms）')
-              : '动作成功',
-      )
+    if (!quiet) {
+      if (actionKey === 'power_query') {
+        const st = (out && out.state) || '—'
+        ElMessage.success(refresh ? ('状态已刷新：' + st) : ('当前状态：' + st))
+      } else {
+        ElMessage.success(
+          actionKey === 'power_on' ? '已开'
+            : actionKey === 'power_off' ? '已关'
+              : actionKey === 'power_cycle' ? ('已重启（间隔 ' + holdMs + ' ms）')
+                : '动作成功',
+        )
+      }
+      await loadPowerResInventory({ skipLoading: true })
+      prKickRefresh() // 0.54.43：动作后立即刷新（overview + 跨节点缓存）
     }
-    await loadPowerResInventory({ skipLoading: true })
-    prKickRefresh() // 0.54.43：动作后立即刷新（overview + 跨节点缓存）
   } catch (e) {
     if (e === 'cancel' || (e && e.message === 'cancel')) return
     const code = (e && e.code) || ''
@@ -4649,6 +4729,38 @@ async function doPrPowerQuery(row) {
   await runPrChannelAction(row, 'power_query')
 }
 
+/** 0.54.44：单通道「刷新状态」（relay4 且 registered && online 才可用） */
+async function doPrRefreshState(row) {
+  if (!prIsAdmin()) return
+  if (!prRefreshable(row)) {
+    ElMessage.warning(prRefreshDisabledReason(row) || '该通道暂不支持刷新')
+    return
+  }
+  await runPrChannelAction(row, 'power_query', { refresh: true })
+}
+
+/** 0.54.44：整台（当前节点全部可刷新通道）「刷新状态」 */
+async function doPrRefreshAll() {
+  if (!prIsAdmin() || !prNodeId.value) return
+  const rows = (prItems.value || []).filter((r) => prRefreshable(r))
+  if (!rows.length) {
+    ElMessage.warning('当前节点没有可刷新的通道（需 relay4 且已注册在线）')
+    return
+  }
+  let fail = 0
+  for (const row of rows) {
+    await runPrChannelAction(row, 'power_query', { refresh: true, quiet: true })
+    if (prActionFail[prRowKey(row)]) fail += 1
+  }
+  await loadPowerResInventory({ skipLoading: true })
+  prKickRefresh()
+  if (fail) {
+    ElMessage.warning('已刷新，' + fail + ' 个通道失败')
+  } else {
+    ElMessage.success('已刷新 ' + rows.length + ' 个通道状态')
+  }
+}
+
 /** PT：通道级重启测试（admin）——间隔 / 次数 / 起停 */
 function openPrRebootDlg(row) {
   if (!prIsAdmin() || !row) return
@@ -4808,6 +4920,7 @@ async function loadPowerResInventory(opts) {
   if (!skipLoading) prLoading.value = true
   try {
     const raw = await api('/api/powerres/inventory?node_id=' + encodeURIComponent(prNodeId.value))
+    prRev.value = (raw && typeof raw.rev === 'number') ? raw.rev : 0
     prItems.value = prNormalizeInventory(raw)
   } catch (e) {
     prItems.value = []
@@ -4835,6 +4948,7 @@ function refreshPowerRes() {
 // 5s 静默轮询（页面激活 + 窗口可见才发请求）；连续 3 次失败退避到 15s，恢复后回 5s。
 // 静默刷新：不设 prLoading、不弹 toast、不碰 prPoolNodeFilter / prSelectedKey / prDevSearch 等 UI 状态。
 let prPollTimer = null
+let prAgeTimer = null
 let prPollIntervalMs = 5000
 let prPollFailCount = 0
 let prSilentBusy = false
@@ -4845,6 +4959,27 @@ const prNodeLeases = ref([])
 /** PowerRes 卡片是否处于激活可见状态 */
 function prPageActive() {
   return active.value === 'ctrlres' && ctrlresCard.value === 'powerres' && !prUnsupported.value
+}
+
+/** 0.54.44：原地 patch 通道表——只更新变化行、增删差异行，保留数组引用避免整表重建。 */
+function prPatchItems(next) {
+  const list = prItems.value
+  const byKey = new Map()
+  for (const it of list) byKey.set(prRowKey(it), it)
+  const seen = new Set()
+  for (const nr of next || []) {
+    const k = prRowKey(nr)
+    seen.add(k)
+    const cur = byKey.get(k)
+    if (cur) {
+      Object.assign(cur, nr)
+    } else {
+      list.push(nr)
+    }
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!seen.has(prRowKey(list[i]))) list.splice(i, 1)
+  }
 }
 
 async function prSilentRefresh() {
@@ -4863,7 +4998,9 @@ async function prSilentRefresh() {
     // ② 当前节点通道表
     if (prNodeId.value) {
       const inv = await api('/api/powerres/inventory?node_id=' + encodeURIComponent(prNodeId.value))
-      prItems.value = prNormalizeInventory(inv)
+      prRev.value = (inv && typeof inv.rev === 'number') ? inv.rev : 0
+      // 0.54.44：只 patch 变化行，避免整表重建（保留行对象/选中/筛选口径）
+      prPatchItems(prNormalizeInventory(inv))
     } else {
       prItems.value = []
     }
@@ -4910,12 +5047,19 @@ function prPollTick() {
 function startPrPoll() {
   if (prPollTimer) return
   prPollTimer = setInterval(prPollTick, prPollIntervalMs)
+  if (!prAgeTimer) {
+    prAgeTimer = setInterval(() => { prNow.value = Date.now() }, 1000)
+  }
 }
 
 function stopPrPoll() {
   if (prPollTimer) {
     clearInterval(prPollTimer)
     prPollTimer = null
+  }
+  if (prAgeTimer) {
+    clearInterval(prAgeTimer)
+    prAgeTimer = null
   }
 }
 
@@ -8184,8 +8328,19 @@ const legendRole = [
                 <el-table-column label="位置" min-width="120" show-overflow-tooltip>
                   <template #default="{ row }">{{ prLocationText(row) }}</template>
                 </el-table-column>
-                <el-table-column prop="state" label="状态" width="90">
-                  <template #default="{ row }">{{ row.state || '—' }}</template>
+                <el-table-column label="状态" width="180">
+                  <template #default="{ row }">
+                    <div style="display:flex;flex-direction:column;gap:2px;line-height:1.3">
+                      <span>{{ row.state || '—' }}</span>
+                      <span class="comres-muted" style="font-size:11px">
+                        <el-tag size="small" :type="prStateSrcTag(row).type" effect="plain"
+                                style="margin-right:4px">{{ prStateSrcTag(row).text }}</el-tag>
+                        <span v-if="prStateAgeText(row)">{{ prStateAgeText(row) }}</span>
+                        <el-tag v-if="prStateStaleMark(row)" size="small" type="info"
+                                style="margin-left:4px">待确认</el-tag>
+                      </span>
+                    </div>
+                  </template>
                 </el-table-column>
                 <el-table-column label="绑定目标" min-width="160" show-overflow-tooltip>
                   <template #default="{ row }">
@@ -8281,7 +8436,11 @@ const legendRole = [
             </el-card>
             <el-card shadow="never" class="comres-panel" v-loading="prLoading">
               <template #header>
-                <span>通道表（/api/powerres/inventory）</span>
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <span>通道表（/api/powerres/inventory）</span>
+                  <el-button v-if="me.role === 'admin'" size="small" type="primary" plain
+                             :disabled="!prHasRefreshable" @click="doPrRefreshAll">刷新整台</el-button>
+                </div>
               </template>
               <el-empty
                 v-if="!prLoading && prNodeId && !(prItems || []).length && !prError"
@@ -8317,8 +8476,19 @@ const legendRole = [
                 <el-table-column label="来源" min-width="140" show-overflow-tooltip>
                   <template #default="{ row }">{{ prSourceText(row) || '—' }}</template>
                 </el-table-column>
-                <el-table-column prop="state" label="当前状态" width="100">
-                  <template #default="{ row }">{{ row.state || '—' }}</template>
+                <el-table-column label="当前状态" min-width="190">
+                  <template #default="{ row }">
+                    <div style="display:flex;flex-direction:column;gap:2px;line-height:1.3">
+                      <span>{{ row.state || '—' }}</span>
+                      <span class="comres-muted" style="font-size:11px">
+                        <el-tag size="small" :type="prStateSrcTag(row).type" effect="plain"
+                                style="margin-right:4px">{{ prStateSrcTag(row).text }}</el-tag>
+                        <span v-if="prStateAgeText(row)">{{ prStateAgeText(row) }}</span>
+                        <el-tag v-if="prStateStaleMark(row)" size="small" type="info"
+                                style="margin-left:4px">待确认</el-tag>
+                      </span>
+                    </div>
+                  </template>
                 </el-table-column>
                 <el-table-column label="通道状态" width="180">
                   <template #default="{ row }">
@@ -8385,6 +8555,15 @@ const legendRole = [
                         <span class="comres-muted" style="font-size:11px">
                           {{ prHoldFollowsHub(row) ? 'ms·跟随端侧' : 'ms' }}
                         </span>
+                        <el-tooltip v-if="me.role === 'admin' && !prRefreshable(row)"
+                                    :content="prRefreshDisabledReason(row)" placement="top">
+                          <span style="display:inline-flex">
+                            <el-button size="small" disabled>刷新状态</el-button>
+                          </span>
+                        </el-tooltip>
+                        <el-button v-else-if="me.role === 'admin'" size="small"
+                                   :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
+                                   @click="doPrRefreshState(row)">刷新状态</el-button>
                         <el-button v-if="me.role === 'admin'" size="small" link type="primary"
                                    :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
                                    @click="doPrPowerQuery(row)">查询</el-button>

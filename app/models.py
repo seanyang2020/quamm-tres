@@ -857,6 +857,9 @@ class PowerResInventory(Base):
     registered: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="1", nullable=False
     )
+    # 0.54.44：状态来源与状态时间（hub 上报；state_at 为 hub epoch 秒，前端换算相对时间）
+    state_src: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    state_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
 
     __table_args__ = (
@@ -894,6 +897,49 @@ class PowerResLease(Base):
         Index("ix_power_res_lease_channel", "node_id", "power_dev", "channel", "state"),
         Index("ix_power_res_lease_expire", "expire_at"),
     )
+
+
+class PowerResChangeLog(Base):
+    """0.54.44：PowerRes 变更流水（增量游标 / rev 单一真源）。
+
+    ``id`` 即全局单调 rev（SQLite AUTOINCREMENT 保证，禁止应用层 max+1）。
+    full/delta sync 在同一事务内为每个「实际变更通道 / 删除」插入一行；
+    ``/changes?since=<id>`` 即 ``WHERE id > since AND node_id=?``。
+    """
+
+    __tablename__ = "power_res_change_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("wl_node.node_id"), nullable=False
+    )
+    power_dev: Mapped[str] = mapped_column(String(64), nullable=False)
+    channel: Mapped[int] = mapped_column(Integer, nullable=False)
+    op: Mapped[str] = mapped_column(String(16), nullable=False)  # upsert / remove
+    payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+    __table_args__ = (
+        Index("ix_power_res_change_log_node_id", "node_id", "id"),
+    )
+
+
+class PowerResNodeCap(Base):
+    """0.54.44：节点（hub）增量能力声明记录。
+
+    hub 0.4.68+ 首次 full sync 时带能力位（payload ``incremental`` / ``mode``），
+    TRES 落库记录，供能力探测与灰度判断；老 hub 不写、保持缺省 False。
+    """
+
+    __tablename__ = "power_res_node_cap"
+
+    node_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("wl_node.node_id"), primary_key=True
+    )
+    incremental_declared: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
 
 
 class ComresDeviceTombstone(Base):

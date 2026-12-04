@@ -227,6 +227,7 @@ def migrate(session: Session) -> None:
         _ensure_columns(session, "flash_job", _FLASH_JOB_SOURCE_COLUMNS)
     _ensure_powerres_tables(session)
     _ensure_columns(session, "power_res_inventory", _POWERRES_INV_COLUMNS)
+    _prune_powerres_change_logs(session)
     _ensure_comres_tombstone_table(session)
     _ensure_columns(session, "comres_device_tombstone", _COMRES_TOMBSTONE_KIND_COLUMNS)
     _backfill_comres_tombstones(session)
@@ -362,6 +363,9 @@ _POWERRES_INV_COLUMNS = {
     "restart_hold_ms": "INTEGER",
     # 0.54.42：通道注册状态；老行视为已注册
     "registered": "BOOLEAN NOT NULL DEFAULT 1",
+    # 0.54.44：状态来源与状态时间（hub epoch 秒）
+    "state_src": "VARCHAR(16)",
+    "state_at": "INTEGER",
 }
 
 
@@ -426,9 +430,24 @@ def _ensure_powerres_tables(session: Session) -> None:
 
     engine = session.get_bind()
     names = set(inspect(engine).get_table_names())
-    for table in ("power_res_binding", "power_res_inventory", "power_res_lease"):
+    for table in (
+        "power_res_binding",
+        "power_res_inventory",
+        "power_res_lease",
+        "power_res_change_log",
+        "power_res_node_cap",
+    ):
         if table not in names and table in Base.metadata.tables:
             Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+
+
+def _prune_powerres_change_logs(session: Session) -> None:
+    """0.54.44：每节点 change_log 保留最近 1000 行（启动时裁剪，与 sync 内裁剪双保险）。"""
+    from app.domain import powerres
+
+    if "power_res_change_log" not in inspect(session.get_bind()).get_table_names():
+        return
+    powerres.prune_change_logs_all(session)
 
 
 def _ensure_columns(session: Session, table: str, ddl_map: dict[str, str]) -> None:

@@ -62,7 +62,19 @@ def inventory(
     session: Session = Depends(get_session),
     _id=Depends(web_auth.require_login),
 ):
-    return _domain_http(powerres.list_inventory, session, node_id)
+    """0.54.44：返回 {rev, channels}（节点级 rev + 通道完整行）。"""
+    return _domain_http(powerres.get_inventory, session, node_id)
+
+
+@router.get("/changes")
+def changes(
+    node_id: str = Query(...),
+    since: int = Query(0),
+    session: Session = Depends(get_session),
+    _id=Depends(web_auth.require_login),
+):
+    """0.54.44：增量读取变更（since 之后变更的完整行 + removed）；truncated 时前端回退全量。"""
+    return _domain_http(powerres.changes, session, node_id, since)
 
 
 @router.post("/inventory")
@@ -166,6 +178,7 @@ def channel_action(
         hold_ms=payload.get("hold_ms"),
         force=bool(payload.get("force")),
         reason=payload.get("reason"),
+        refresh=bool(payload.get("refresh")),
     )
 
 
@@ -251,7 +264,23 @@ def sync(
                 f"payload.node_id={node_id} 与 token 节点 {node.node_id} 不一致",
             )
         devices = payload.get("devices") or []
-        return powerres.sync_inventory(session, node_id, devices)
+        # 0.54.44（P0-3）：hub 增量能力声明。
+        # payload.incremental 显式声明优先；否则含 mode 字段即视为理解增量协议。
+        if "incremental" in payload:
+            incremental_declared = bool(payload.get("incremental"))
+        elif "mode" in payload:
+            incremental_declared = True
+        else:
+            incremental_declared = None
+        return powerres.sync_inventory(
+            session,
+            node_id,
+            devices,
+            mode=payload.get("mode") or "full",
+            removed=payload.get("removed"),
+            revision=payload.get("revision"),
+            incremental_declared=incremental_declared,
+        )
 
     return _domain_http(_run)
 

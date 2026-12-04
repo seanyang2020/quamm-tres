@@ -3,6 +3,34 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.44] - 2026-12-04
+
+### PowerRes 状态同步增量协议与通道状态刷新（按评审修订稿）
+
+- **增量同步协议（P0-2/P0-3/P1）**：`POST /api/powerres/sync` 支持
+  `mode=full|delta` 与显式 `removed[]`（`{node_id,power_dev,channel}`）。
+  `mode=delta` 仅 upsert 变更行、绝不自动清理未出现通道，删除只走显式
+  `removed[]` 且幂等；`mode=full`（或缺省）保留旧清理语义。响应新增
+  `incremental:true`、`incremental_declared`、`rev`。服务端经
+  `power_res_node_cap` 记录对端是否已声明增量能力，供 hub 判断能否切 delta。
+- **变更日志 / `/changes`（P0-4/P1）**：新增 `power_res_change_log` 表，每次
+  full/delta sync 在同一事务内为每个实际变更通道/删除插入一行（按字段判变，
+  全量对账不刷爆日志）；`GET /api/powerres/changes?since=<rev>&node_id=` 返回与
+  `/inventory` 完全同构的完整行（含 `bound/bound_slot/bound_device_id/enabled/
+  lease/disabled_reason/online/state_src/state_at` 快照），`since` 小于最小保留
+  id 时返回 `{truncated:true, max_rev}`。rev 取该表 `id`，禁止应用层 max+1；
+  每节点保留最近 1000 行并定期裁剪。
+- **inventory 扩展**：`power_res_inventory` 增 `state_src`（confirmed/observed/
+  cached/stale/unknown）与 `state_at`（hub epoch 秒）；`/inventory` 返回
+  `{rev, channels}`。迁移幂等。
+- **前端通道状态**：通道行显示「状态 + 来源标签 + 相对时间」，unknown 或
+  cached 超 30min 显示「待确认」灰标；新增「刷新状态」按钮（单通道 + 整台），
+  仅 `driver=relay4` 且通道 `registered && online` 时可用，其余置灰并提示原因；
+  刷新实现为向 hub 发 `query` 动作（经既有 TCP `/action`），成功后立即刷该行。
+- **刷新策略**：默认仍 5s 全量拉取（`POWERRES_INCREMENTAL` 默认 0），但只 patch
+  变化行，避免整表重建，保留筛选与选中状态。
+- **审计**：新增 `powerres_state_refresh` 事件（操作者、node/dev/ch、结果）。
+
 ## [0.54.43] - 2026-12-04
 
 ### PowerRes 实时刷新（5s 静默轮询 + 切页刷新 + 动作后立即刷新）
