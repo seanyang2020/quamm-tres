@@ -398,7 +398,8 @@ def web_device_update(
     identity: web_auth.WebIdentity = Depends(web_auth.require_login),
     session: Session = Depends(get_session),
 ):
-    """编辑设备：管理员可改全部；注册者可改基础信息与共享策略。"""
+    """编辑设备：admin 全改；注册者可改基础/连接/共享/锁定；restricted 名单使用者
+    可改名称/责任人/位置/IP/ADB 端口（0.54.45）。"""
     try:
         return catalog.device_update(
             session,

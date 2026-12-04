@@ -2093,6 +2093,19 @@ def _apply_share(device: Device, share_scope, emails, labels) -> None:
     device.allowed_agent_labels = json.dumps(labels) if labels else None
 
 
+# v0.54.45 字段分级：
+# - admin：全部字段。
+# - 注册者（registered_by==actor）：基础字段 + 连接字段 + 共享策略 + 锁定；
+#   机型/MAC/SN/asset_tag 仍仅 admin（显式传入时忽略）。
+# - 被授权使用者（restricted 且命中 allowed_emails）：仅
+#   display_name/owner/position_code/ip/adb_port；共享/锁定/身份字段显式传入 → 403。
+_EDITABLE_USER_FORBIDDEN_KEYS = frozenset({
+    "share_scope", "allowed_emails", "allowed_agent_labels",
+    "locked", "locked_reason",
+    "model_class", "mac", "sn", "asset_tag",
+})
+
+
 def device_update(
     session: Session,
     device_id: str,
@@ -2100,23 +2113,51 @@ def device_update(
     is_admin: bool,
     changes: dict,
 ) -> dict:
-    """编辑设备。管理员可改全部；注册者可改基础信息与共享策略，不能改身份/机型/IP。"""
+    """编辑设备。admin 可改全部；注册者可改基础/连接/共享/锁定；restricted 名单使用者可改
+    名称/责任人/位置/IP/ADB 端口。其余情况 FORBIDDEN。"""
     d = session.get(Device, device_id)
     if d is None:
         raise DomainError("NOT_FOUND", f"device {device_id} not found")
-    if not is_admin and d.registered_by != actor_email:
-        raise DomainError("FORBIDDEN", "只有注册人或管理员可以编辑该设备")
+    email_l = (actor_email or "").strip().lower()
+    is_registrant = bool(
+        d.registered_by and email_l and d.registered_by.strip().lower() == email_l
+    )
+    is_authorized_user = (
+        not is_admin and not is_registrant
+        and (d.share_scope or "shared") == device_acl.SHARE_RESTRICTED
+        and email_l
+        and email_l in {e.lower() for e in device_acl.allowed_emails(d)}
+    )
+    if not (is_admin or is_registrant or is_authorized_user):
+        raise DomainError("FORBIDDEN", "只有注册人或被授权的使用者可以编辑该设备")
+    if is_authorized_user and _EDITABLE_USER_FORBIDDEN_KEYS & set(changes.keys()):
+        raise DomainError(
+            "FORBIDDEN",
+            "被授权的使用者只能修改 名称/责任人/位置/IP/ADB 端口，"
+            "共享方式、锁定、机型与 MAC/SN 需联系注册人或管理员",
+        )
 
     def take(key):
         return changes[key] if key in changes else None
 
+    # 身份字段：仅 admin（非 admin 显式传入时忽略，保持历史行为）
     if is_admin:
         if take("model_class") is not None:
             mc = str(take("model_class")).strip() or None
             if mc is not None and session.get(ProductType, mc) is None:
                 raise DomainError("UNKNOWN_MODEL", f"机型 {mc} 不在机型字典中；请先在「设置 → 设备类型」新增或派生该机型")
             d.model_class = mc
-        # v0.54.32：改 ip/port 前先算目标值，避免与其它设备 ADB 地址重复
+        if take("mac") is not None:
+            d.mac = str(take("mac")).strip() or None
+        if take("sn") is not None:
+            d.sn = str(take("sn")).strip() or None
+        if take("asset_tag") is not None:
+            d.asset_tag = str(take("asset_tag")).strip() or None
+
+    # 连接字段：所有可编辑者（含 restricted 名单使用者）；改 ip/port 前先算目标值，
+    # 避免与其它设备 ADB 地址重复（v0.54.32 语义不变，v0.54.45 起对非 admin 同样生效）。
+    adb_changed = ("ip" in changes) or ("adb_port" in changes)
+    if adb_changed:
         new_ip = str(take("ip")).strip() if take("ip") is not None else d.ip
         new_port = int(take("adb_port")) if take("adb_port") is not None else d.adb_port
         conflicts = _adb_conflict_devices(session, new_ip, new_port, exclude_id=d.device_id)
@@ -2126,8 +2167,24 @@ def device_update(
             d.ip = new_ip or None
         if take("adb_port") is not None:
             d.adb_port = new_port
-        if take("mac") is not None:
-            d.mac = str(take("mac")).strip() or None
+        # 活跃租约的 adb_address 跟随更新，避免 Agent 拿到旧地址。
+        # ip 清空时选择跟随置空（与设备一致；串口接入场景 Agent 走串口判活）。
+        lease = (
+            session.query(Lease)
+            .filter(Lease.device_id == d.device_id, Lease.state.in_(LeaseState.ACTIVE))
+            .first()
+        )
+        if lease is not None and lease.adb_address:
+            old_addr = lease.adb_address
+            new_addr = f"{d.ip}:{d.adb_port}" if d.ip else None
+            if old_addr != new_addr:
+                lease.adb_address = new_addr
+                audit.record(
+                    session, actor=actor_email,
+                    action="device_adb_repoint",
+                    device_id=d.device_id,
+                    detail={"old": old_addr, "new": new_addr},
+                )
 
     if take("display_name") is not None:
         d.display_name = str(take("display_name")).strip() or None
@@ -2136,54 +2193,56 @@ def device_update(
     if take("position_code") is not None:
         d.position_code = " ".join(str(take("position_code")).split())
 
-    if take("locked") is not None:
-        want = bool(take("locked"))
-        if want != bool(d.locked):
-            d.locked = want
-            d.locked_by = actor_email if want else None
-            d.locked_reason = (
-                (" ".join(str(take("locked_reason") or "").split()) or None) if want else None
-            )
-            audit.record(
-                session, actor=actor_email,
-                action="device_lock" if want else "device_unlock",
-                device_id=d.device_id,
-                detail={"locked_by": d.locked_by, "reason": d.locked_reason},
+    # 锁定与共享策略：仅 admin 或注册者（restricted 名单使用者已在上方 403）。
+    if is_admin or is_registrant:
+        if take("locked") is not None:
+            want = bool(take("locked"))
+            if want != bool(d.locked):
+                d.locked = want
+                d.locked_by = actor_email if want else None
+                d.locked_reason = (
+                    (" ".join(str(take("locked_reason") or "").split()) or None) if want else None
+                )
+                audit.record(
+                    session, actor=actor_email,
+                    action="device_lock" if want else "device_unlock",
+                    device_id=d.device_id,
+                    detail={"locked_by": d.locked_by, "reason": d.locked_reason},
+                )
+
+        old_scope = d.share_scope or "shared"
+        if take("share_scope") is not None or take("allowed_emails") is not None or take("allowed_agent_labels") is not None:
+            _apply_share(
+                d,
+                take("share_scope") or old_scope,
+                take("allowed_emails") or [],
+                take("allowed_agent_labels") or [],
             )
 
-    old_scope = d.share_scope or "shared"
-    if take("share_scope") is not None or take("allowed_emails") is not None or take("allowed_agent_labels") is not None:
-        _apply_share(
-            d,
-            take("share_scope") or old_scope,
-            take("allowed_emails") or [],
-            take("allowed_agent_labels") or [],
-        )
-
-    # 收紧共享时，取消该设备上不再符合资格的 QUEUED 排队并通知。
-    from app.models import QueueEntry
-    from app.constants import QueueState
-    for entry in (
-        session.query(QueueEntry)
-        .filter(
-            QueueEntry.target_type == "device",
-            QueueEntry.target_code == d.device_id,
-            QueueEntry.state == QueueState.QUEUED,
-        )
-        .all()
-    ):
-        principal = entry.principal
-        ok = device_acl.can_use_device(
-            session, d,
-            principal.email if principal else None,
-            None, is_admin=False,
-        )
-        if not ok:
-            entry.state = QueueState.CANCELLED
-            audit.record(
-                session, actor=actor_email, action="queue_cancel_share_change",
-                device_id=d.device_id, detail={"entry_id": entry.entry_id},
+        # 收紧共享时，取消该设备上不再符合资格的 QUEUED 排队并通知。
+        from app.models import QueueEntry
+        from app.constants import QueueState
+        for entry in (
+            session.query(QueueEntry)
+            .filter(
+                QueueEntry.target_type == "device",
+                QueueEntry.target_code == d.device_id,
+                QueueEntry.state == QueueState.QUEUED,
             )
+            .all()
+        ):
+            principal = entry.principal
+            ok = device_acl.can_use_device(
+                session, d,
+                principal.email if principal else None,
+                None, is_admin=False,
+            )
+            if not ok:
+                entry.state = QueueState.CANCELLED
+                audit.record(
+                    session, actor=actor_email, action="queue_cancel_share_change",
+                    device_id=d.device_id, detail={"entry_id": entry.entry_id},
+                )
 
     audit.record(
         session, actor=actor_email, action="device_update",

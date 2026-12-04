@@ -3,6 +3,25 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.45] - 2026-12-04
+
+### 设备编辑权限放开给被授权使用者
+
+- **权限矩阵（PUT /api/devices/{id}，后端 device_update 为准）**：admin 全改；
+  注册者可改基础字段 + 连接字段（ip/adb_port）+ 共享策略 + 锁定（机型/MAC/SN/
+  asset_tag 仍仅 admin）；restricted 名单命中者可改 display_name/owner/
+  position_code/ip/adb_port，显式传入共享/锁定/身份字段返回 403；其余情况
+  403「只有注册人或被授权的使用者可以编辑该设备」。
+- **字段分级**：ip/adb_port 的 ADB 防重复校验（DEVICE_ADB_CONFLICT）从 admin
+  专属改为对所有可编辑者生效；locked 之前对任何可编辑者放开，现收紧为仅
+  注册者/admin。
+- **活跃租约跟随**：改 ip/port 后同步更新活跃租约（GRANTED/EXPIRING/RESERVED）
+  的 lease.adb_address 为新 "ip:port"，并记录审计 device_adb_repoint；ip 清空
+  时租约 adb_address 跟随置空。
+- **前端**：编辑对话框 IP/ADB 端口对可编辑者开放，机型/MAC 仍仅 admin，共享与
+  锁定区块仅注册者/admin；submitDeviceEdit 按权限组装 changes；设备表移除按钮
+  收紧为 admin 专属。
+
 ## [0.54.44] - 2026-12-04
 
 ### PowerRes 状态同步增量协议与通道状态刷新（按评审修订稿）

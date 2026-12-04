@@ -753,6 +753,18 @@ function cfgTooltip(cfg) {
 }
 
 function canEditDevice(row) {
+  if (!me.value) return false
+  if (me.value.role === 'admin') return true
+  if (row.registered_by === me.value.email) return true
+  // v0.54.45：restricted 名单命中的被授权使用者也可编辑（名称/责任人/位置/IP/ADB 端口）
+  if (row.share_scope === 'restricted' && Array.isArray(row.allowed_emails)) {
+    const myEmail = String(me.value.email || '').trim().toLowerCase()
+    if (myEmail && row.allowed_emails.map(e => String(e || '').trim().toLowerCase()).includes(myEmail)) return true
+  }
+  return false
+}
+/** v0.54.45：共享方式/锁定等管理面字段，仅 admin 或注册者可见可改 */
+function canManageDevicePolicy(row) {
   return !!me.value && (me.value.role === 'admin' || row.registered_by === me.value.email)
 }
 /** v0.54.28：任意已登录用户可手动探测（与编辑/删除权限解耦） */
@@ -766,6 +778,7 @@ function openDeviceEdit(row) {
   deviceEditAgentAuto.value = new Set()
   deviceEditRow.value = {
     device_id: row.device_id,
+    registered_by: row.registered_by || '',
     display_name: row.display_name || '',
     owner: row.owner || '',
     position_code: row.position_code || '',
@@ -785,18 +798,24 @@ function openDeviceEdit(row) {
 }
 async function submitDeviceEdit() {
   const f = deviceEditRow.value
+  // v0.54.45：按当前用户权限组装 changes，不给后端送无权字段（避免 403 拖累其它字段）
+  const isAdmin = me.value.role === 'admin'
+  const canManagePolicy = canManageDevicePolicy(f)
   const changes = {
     display_name: f.display_name, owner: f.owner, position_code: f.position_code,
-    share_scope: f.share_scope, locked: !!f.locked, locked_reason: f.locked_reason || '',
+    ip: f.ip, adb_port: Number(f.adb_port),
   }
-  if (f.share_scope === 'restricted') {
-    changes.allowed_emails = f.allowed_emails
-    changes.allowed_agent_labels = f.allowed_agent_labels
+  if (canManagePolicy) {
+    changes.share_scope = f.share_scope
+    changes.locked = !!f.locked
+    changes.locked_reason = f.locked_reason || ''
+    if (f.share_scope === 'restricted') {
+      changes.allowed_emails = f.allowed_emails
+      changes.allowed_agent_labels = f.allowed_agent_labels
+    }
   }
-  if (me.value.role === 'admin') {
+  if (isAdmin) {
     changes.model_class = f.model_class || null
-    changes.ip = f.ip
-    changes.adb_port = Number(f.adb_port)
     changes.mac = f.mac
   }
   deviceEditSaving.value = true
@@ -6259,7 +6278,7 @@ const legendRole = [
                       @click="openDeviceWlBindings(row)">串口</el-button>
                   </span>
                 </el-tooltip>
-                <el-button v-if="canEditDevice(row)" link type="danger" size="small" @click="removeDevice(row)">{{ isComresPlaceholder(row) ? '忽略' : '移除' }}</el-button>
+                <el-button v-if="me.role === 'admin'" link type="danger" size="small" @click="removeDevice(row)">{{ isComresPlaceholder(row) ? '忽略' : '移除' }}</el-button>
               </template>
             </el-table-column>
             <el-table-column prop="device_id" label="ID" width="115" show-overflow-tooltip>
@@ -9428,14 +9447,13 @@ const legendRole = [
               <el-option v-for="t in enabledProductTypes" :key="t.type_code" :label="t.type_code" :value="t.type_code" />
             </el-select>
           </el-form-item>
-          <template v-if="me.role === 'admin'">
-            <el-form-item label="IP">
-              <el-input v-model="deviceEditRow.ip" />
-              <div class="form-hint">串口接入的设备可在这里后补 ADB IP：ADB 通了优先走 ADB，不通仍按串口判活。</div>
-            </el-form-item>
-            <el-form-item label="ADB 端口"><el-input-number v-model="deviceEditRow.adb_port" :min="1" :max="65535" /></el-form-item>
-            <el-form-item label="MAC"><el-input v-model="deviceEditRow.mac" /></el-form-item>
-          </template>
+          <el-form-item label="IP">
+            <el-input v-model="deviceEditRow.ip" />
+            <div class="form-hint">串口接入设备可后补 ADB IP：ADB 通了优先走 ADB，不通仍按串口判活。</div>
+          </el-form-item>
+          <el-form-item label="ADB 端口"><el-input-number v-model="deviceEditRow.adb_port" :min="1" :max="65535" /></el-form-item>
+          <el-form-item v-if="me.role === 'admin'" label="MAC"><el-input v-model="deviceEditRow.mac" /></el-form-item>
+          <template v-if="canManageDevicePolicy(deviceEditRow)">
           <el-form-item label="锁定设备" class="settings-grid-full">
             <el-switch v-model="deviceEditRow.locked" />
             <span style="margin-left: 8px; color: #909399">锁定后不参与任何分配（不影响已在用的租约）</span>
@@ -9466,6 +9484,7 @@ const legendRole = [
               </el-select>
               <div class="form-hint">根据所选用户的有效 token 自动列出；只有一个 Agent 时已自动填入。</div>
             </el-form-item>
+          </template>
           </template>
         </el-form>
         <template #footer>
