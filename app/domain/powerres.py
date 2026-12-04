@@ -597,7 +597,7 @@ def prune_change_logs_all(session: Session, keep: int = _CHANGE_LOG_KEEP) -> int
         for r in session.query(PowerResChangeLog.node_id).distinct().all()
     ]
     total = 0
-    for (node_id,) in node_ids:
+    for node_id in node_ids:
         total += _prune_node_change_log(session, node_id, keep)
     if total:
         session.commit()
