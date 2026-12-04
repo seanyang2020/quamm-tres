@@ -3,6 +3,21 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.43] - 2026-12-04
+
+### PowerRes 实时刷新（5s 静默轮询 + 切页刷新 + 动作后立即刷新）
+
+- PowerRes 卡片激活且浏览器窗口可见时，每 5s 静默刷新 overview + 当前节点
+  inventory + 跨节点通道缓存；静默更新不设 loading 遮罩、不弹 toast、不触碰
+  `prPoolNodeFilter` / `prSelectedKey` / `prDevSearch` 等筛选与选中状态。
+- `prTab` 在节点视图 ↔ 资源视图切换时立即触发一次静默刷新（不再依赖手动刷新）。
+- `document.visibilityState !== 'visible'` 或离开 PowerRes 页时暂停轮询；回来立刻刷一次。
+- 动作成功后立即刷新：绑定/解绑（原有全量刷新）、开/关/重启、租约 acquire、
+  workflow/reboot-test 启动与停止。
+- 失败处理：轮询失败不弹 toast 风暴，仅页面顶部显示「最近刷新失败，重试中」；
+  连续 3 次失败退避到 15s，恢复后回 5s。仅复用既有 overview/inventory/leases
+  接口，未新增重接口。
+
 ## [0.54.42] - 2026-12-04
 
 ### 通道注册状态（registered）

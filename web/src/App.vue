@@ -2946,7 +2946,8 @@ function switchPrTab(key) {
   if (prTab.value === key) return
   prTab.value = key
   if (key === 'pool' || key === 'nodes') {
-    loadPowerResAllInventories()
+    // 0.54.43：切页即刷新（静默，含 overview / 当前节点通道表 / 跨节点缓存）
+    prKickRefresh()
   }
 }
 
@@ -4404,6 +4405,7 @@ async function prEnsureLease(row) {
   })
   try {
     await call(base)
+    prKickRefresh() // 0.54.43：租约变更立即刷新
   } catch (e) {
     if (!e || e.code !== 'POWERRES_LEASE_HELD') throw e
     const holder = (e.detail && e.detail.holder) || '他人'
@@ -4476,6 +4478,7 @@ async function runPrChannelAction(row, actionKey) {
       )
     }
     await loadPowerResInventory({ skipLoading: true })
+    prKickRefresh() // 0.54.43：动作后立即刷新（overview + 跨节点缓存）
   } catch (e) {
     if (e === 'cancel' || (e && e.message === 'cancel')) return
     const code = (e && e.code) || ''
@@ -4554,6 +4557,7 @@ async function runPrSerialAction(row, actionKey, opts) {
       await api('/api/devices/' + encodeURIComponent(deviceId) + '/serial')
     } catch (e) { /* 可选刷新，忽略 */ }
     await loadPowerResInventory({ skipLoading: true })
+    prKickRefresh() // 0.54.43：动作后立即刷新（overview + 跨节点缓存）
   } catch (e) {
     if (e === 'cancel' || (e && e.message === 'cancel')) return
     const code = (e && e.code) || ''
@@ -4718,6 +4722,7 @@ async function startPrRebootTest() {
     })
     prRebootDlg.status = out
     startPrRebootPoll()
+    prKickRefresh() // 0.54.43：启动后立即刷新
     ElMessage.success('重启测试已启动')
   } catch (e) {
     if (e && e.code === 'FLOW_BUSY') {
@@ -4742,6 +4747,7 @@ async function stopPrRebootTest() {
     const out = await api('/api/powerres/reboot-test/stop', { method: 'POST' })
     prRebootDlg.status = out
     if (out && !out.running) stopPrRebootPoll()
+    prKickRefresh() // 0.54.43：停止后立即刷新
   } catch (e) {
     ElMessage.error(String((e && (e.apiMessage || e.message)) || e))
   } finally {
@@ -4824,6 +4830,110 @@ function onPrNodeChange() {
 function refreshPowerRes() {
   loadPowerResOverview()
 }
+
+// ---------------- 0.54.43：PowerRes 视图实时化 ----------------
+// 5s 静默轮询（页面激活 + 窗口可见才发请求）；连续 3 次失败退避到 15s，恢复后回 5s。
+// 静默刷新：不设 prLoading、不弹 toast、不碰 prPoolNodeFilter / prSelectedKey / prDevSearch 等 UI 状态。
+let prPollTimer = null
+let prPollIntervalMs = 5000
+let prPollFailCount = 0
+let prSilentBusy = false
+const prPollLastFail = ref(false)
+const prLeasesLoaded = ref(false)   // 若某处已独立加载租约列表，轮询时同步保活
+const prNodeLeases = ref([])
+
+/** PowerRes 卡片是否处于激活可见状态 */
+function prPageActive() {
+  return active.value === 'ctrlres' && ctrlresCard.value === 'powerres' && !prUnsupported.value
+}
+
+async function prSilentRefresh() {
+  if (!prPageActive() || prSilentBusy) return
+  prSilentBusy = true
+  let ok = true
+  try {
+    // ① overview（节点视图 + 下拉数据源）
+    const raw = await api('/api/powerres/overview')
+    const nodes = (raw && Array.isArray(raw.nodes)) ? raw.nodes : []
+    prNodes.value = nodes
+    if (prNodeId.value && !nodes.some((n) => n.node_id === prNodeId.value)) {
+      prNodeId.value = nodes.length ? nodes[0].node_id : ''
+    }
+    if (!prNodeId.value && nodes.length) prNodeId.value = nodes[0].node_id
+    // ② 当前节点通道表
+    if (prNodeId.value) {
+      const inv = await api('/api/powerres/inventory?node_id=' + encodeURIComponent(prNodeId.value))
+      prItems.value = prNormalizeInventory(inv)
+    } else {
+      prItems.value = []
+    }
+    // ③ 资源视图跨节点缓存（不设 loading）
+    await loadPowerResAllInventories()
+    // ④ 若已独立加载过租约列表，同步保活；失败不阻断主数据
+    if (prLeasesLoaded.value && prNodeId.value) {
+      try {
+        prNodeLeases.value = await api('/api/powerres/leases?node_id=' + encodeURIComponent(prNodeId.value))
+      } catch (e) { /* 忽略 */ }
+    }
+  } catch (e) {
+    if (prIsUnsupportedStatus(e && e.status)) {
+      prUnsupported.value = true
+      stopPrPoll()
+    } else {
+      ok = false
+    }
+  } finally {
+    prSilentBusy = false
+  }
+  // 失败计数与退避（成功即复位）
+  if (ok) {
+    prPollFailCount = 0
+    prPollLastFail.value = false
+    prPollIntervalMs = 5000
+  } else {
+    prPollFailCount += 1
+    prPollLastFail.value = true
+    if (prPollFailCount >= 3) prPollIntervalMs = 15000
+  }
+  // 间隔可能变化：重建定时器
+  if (prPollTimer) {
+    clearInterval(prPollTimer)
+    prPollTimer = setInterval(prPollTick, prPollIntervalMs)
+  }
+}
+
+function prPollTick() {
+  if (document.visibilityState !== 'visible' || !prPageActive()) return
+  prSilentRefresh()
+}
+
+function startPrPoll() {
+  if (prPollTimer) return
+  prPollTimer = setInterval(prPollTick, prPollIntervalMs)
+}
+
+function stopPrPoll() {
+  if (prPollTimer) {
+    clearInterval(prPollTimer)
+    prPollTimer = null
+  }
+}
+
+/** 动作成功后立即静默刷新（不等轮询） */
+function prKickRefresh() {
+  if (!prPageActive()) return
+  prSilentRefresh()
+}
+
+// 进入/离开 PowerRes 卡片：启停轮询；进入时立刻刷一次
+watch(() => prPageActive(), (v) => {
+  if (v) {
+    startPrPoll()
+    prSilentRefresh()
+  } else {
+    stopPrPoll()
+  }
+})
 
 async function loadPrBindPowerCounts() {
   const nid = prNodeId.value
@@ -5271,6 +5381,8 @@ onMounted(() => {
   // 回到窗口/切回设备中心时刷新一次串口统计，避免页面长时间挂着显示旧值
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && me.value) loadComresResources(0)
+    // 0.54.43：PowerRes 页面隐藏暂停轮询（prPollTick 自身判可见性）；回来立刻刷一次
+    if (!document.hidden && prPageActive()) prSilentRefresh()
   })
 })
 onUnmounted(() => {
@@ -7916,6 +8028,9 @@ const legendRole = [
         <template v-else>
           <el-alert v-if="prError" type="error" :closable="false" show-icon
                     :title="'PowerRes：' + prError" style="margin-bottom:10px" />
+
+          <el-alert v-if="!prError && prPollLastFail" type="warning" :closable="false" show-icon
+                    title="最近刷新失败，重试中" style="margin-bottom:10px" />
 
           <el-alert
             v-else-if="!prLoading && !(prNodes || []).length"
