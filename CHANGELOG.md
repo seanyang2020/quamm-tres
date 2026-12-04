@@ -41,6 +41,24 @@
   重新注册时按恢复键 `(node_id, power_dev, channel)` 原位恢复；解/重注册循环不增减
   binding 行、slot 不漂移。
 
+### 通道可用性四态与绑定前置校验（0.54.42 追加）
+
+- `GET /api/powerres/inventory` 每通道新增 `online` 与 `disabled_reason`
+  （优先级 `unregistered` > `offline` > `device_missing` > null）。离线判定 =
+  hub 上报 state 为失败类，或 sync 停更超过 2×心跳周期（`RES_POWERRES_SYNC_HEARTBEAT_S`，
+  默认 30s → 阈值 60s）。
+- `/action` 拒绝原因细分：`POWERRES_UNREGISTERED` / `POWERRES_CHANNEL_OFFLINE` /
+  `POWERRES_BINDING_DEVICE_MISSING`（均 409，detail 带 node_id/power_dev/channel/
+  disabled_reason），不再用含糊的 `POWER_DISABLED` 掩盖三种原因；人工禁用且无上述
+  原因时仍回 `POWER_DISABLED` 兜底。
+- 绑定前置校验（domain 层 `powerres.bind`）：仅允许「inventory 行存在且
+  registered=true 且通道在线」的新建/换绑；未注册 → `POWERRES_BIND_UNREGISTERED`、
+  离线 → `POWERRES_BIND_CHANNEL_OFFLINE`（409，detail 带最后上报时间）。
+  已有 binding 在通道离线/未注册时保留（只禁用，不删行）。
+- 前端通道行四态标签：未注册（本机使用中）/ 离线 / 绑定设备已删除 / 正常（按租约
+  规则）；不可用原因下开/关/重启/重启测试/绑定全部置灰并 hover 显示原因。
+- 新增测试 T10~T13（未注册/离线/设备已删可重绑/离线不等于解注册）。
+
 ### 测试
 
 - 新增 `tests/test_powerres_lease.py`（T1~T8：禁用/恢复/10 次循环不漂移/未绑定免租约/

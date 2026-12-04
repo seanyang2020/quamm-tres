@@ -4342,6 +4342,27 @@ function prBindingEnabled(row) {
   return true
 }
 
+// ---- 0.54.42b：四态（未注册 / 离线 / 绑定设备已删除 / 正常） --------------
+
+function prBlockedReason(row) {
+  const r = row && row.disabled_reason
+  if (r === 'unregistered') return '未注册（本机使用中），不可远端操作'
+  if (r === 'offline') return '通道离线，动作不可用'
+  if (r === 'device_missing') return '绑定设备已删除，请重新绑定'
+  return ''
+}
+
+function prStateTag(row) {
+  const r = row && row.disabled_reason
+  if (r === 'unregistered') return { text: '未注册（本机使用中）', type: 'info' }
+  if (r === 'offline') return { text: '离线', type: 'info' }
+  if (r === 'device_missing') return { text: '绑定设备已删除', type: 'danger' }
+  if (!prRowBound(row)) return { text: '未绑定', type: 'info' }
+  if (prRowLease(row)) return { text: prLeaseText(row), type: 'warning' }
+  if (!prBindingEnabled(row)) return { text: '停用', type: 'info' }
+  return { text: '已绑定', type: 'success' }
+}
+
 // ---- 0.54.42：通道租约（三态：未绑定 / 已绑定 / 租借中） ----------------
 
 function prRowLease(row) {
@@ -4404,6 +4425,10 @@ async function prEnsureLease(row) {
 /** PT7a：管理员通道级动作（未绑定也可直控；已绑定受 enabled 闸） */
 async function runPrChannelAction(row, actionKey) {
   if (!row || !prNodeId.value) return
+  if (prBlockedReason(row)) {
+    ElMessage.warning(prBlockedReason(row))
+    return
+  }
   if (!prBindingEnabled(row)) {
     ElMessage.warning('该通道已停用')
     return
@@ -4623,6 +4648,10 @@ async function doPrPowerQuery(row) {
 /** PT：通道级重启测试（admin）——间隔 / 次数 / 起停 */
 function openPrRebootDlg(row) {
   if (!prIsAdmin() || !row) return
+  if (prBlockedReason(row)) {
+    ElMessage.warning(prBlockedReason(row))
+    return
+  }
   if (!prBindingEnabled(row)) {
     ElMessage.warning('该通道已停用')
     return
@@ -4821,6 +4850,19 @@ async function loadPrBindPowerCounts() {
 
 function openPrBind(row) {
   if (!row) return
+  // 0.54.42b：只允许「在线且已注册」的通道发起绑定
+  if (prBlockedReason(row)) {
+    ElMessage.warning('无法绑定：' + prBlockedReason(row))
+    return
+  }
+  if (row.registered === false) {
+    ElMessage.warning('无法绑定：通道未注册（本机使用中）')
+    return
+  }
+  if (row.online === false) {
+    ElMessage.warning('无法绑定：通道离线')
+    return
+  }
   prBindDlg.power_dev = row.power_dev || ''
   prBindDlg.name = row.name || ''
   prBindDlg.com = row.com || ''
@@ -8045,7 +8087,13 @@ const legendRole = [
                 <el-table-column label="操作" min-width="280" fixed="right">
                   <template #default="{ row }">
                     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px">
-                      <el-tooltip v-if="!prRowBound(row) && me.role !== 'admin'" content="请先绑定目标设备" placement="top">
+                      <el-tooltip v-if="prBlockedReason(row)" :content="prBlockedReason(row)" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-tooltip v-else-if="!prRowBound(row) && me.role !== 'admin'" content="请先绑定目标设备" placement="top">
                         <span style="display:inline-flex;gap:4px;align-items:center">
                           <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
                           <el-button size="small" disabled>重启</el-button>
@@ -8074,7 +8122,7 @@ const legendRole = [
                         <el-button size="small" :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
                                    @click="doPrPowerCycle(row)">重启</el-button>
                         <el-button v-if="!prRowBound(row) && me.role === 'admin'" size="small" type="primary" link
-                                   :disabled="!row.endpoint" @click="openPrBind(row)">绑定</el-button>
+                                   :disabled="!row.endpoint || !!prBlockedReason(row)" @click="openPrBind(row)">绑定</el-button>
                         <el-button v-else-if="me.role === 'admin'" size="small" type="danger" link
                                    :disabled="prIsActionBusy(row)" @click="doPrUnbind(row)">解绑</el-button>
                       </span>
@@ -8157,13 +8205,12 @@ const legendRole = [
                 <el-table-column prop="state" label="当前状态" width="100">
                   <template #default="{ row }">{{ row.state || '—' }}</template>
                 </el-table-column>
-                <el-table-column label="通道状态" width="170">
+                <el-table-column label="通道状态" width="180">
                   <template #default="{ row }">
-                    <el-tag v-if="!prRowBound(row)" size="small" type="info">未绑定</el-tag>
-                    <el-tag v-else-if="prRowLease(row)" size="small" type="warning"
-                            :title="prLeaseText(row)">{{ prLeaseText(row) }}</el-tag>
-                    <el-tag v-else-if="prRowBound(row) && !prBindingEnabled(row)" size="small" type="info">停用</el-tag>
-                    <el-tag v-else size="small" type="success">已绑定</el-tag>
+                    <el-tag size="small" :type="prStateTag(row).type"
+                            :title="prBlockedReason(row) || prLeaseText(row) || undefined">
+                      {{ prStateTag(row).text }}
+                    </el-tag>
                   </template>
                 </el-table-column>
                 <el-table-column label="绑定目标" min-width="160" show-overflow-tooltip>
@@ -8181,7 +8228,13 @@ const legendRole = [
                 <el-table-column label="操作" min-width="380" fixed="right">
                   <template #default="{ row }">
                     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px">
-                      <el-tooltip v-if="!prRowBound(row) && me.role !== 'admin'" content="请先绑定目标设备" placement="top">
+                      <el-tooltip v-if="prBlockedReason(row)" :content="prBlockedReason(row)" placement="top">
+                        <span style="display:inline-flex;gap:4px;align-items:center">
+                          <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
+                          <el-button size="small" disabled>重启</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-tooltip v-else-if="!prRowBound(row) && me.role !== 'admin'" content="请先绑定目标设备" placement="top">
                         <span style="display:inline-flex;gap:4px;align-items:center">
                           <el-switch size="small" disabled :model-value="prSwitchOn(row)" />
                           <el-button size="small" disabled>重启</el-button>

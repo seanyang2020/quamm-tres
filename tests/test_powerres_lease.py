@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 
 from app.constants import DeviceStatus, HealthLevel
+from app.config import settings as powerres_settings
 from app.domain import powerres
 from app.domain import powerres_lease
 from app.domain import wirelog
@@ -100,10 +101,10 @@ def test_t1_register_false_disables_binding(session):
     node = _add_node(session)
     nid = node["node_id"]
     _add_device(session)
-    _bind(session, nid, "dev_ls")
     _sync(session, nid, register=True)
     inv0 = session.query(PowerResInventory).filter_by(
         node_id=nid, power_dev="relay1", channel=2).one()
+    _bind(session, nid, "dev_ls")
 
     r = _sync(session, nid, register=False)
     assert r["upserted"] == 1 and r["removed"] == 0
@@ -123,7 +124,7 @@ def test_t1_register_false_disables_binding(session):
     with pytest.raises(DomainError) as ei:
         powerres.channel_action(
             session, nid, "relay1", 2, "power_on", by="web:a@x")
-    assert ei.value.code == "POWER_DISABLED"
+    assert ei.value.code == "POWERRES_UNREGISTERED"
 
     rows = [
         i for i in r["inventory"]
@@ -139,6 +140,7 @@ def test_t2_register_true_restores_binding(session):
     node = _add_node(session)
     nid = node["node_id"]
     _add_device(session)
+    _sync(session, nid, register=True)
     bind_out = _bind(session, nid, "dev_ls")
     slot = bind_out["binding"]["slot"]
     actions_before = session.query(SerialAction).count()
@@ -170,6 +172,7 @@ def test_t3_toggle_10_times_slot_stable(session):
     node = _add_node(session)
     nid = node["node_id"]
     _add_device(session)
+    _sync(session, nid, register=True)
     _bind(session, nid, "dev_ls")
     b0 = session.query(PowerResBinding).filter_by(
         node_id=nid, power_dev="relay1", channel=2).one()
@@ -301,6 +304,7 @@ def test_t7_unregister_forces_lease_release(session):
     node = _add_node(session)
     nid = node["node_id"]
     _add_device(session)
+    _sync(session, nid, register=True)
     _bind(session, nid, "dev_ls")
     powerres_lease.acquire(session, nid, "relay1", 2, "web:a@x")
 
@@ -323,6 +327,7 @@ def test_t8_reboot_test_holds_lease(session, monkeypatch):
     node = _add_node(session)
     nid = node["node_id"]
     _add_device(session)
+    _sync(session, nid, register=True)
     _bind(session, nid, "dev_ls")
 
     powerreboot._reset_for_tests()
@@ -372,3 +377,158 @@ def test_t8_reboot_test_holds_lease(session, monkeypatch):
         s3.close()
 
     powerreboot._reset_for_tests()
+
+
+# ---- T10: 未注册通道 → UNREGISTERED ------------------------------------------
+
+def test_t10_unregistered_reasons(session, fast_exec):
+    node = _add_node(session)
+    nid = node["node_id"]
+    _add_device(session)
+    _sync(session, nid)
+    _bind(session, nid, "dev_ls")
+
+    r = _sync(session, nid, register=False)
+    row = [i for i in r["inventory"] if i["channel"] == 2][0]
+    assert row["registered"] is False
+    assert row["disabled_reason"] == "unregistered"
+    assert row["enabled"] is False
+
+    # /action → POWERRES_UNREGISTERED
+    with pytest.raises(DomainError) as ei:
+        powerres.channel_action(
+            session, nid, "relay1", 2, "power_on", by="web:a@x")
+    assert ei.value.code == "POWERRES_UNREGISTERED"
+    assert ei.value.detail["disabled_reason"] == "unregistered"
+
+    # /bind → POWERRES_BIND_UNREGISTERED（binding 保留，不动 DeviceSerialPort）
+    ports_before = session.query(DeviceSerialPort).filter_by(
+        device_id="dev_ls").count()
+    with pytest.raises(DomainError) as ei:
+        powerres.bind(
+            session, nid, "relay1", 2, "tcp://127.0.0.1:9902",
+            device_id="dev_ls")
+    assert ei.value.code == "POWERRES_BIND_UNREGISTERED"
+    assert session.query(PowerResBinding).filter_by(
+        node_id=nid, power_dev="relay1", channel=2).count() == 1
+    assert session.query(DeviceSerialPort).filter_by(
+        device_id="dev_ls").count() == ports_before
+
+
+# ---- T11: 通道离线 → CHANNEL_OFFLINE -----------------------------------------
+
+def test_t11_offline_channel(session, fast_exec):
+    node = _add_node(session)
+    nid = node["node_id"]
+    _add_device(session)
+    _sync(session, nid, ch=3, endpoint="tcp://127.0.0.1:9903")
+
+    # state=offline（hub 上报离线）
+    _sync(session, nid, ch=3, endpoint="tcp://127.0.0.1:9903", register=True)
+    inv = session.query(PowerResInventory).filter_by(
+        node_id=nid, power_dev="relay1", channel=3).one()
+    inv.state = "offline"
+    inv.updated_at = utcnow()
+    session.commit()
+
+    listing = powerres.list_inventory(session, nid)
+    row3 = [i for i in listing if i["channel"] == 3][0]
+    assert row3["online"] is False
+    assert row3["disabled_reason"] == "offline"
+
+    with pytest.raises(DomainError) as ei:
+        powerres.bind(
+            session, nid, "relay1", 3, "tcp://127.0.0.1:9903",
+            device_id="dev_ls")
+    assert ei.value.code == "POWERRES_BIND_CHANNEL_OFFLINE"
+    assert ei.value.detail["last_reported_at"] is not None
+
+    with pytest.raises(DomainError) as ei:
+        powerres.channel_action(
+            session, nid, "relay1", 3, "power_on", by="web:a@x")
+    assert ei.value.code == "POWERRES_CHANNEL_OFFLINE"
+
+    # sync 停更超过 2×心跳周期 → 同样视为离线
+    inv2 = session.query(PowerResInventory).filter_by(
+        node_id=nid, power_dev="relay1", channel=3).one()
+    inv2.state = "on"
+    inv2.updated_at = utcnow() - timedelta(
+        seconds=2 * powerres_settings.powerres_sync_heartbeat_s + 5)
+    session.commit()
+    listing = powerres.list_inventory(session, nid)
+    row3 = [i for i in listing if i["channel"] == 3][0]
+    assert row3["online"] is False
+    assert row3["disabled_reason"] == "offline"
+    with pytest.raises(DomainError) as ei:
+        powerres.channel_action(
+            session, nid, "relay1", 3, "power_on", by="web:a@x")
+    assert ei.value.code == "POWERRES_CHANNEL_OFFLINE"
+
+
+# ---- T12: 绑定设备已删 → device_missing，可重绑 ------------------------------
+
+def test_t12_device_missing_rebind(session, fast_exec):
+    node = _add_node(session)
+    nid = node["node_id"]
+    _add_device(session, "dev_gone")
+    _sync(session, nid)
+    _bind(session, nid, "dev_gone")
+    old_slot = session.query(PowerResBinding).filter_by(node_id=nid).one().slot
+
+    # 模拟 Device 被外部硬删（绕过 binding 的 FK，制造 device_missing 状态）
+    from sqlalchemy import text
+    session.execute(text("PRAGMA foreign_keys=OFF"))
+    session.execute(text("DELETE FROM device WHERE device_id='dev_gone'"))
+    session.commit()
+    session.execute(text("PRAGMA foreign_keys=ON"))
+
+    listing = powerres.list_inventory(session, nid)
+    row = listing[0]
+    assert row["disabled_reason"] == "device_missing"
+
+    with pytest.raises(DomainError) as ei:
+        powerres.channel_action(
+            session, nid, "relay1", 2, "power_on", by="web:a@x")
+    assert ei.value.code == "POWERRES_BINDING_DEVICE_MISSING"
+
+    # 重绑到有效设备（通道仍注册且在线）→ 允许，slot 正常分配
+    _add_device(session, "dev_new")
+    out = powerres.bind(
+        session, nid, "relay1", 2, "tcp://127.0.0.1:9902",
+        device_id="dev_new")
+    assert out["binding"]["device_id"] == "dev_new"
+    assert out["binding"]["slot"] == old_slot
+
+
+# ---- T13: 离线不等于解注册：binding 保留，恢复后可用 -------------------------
+
+def test_t13_offline_keeps_binding_recover(session, fast_exec):
+    node = _add_node(session)
+    nid = node["node_id"]
+    _add_device(session)
+    _sync(session, nid)
+    _bind(session, nid, "dev_ls")
+    powerres_lease.acquire(session, nid, "relay1", 2, "web:a@x")
+
+    # 离线（sync 停更）：binding 保留、enabled 不变，动作拒绝
+    inv = session.query(PowerResInventory).filter_by(
+        node_id=nid, power_dev="relay1", channel=2).one()
+    inv.updated_at = utcnow() - timedelta(
+        seconds=2 * powerres_settings.powerres_sync_heartbeat_s + 5)
+    session.commit()
+
+    b = session.query(PowerResBinding).filter_by(
+        node_id=nid, power_dev="relay1", channel=2).one()
+    assert b.enabled is True, "离线不等于解注册，enabled 不应翻转"
+
+    with pytest.raises(DomainError) as ei:
+        powerres.channel_action(
+            session, nid, "relay1", 2, "power_on", by="web:a@x")
+    assert ei.value.code == "POWERRES_CHANNEL_OFFLINE"
+
+    # 恢复在线（sync 刷新）→ 动作可用（仍走租约：holder 本人）
+    inv.updated_at = utcnow()
+    session.commit()
+    out = powerres.channel_action(
+        session, nid, "relay1", 2, "power_on", by="web:a@x")
+    assert out["result"] == "ok"

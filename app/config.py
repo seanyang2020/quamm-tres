@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     web_admin_auto_lease_ttl_minutes: int = 30
     # 0.54.42：PowerRes 通道业务租约 TTL（秒）
     powerres_lease_ttl_sec: int = 300
+    # 0.54.42b：PowerRes hub 上报心跳周期（秒）；超过 2×周期未 sync 视为通道离线
+    powerres_sync_heartbeat_s: int = 30
 
     # 心跳（v0.18）：Agent 必须周期性确认仍在使用，超时未心跳由 worker 强制回收
     heartbeat_required: bool = True

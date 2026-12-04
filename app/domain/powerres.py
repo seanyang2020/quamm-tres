@@ -10,6 +10,7 @@ import time
 from sqlalchemy.orm import Session
 
 from app import serial_tcp
+from app.config import settings
 from app.domain import audit
 from app.domain.catalog import DomainError
 from app.domain.serial import _clamp_hold_ms
@@ -134,6 +135,7 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
     for row in inv_rows:
         bound = bindings.get((row.power_dev, row.channel))
         lease = leases.get((row.power_dev, row.channel))
+        reason = _channel_disabled_reason(session, row, bound)
         out.append({
             "node_id": row.node_id,
             "power_dev": row.power_dev,
@@ -146,6 +148,8 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
             "driver": row.driver,
             "restart_hold_ms": row.restart_hold_ms,
             "registered": bool(row.registered),
+            "online": not _channel_offline_row(row),
+            "disabled_reason": reason,
             "bound": bound is not None,
             "bound_slot": bound.slot if bound else None,
             "bound_device_id": bound.device_id if bound else None,
@@ -183,6 +187,38 @@ def _channel_failed(state) -> bool:
         return False
     text = str(state).strip().lower()
     return text in _FAIL_STATES
+
+
+def _channel_offline_row(row) -> bool:
+    """0.54.42b：通道离线 = hub 上报 state 为失败类，或 sync 停更超过 2×心跳周期。
+
+    state=NULL（手工通道 / 老 hub 未报状态）视为未知，不算离线。
+    """
+    if row is None:
+        return True
+    if _channel_failed(row.state):
+        return True
+    if row.updated_at is None:
+        return False
+    stale_s = max(1, int(settings.powerres_sync_heartbeat_s)) * 2
+    elapsed = (utcnow() - row.updated_at).total_seconds()
+    return elapsed > stale_s
+
+
+def _channel_disabled_reason(
+    session: Session,
+    inv,
+    binding,
+) -> str | None:
+    """通道不可用原因，优先级 unregistered > offline > device_missing > None。"""
+    if inv is not None and not bool(inv.registered):
+        return "unregistered"
+    if _channel_offline_row(inv):
+        return "offline"
+    if binding is not None:
+        if session.get(Device, binding.device_id) is None:
+            return "device_missing"
+    return None
 
 
 def aggregate_devices(items: list[dict] | None) -> list[dict]:
@@ -612,6 +648,39 @@ def bind(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
+    # 0.54.42b：绑定前置校验——只允许「已注册且在线」的通道新建/换绑。
+    # 已存在 binding 保留（离线/未注册只禁用），此处挡的是写操作本身。
+    inv_row = (
+        session.query(PowerResInventory)
+        .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
+        .one_or_none()
+    )
+    if inv_row is None or not bool(inv_row.registered):
+        raise DomainError(
+            "POWERRES_BIND_UNREGISTERED",
+            f"通道 {power_dev} CH{channel} 本机未注册，禁止绑定",
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "unregistered",
+            },
+        )
+    if _channel_offline_row(inv_row):
+        raise DomainError(
+            "POWERRES_BIND_CHANNEL_OFFLINE",
+            f"通道 {power_dev} CH{channel} 离线，禁止绑定",
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "offline",
+                "last_reported_at": (
+                    inv_row.updated_at.isoformat() if inv_row.updated_at else None
+                ),
+            },
+        )
+
     ep = _validate_endpoint(endpoint)
     label_s = (str(label).strip() if label else "") or f"{power_dev} CH{channel}"
     com_s = (str(com).strip() if com else None) or None
@@ -809,6 +878,56 @@ def channel_action(
         .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
         .one_or_none()
     )
+    # 0.54.42b：不可用原因细分（unregistered > device_missing > offline），不再用
+    # 含糊的 POWER_DISABLED 掩盖；detail 带 node_id/power_dev/channel/disabled_reason。
+    disabled_reason = _channel_disabled_reason(session, inv, binding)
+    if disabled_reason == "unregistered":
+        _reject(
+            "POWERRES_UNREGISTERED",
+            f"通道 {power_dev} CH{channel} 本机未注册（本机使用中），不可远端操作",
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "unregistered",
+            },
+        )
+    if disabled_reason == "device_missing":
+        _reject(
+            "POWERRES_BINDING_DEVICE_MISSING",
+            f"通道 {power_dev} CH{channel} 绑定的设备 {binding.device_id} 已删除，请重新绑定",
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "device_missing",
+            },
+        )
+    if disabled_reason == "offline":
+        audit.record(
+            session,
+            actor=by,
+            action="powerres_channel_action",
+            detail={
+                **detail_base,
+                "result": "failed",
+                "error_code": "POWERRES_CHANNEL_OFFLINE",
+                "disabled_reason": "offline",
+            },
+        )
+        session.commit()
+        raise DomainError(
+            "POWERRES_CHANNEL_OFFLINE",
+            f"通道 {power_dev} CH{channel} 离线（state={inv.state!r}），拒绝电源动作",
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "offline",
+            },
+        )
+
+    # 兜底：binding 被人工置 disabled（无上述三种原因）→ 维持原错误码
     if binding is not None and not bool(binding.enabled):
         _reject(
             "POWER_DISABLED",

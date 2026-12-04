@@ -48,6 +48,14 @@ def _add_node(session, name: str = "guard-n"):
 
 def _bind_power(session, device_id: str, *, node_name: str = "guard-n", ch: int = 1):
     node = _add_node(session, node_name)
+    # 0.54.42b：bind 前置校验要求「已注册且在线」的 inventory 行
+    powerres.sync_inventory(session, node["node_id"], [{
+        "id": "relay1",
+        "channels": [
+            {"ch": ch, "endpoint": f"tcp://127.0.0.1:{9200 + ch}",
+             "state": "on", "register": True},
+        ],
+    }])
     powerres.bind(
         session,
         node["node_id"],

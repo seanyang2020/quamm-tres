@@ -32,7 +32,13 @@ def _domain_http(fn, *args, **kwargs):
             status = 401
         elif "NOT_FOUND" in code or code == "POWERRES_UNKNOWN_CHANNEL":
             status = 404
-        elif "BUSY" in code or "HELD" in code:
+        elif (
+            "BUSY" in code
+            or "HELD" in code
+            or "UNREGISTERED" in code
+            or "OFFLINE" in code
+            or "DEVICE_MISSING" in code
+        ):
             status = 409
         else:
             status = 400

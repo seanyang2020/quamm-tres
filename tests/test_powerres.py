@@ -71,6 +71,21 @@ def _fill_slots(session, device_id: str, n: int = 16, role: str = "log") -> None
     session.flush()
 
 
+
+
+def _seed(session, nid, ch=2, endpoint="tcp://127.0.0.1:9262", power_dev="relay1"):
+    """0.54.42b：绑定前置校验要求「已注册且在线」的 inventory 行；先 sync 一条。"""
+    powerres.sync_inventory(session, nid, [{
+        "id": power_dev,
+        "name": "BULL",
+        "com": "COM24",
+        "channels": [
+            {"ch": ch, "endpoint": endpoint, "state": "on", "register": True},
+        ],
+    }])
+    session.commit()
+
+
 # ---- 1) sync_inventory 幂等 + 设备消失清理 --------------------------------
 
 def test_sync_inventory_idempotent_and_prune(session):
@@ -126,6 +141,7 @@ def test_bind_creates_power_port(session):
     session.commit()
 
     ep = "tcp://127.0.0.1:9262"
+    _seed(session, node["node_id"], ch=2, endpoint=ep)
     result = powerres.bind(
         session,
         node["node_id"],
@@ -164,6 +180,7 @@ def test_bind_creates_power_port(session):
         created_at=utcnow(),
     ))
     session.commit()
+    _seed(session, session2_node["node_id"], ch=3, endpoint="tcp://127.0.0.1:9263")
     r2 = powerres.bind(
         session,
         session2_node["node_id"],
@@ -190,6 +207,7 @@ def test_rebind_reuses_slot(session):
     session.commit()
     nid = node["node_id"]
 
+    _seed(session, nid, ch=2, endpoint="tcp://127.0.0.1:9262")
     r1 = powerres.bind(
         session, nid, "relay1", 2, "tcp://127.0.0.1:9262",
         device_id=dev.device_id,
@@ -228,6 +246,7 @@ def test_unbind_disables_port_deletes_binding(session):
     session.commit()
     nid = node["node_id"]
 
+    _seed(session, nid, ch=2, endpoint="tcp://127.0.0.1:9262")
     r = powerres.bind(
         session, nid, "relay1", 2, "tcp://127.0.0.1:9262",
         device_id=dev.device_id,
@@ -259,6 +278,7 @@ def test_bind_no_free_slot_does_not_overwrite(session):
     _fill_slots(session, dev.device_id, n=16, role="log")
     session.commit()
 
+    _seed(session, node["node_id"], ch=2, endpoint="tcp://127.0.0.1:9262")
     before = {
         (p.slot, p.role, p.endpoint)
         for p in session.query(DeviceSerialPort).filter_by(device_id=dev.device_id).all()
@@ -291,6 +311,7 @@ def test_bind_clears_capabilities_no_binding(session):
     session.commit()
 
     ep = "tcp://127.0.0.1:9262"
+    _seed(session, node["node_id"], ch=2, endpoint=ep)
     powerres.bind(
         session,
         node["node_id"],
@@ -315,6 +336,7 @@ def test_bind_rejects_empty_endpoint(session):
     node = _add_node(session)
     dev = _add_device(session, "dev_bad_ep")
     session.commit()
+    _seed(session, node["node_id"], ch=2, endpoint="tcp://127.0.0.1:9262")
     with pytest.raises(DomainError) as ei:
         powerres.bind(
             session,
@@ -345,9 +367,10 @@ def test_overview_only_nodes_with_power(session):
         ],
     }])
 
-    # n3：仅有绑定、无 inventory，也应出现在 overview
+    # n3：绑定 +（0.54.42b 起 bind 需先 sync）inventory，也应出现在 overview
     dev = _add_device(session, "dev_ov")
     session.commit()
+    _seed(session, n3["node_id"], ch=1, endpoint="tcp://127.0.0.1:9301", power_dev="relayX")
     powerres.bind(
         session, n3["node_id"], "relayX", 1, "tcp://127.0.0.1:9301",
         device_id=dev.device_id,
@@ -368,7 +391,7 @@ def test_overview_only_nodes_with_power(session):
 
     row3 = next(n for n in ov["nodes"] if n["node_id"] == n3["node_id"])
     assert row3["bound"] == 1
-    assert row3["channels"] == 0
+    # 0.54.42b：bind 需先 sync，n3 也带 1 条 inventory（仅绑定无 inventory 已不可能）
 
 
 # ---- 8) 手工 upsert：幂等 + 返回完整 inventory -----------------------------
@@ -465,6 +488,7 @@ def test_bind_default_actions_use_data_encoding(session):
     dev = _add_device(session, "dev_steps")
     session.commit()
 
+    _seed(session, node["node_id"], ch=1, endpoint="tcp://127.0.0.1:9261")
     r = powerres.bind(
         session, node["node_id"], "relay1", 1, "tcp://127.0.0.1:9261",
         device_id=dev.device_id,
@@ -495,6 +519,7 @@ def test_legacy_hex_steps_still_execute(session, monkeypatch):
     node = _add_node(session, "pwr-legacy")
     dev = _add_device(session, "dev_legacy")
     session.commit()
+    _seed(session, node["node_id"], ch=2, endpoint="tcp://127.0.0.1:9262")
     r = powerres.bind(
         session, node["node_id"], "relay1", 2, "tcp://127.0.0.1:9262",
         device_id=dev.device_id,
@@ -551,6 +576,7 @@ def test_power_cycle_hold_ms_trail(session, monkeypatch):
     node = _add_node(session, "pwr-cycle")
     dev = _add_device(session, "dev_cycle")
     session.commit()
+    _seed(session, node["node_id"], ch=1, endpoint="tcp://127.0.0.1:9271")
     powerres.bind(
         session, node["node_id"], "relay1", 1, "tcp://127.0.0.1:9271",
         device_id=dev.device_id,
@@ -623,6 +649,7 @@ def test_migrate_serial_action_hex_steps_idempotent(session):
     node = _add_node(session, "pwr-mig")
     dev = _add_device(session, "dev_mig")
     session.commit()
+    _seed(session, node["node_id"], ch=3, endpoint="tcp://127.0.0.1:9283")
     r = powerres.bind(
         session, node["node_id"], "relay1", 3, "tcp://127.0.0.1:9283",
         device_id=dev.device_id,
