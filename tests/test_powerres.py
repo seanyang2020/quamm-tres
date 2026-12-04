@@ -1,6 +1,8 @@
 """PowerRes 独立资源域：inventory sync / bind / unbind / capabilities 接线。"""
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from app.constants import DeviceStatus, HealthLevel
@@ -1028,10 +1030,13 @@ def test_05444_changes_full_row_and_truncated(session):
         "id": "relay1", "driver": "relay4",
         "channels": [{"ch": 2, "endpoint": "tcp://127.0.0.1:9902", "state": "on"}],
     }])
+    time.sleep(1.05)  # 0.54.46：1s 合并窗口错峰，保证各事件独立成行
     powerres.bind(session, nid, "relay1", 2, "tcp://127.0.0.1:9902", device_id="dev_chg")
+    time.sleep(1.05)
     powerres_lease.acquire(session, nid, "relay1", 2, "web:a@x")
 
     # 再触发一次变更（on→off）
+    time.sleep(1.05)
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",
         "channels": [{"ch": 2, "endpoint": "tcp://127.0.0.1:9902", "state": "off"}],
@@ -1057,17 +1062,28 @@ def test_05444_changes_full_row_and_truncated(session):
 
 
 def test_05444_change_log_prune(session):
+    """0.54.46（P1-5）：裁剪加门控——≤ keep+100 跳过；超出才裁回 keep。"""
     from app.models import PowerResChangeLog
 
     node = _add_node(session, "pwr-prune")
     nid = node["node_id"]
     now = utcnow()
-    for _ in range(1005):
-        session.add(PowerResChangeLog(
-            node_id=nid, power_dev="relay1", channel=1, op="upsert",
-            payload_json="{}", created_at=now,
-        ))
-    session.commit()
+
+    def _seed(n):
+        for _ in range(n):
+            session.add(PowerResChangeLog(
+                node_id=nid, power_dev="relay1", channel=1, op="upsert",
+                payload_json="{}", created_at=now,
+            ))
+        session.commit()
+
+    # 门控内（1005 ≤ 1000+100）→ 不裁剪
+    _seed(1005)
+    assert powerres.prune_change_log(session, nid, keep=1000) == 0
+    assert session.query(PowerResChangeLog).filter_by(node_id=nid).count() == 1005
+
+    # 超出门控（1105）→ 裁回 keep
+    _seed(100)
     powerres.prune_change_log(session, nid, keep=1000)
     cnt = session.query(PowerResChangeLog).filter_by(node_id=nid).count()
     assert cnt == 1000

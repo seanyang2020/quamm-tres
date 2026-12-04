@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import uuid
 
 from sqlalchemy.orm import Session
@@ -20,6 +21,8 @@ from app.domain import audit
 from app.domain.catalog import DomainError
 from app.models import PowerResLease
 from app.utils import utcnow
+
+logger = logging.getLogger(__name__)
 
 STATE_ACTIVE = "active"
 STATE_RELEASED = "released"
@@ -68,11 +71,36 @@ def _audit(
     audit.record(session, actor=holder, action=action, detail=detail)
 
 
+def _record_lease_event(session: Session, lease: PowerResLease, event: str) -> None:
+    """0.54.46（P1-6）：租约事件写 change_log（op=lease，最小载荷）。
+
+    同事务追加、由调用方提交；失败只记 WARN，不影响主流程。
+    """
+    from app.domain import powerres
+
+    try:
+        powerres.record_change_event(
+            session, lease.node_id, lease.power_dev, lease.channel, "lease", event,
+        )
+    except Exception:
+        session.rollback()
+        logger.warning(
+            "powerres lease change event failed: %s ch=%s/%s/%s",
+            event, lease.node_id, lease.power_dev, lease.channel,
+            exc_info=True,
+        )
+
+
 def expire_lazy(
     session: Session,
     node_id: str | None = None,
 ) -> int:
-    """惰性失效：expire_at < now 的 active 行置 expired（可限定单节点）。"""
+    """惰性失效：expire_at < now 的 active 行置 expired（可限定单节点）。
+
+    0.54.46（P0-2）：到期时写 op=lease 事件并**显式 commit**——GET 读路径
+    （/inventory、/changes 经 list_leases 调到这里）原先只 flush 不 commit，
+    增量前端租约列永不更新。读路径写库若失败仅 WARN（容忍，不影响只读响应）。
+    """
     now = utcnow()
     q = session.query(PowerResLease).filter(
         PowerResLease.state == STATE_ACTIVE,
@@ -90,8 +118,16 @@ def expire_lazy(
             lease.node_id, lease.power_dev, lease.channel, lease.holder,
             lease_id=lease.lease_id,
         )
+        _record_lease_event(session, lease, "expire")
     if n:
-        session.flush()
+        try:
+            session.commit()
+        except Exception:
+            session.rollback()
+            logger.warning(
+                "powerres lease expire commit failed (node=%s, n=%d)",
+                node_id, n, exc_info=True,
+            )
     return n
 
 
@@ -145,6 +181,7 @@ def acquire(
             node_id, power_dev, channel, holder,
             lease_id=lease.lease_id, ttl_sec=ttl,
         )
+        _record_lease_event(session, lease, "renew")
     else:
         lease = PowerResLease(
             lease_id=uuid.uuid4().hex,
@@ -166,6 +203,7 @@ def acquire(
             node_id, power_dev, channel, holder,
             lease_id=lease.lease_id, ttl_sec=ttl,
         )
+        _record_lease_event(session, lease, "acquire")
     session.commit()
     return _lease_dict(lease)
 
@@ -203,6 +241,7 @@ def renew(
         node_id, power_dev, channel, holder,
         lease_id=lease.lease_id, ttl_sec=ttl,
     )
+    _record_lease_event(session, lease, "renew")
     session.commit()
     return _lease_dict(lease)
 
@@ -237,6 +276,7 @@ def release(
         node_id, power_dev, channel, holder,
         lease_id=lease.lease_id, reason=reason,
     )
+    _record_lease_event(session, lease, "release")
     session.commit()
     return _lease_dict(lease)
 
@@ -263,6 +303,7 @@ def release_forced_by_node(
             node_id, power_dev, channel, holder,
             lease_id=lease.lease_id, reason=REASON_FORCED_BY_NODE,
         )
+        _record_lease_event(session, lease, "forced_release")
     if out:
         session.flush()
     return out
@@ -289,6 +330,7 @@ def force_steal(
             node_id, power_dev, channel, old.holder,
             lease_id=old.lease_id, by=holder, reason=reason,
         )
+        _record_lease_event(session, old, "forced_release")
         session.flush()
     return acquire(
         session, node_id, power_dev, channel, holder,

@@ -1441,11 +1441,23 @@ def device_purge(session: Session, device_id: str, actor_email: str,
         .filter(SerialLogCursor.device_id == device_id)
         .delete(synchronize_session=False)
     )
+    # 0.54.46（P1-6）：设备删除/退役解绑——先取受影响 PowerRes 通道键，再级联硬删
+    _purged_power_bindings = [
+        (r.node_id, r.power_dev, r.channel)
+        for r in session.query(PowerResBinding)
+        .filter(PowerResBinding.device_id == device_id)
+        .all()
+    ]
     deleted_power = (
         session.query(PowerResBinding)
         .filter(PowerResBinding.device_id == device_id)
         .delete(synchronize_session=False)
     )
+    if _purged_power_bindings:
+        from app.domain import powerres as _powerres
+
+        for _nid, _pd, _ch in _purged_power_bindings:
+            _powerres.record_change_event(session, _nid, _pd, _ch, "binding", "delete")
     # 租约 / 刷机任务：仅属于该设备的运行记录（历史一并硬删，审计留档兜底）
     deleted_leases = (
         session.query(Lease)

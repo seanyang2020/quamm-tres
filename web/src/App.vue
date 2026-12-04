@@ -2997,6 +2997,8 @@ async function loadPowerResAllInventories() {
   const results = await Promise.all(nodes.map(async (n) => {
     try {
       const raw = await api('/api/powerres/inventory?node_id=' + encodeURIComponent(n.node_id))
+      // 0.54.46：逐节点登记游标
+      if (raw && typeof raw.rev === 'number') prIncrCursors.set(n.node_id, raw.rev)
       return prNormalizeInventory(raw).map((row) => ({
         ...row,
         node_id: row.node_id || n.node_id,
@@ -4941,6 +4943,8 @@ async function loadPowerResInventory(opts) {
     const raw = await api('/api/powerres/inventory?node_id=' + encodeURIComponent(prNodeId.value))
     prRev.value = (raw && typeof raw.rev === 'number') ? raw.rev : 0
     prItems.value = prNormalizeInventory(raw)
+    // 0.54.46：全量加载即登记该节点游标
+    prIncrCursors.set(prNodeId.value, prRev.value || 0)
   } catch (e) {
     prItems.value = []
     if (prIsUnsupportedStatus(e && e.status)) {
@@ -5020,6 +5024,8 @@ async function prSilentRefresh() {
       prRev.value = (inv && typeof inv.rev === 'number') ? inv.rev : 0
       // 0.54.44：只 patch 变化行，避免整表重建（保留行对象/选中/筛选口径）
       prPatchItems(prNormalizeInventory(inv))
+      // 0.54.46：全量加载登记游标
+      prIncrCursors.set(prNodeId.value, prRev.value || 0)
     } else {
       prItems.value = []
     }
@@ -5065,7 +5071,12 @@ function prPollTick() {
 
 function startPrPoll() {
   if (prPollTimer) return
-  prPollTimer = setInterval(prPollTick, prPollIntervalMs)
+  // 0.54.46：增量开关开启且未回退 → 10s /changes 轮询；否则 5s 全量
+  const interval = (powresIncrementalEnabled() && !prIncrFallback) ? 10000 : prPollIntervalMs
+  prPollTimer = setInterval(
+    (powresIncrementalEnabled() && !prIncrFallback) ? prIncrTick : prPollTick,
+    interval,
+  )
   if (!prAgeTimer) {
     prAgeTimer = setInterval(() => { prNow.value = Date.now() }, 1000)
   }
@@ -5085,14 +5096,157 @@ function stopPrPoll() {
 /** 动作成功后立即静默刷新（不等轮询） */
 function prKickRefresh() {
   if (!prPageActive()) return
+  if (powresIncrementalEnabled() && !prIncrFallback) {
+    prIncrRefresh()
+  } else {
+    prSilentRefresh()
+  }
+}
+
+// ---------------- 0.54.46：增量消费（/changes 10s 轮询） ----------------
+// 开关：localStorage.powresIncremental==='1' 或 URL ?powres_incr=1；默认关，
+// 关闭时行为与 0.54.44 完全一致（5s 全量轮询）。开启后 PowerRes 激活且可见时
+// 每 10s 拉 GET /changes，页面隐藏暂停；切节点/切页/动作/绑定/租约成功后立即拉一次。
+
+/** 每节点游标 Map<node_id, rev>（rev = /inventory 的 rev 或 /changes 的 max_rev） */
+const prIncrCursors = new Map()
+let prIncrBusy = false
+let prIncrFailCount = 0
+let prIncrFallback = false   // 连续 3 次失败 → 回退 5s 全量轮询
+
+function powresIncrementalEnabled() {
+  try {
+    if (window.localStorage.getItem('powresIncremental') === '1') return true
+  } catch (e) { /* ignore */ }
+  try {
+    return new URLSearchParams(window.location.search).get('powres_incr') === '1'
+  } catch (e) {
+    return false
+  }
+}
+
+/** 跨节点行键（prAllItems 用；prItems 单节点沿用 prRowKey） */
+function prRowKeyWithNode(row) {
+  if (!row) return ''
+  return String(row.node_id || '') + '|' + String(row.power_dev || '') + '|' + String(row.channel)
+}
+
+/** 全量加载当前节点并登记游标（首次进入 / truncated 回退） */
+async function prIncrFullReload(nid) {
+  await loadPowerResInventory({ skipLoading: true })
+  prIncrCursors.set(nid, prRev.value || 0)
+  await loadPowerResAllInventories()
+}
+
+/** 增量 patch：只增改/删指定键的行，不重建整表（保留筛选/选中/搜索/滚动） */
+function prIncrApplyChanges(nid, channels, removed) {
+  const rmKeys = new Set((removed || []).map((r) => prRowKey(r)))
+  // ① prItems（仅当前节点）
+  if (prNodeId.value === nid) {
+    const list = prItems.value
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (rmKeys.has(prRowKey(list[i]))) list.splice(i, 1)
+    }
+    const byKey = new Map(list.map((it) => [prRowKey(it), it]))
+    for (const nr of channels || []) {
+      const row = { ...nr, node_id: nr.node_id || nid }
+      const cur = byKey.get(prRowKey(row))
+      if (cur) Object.assign(cur, row)
+      else list.push(row)
+    }
+  }
+  // ② prAllItems（跨节点缓存）
+  const all = prAllItems.value
+  const chKeys = new Set((channels || []).map((r) => prRowKeyWithNode({ ...r, node_id: nid })))
+  const rmAllKeys = new Set((removed || []).map((r) => prRowKeyWithNode(r)))
+  for (let i = all.length - 1; i >= 0; i--) {
+    const k = prRowKeyWithNode(all[i])
+    if (rmAllKeys.has(k) || chKeys.has(k)) all.splice(i, 1)
+  }
+  for (const nr of channels || []) {
+    all.push({ ...nr, node_id: nr.node_id || nid })
+  }
+}
+
+/** 单节点增量拉取；返回 true=有推进。失败抛异常由调用方计数 */
+async function prIncrPull(nid) {
+  if (!nid || prUnsupported.value) return false
+  if (prIncrCursors.get(nid) == null) {
+    // 首次进入该节点：全量 inventory 并取 rev 作游标（不用 since=0，避免多余 truncated）
+    await prIncrFullReload(nid)
+    return true
+  }
+  const since = prIncrCursors.get(nid)
+  const raw = await api(
+    '/api/powerres/changes?node_id=' + encodeURIComponent(nid) + '&since=' + since
+  )
+  if (!raw || typeof raw.max_rev !== 'number') {
+    throw new Error('bad /changes payload')
+  }
+  if (raw.truncated || raw.max_rev < since) {
+    // 游标落后/被裁剪 → 该节点回退全量并重置游标
+    prIncrCursors.set(nid, raw.max_rev)
+    await prIncrFullReload(nid)
+    return true
+  }
+  prIncrApplyChanges(nid, raw.channels || [], raw.removed || [])
+  prIncrCursors.set(nid, raw.max_rev)
+  // 租约列表若已独立加载过，顺带保活（失败不阻断）
+  if (prLeasesLoaded.value) {
+    try {
+      prNodeLeases.value = await api('/api/powerres/leases?node_id=' + encodeURIComponent(nid))
+    } catch (e) { /* ignore */ }
+  }
+  return true
+}
+
+async function prIncrRefresh() {
+  if (prIncrBusy || !prPageActive()) return
+  prIncrBusy = true
+  let ok = true
+  try {
+    const nid = prNodeId.value
+    if (nid) await prIncrPull(nid)
+  } catch (e) {
+    if (prIsUnsupportedStatus(e && e.status)) {
+      prUnsupported.value = true
+      stopPrPoll()
+    }
+    ok = false
+  } finally {
+    prIncrBusy = false
+  }
+  if (ok) {
+    prIncrFailCount = 0
+  } else {
+    prIncrFailCount += 1
+    if (prIncrFailCount >= 3) prIncrFallbackToFull()
+  }
+}
+
+/** 兜底：连续 3 次失败自动回退 5s 全量轮询并顶部提示 */
+function prIncrFallbackToFull() {
+  prIncrFallback = true
+  prIncrFailCount = 0
+  ElMessage.warning('增量同步异常，已回退全量')
+  if (prPollTimer) {
+    clearInterval(prPollTimer)
+    prPollTimer = null
+  }
+  startPrPoll()
   prSilentRefresh()
+}
+
+function prIncrTick() {
+  if (document.visibilityState !== 'visible' || !prPageActive()) return
+  prIncrRefresh()
 }
 
 // 进入/离开 PowerRes 卡片：启停轮询；进入时立刻刷一次
 watch(() => prPageActive(), (v) => {
   if (v) {
     startPrPoll()
-    prSilentRefresh()
+    prKickRefresh()
   } else {
     stopPrPoll()
   }

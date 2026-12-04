@@ -3,6 +3,29 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.46] - 2026-12-04
+
+### PowerRes 租约/绑定事件入 change_log + 增量消费前端（按评审修订稿）
+
+- **事件载荷最小化（P1-1）**：`power_res_change_log.payload` 只存
+  `{op, node_id, power_dev, channel[, event]}`，不再存快照字段；`/changes`
+  保持读时用 `_inventory_row_dict` 渲染完整行（前端整行替换，无需二次拉取）。
+- **租约 TTL 到期有事件（P0-2）**：`expire_lazy` 到期时写 `op=lease`
+  事件并显式 commit（读路径失败仅 WARN）；`/inventory`、`/changes` 轮询
+  即可让增量前端租约列在一个轮询周期内更新。
+- **写入点补全（P1-6）**：acquire/renew/release/force_steal/强制释放/
+  expire_lazy、绑定 bind/unbind、注册翻转 disable/restore、设备删除级联
+  解绑、手工登记/删除 inventory 均写 change_log 事件。
+- **1s 合并**：同通道 1s 窗口内多次事件覆盖为一行（不移动 id，rev 语义不变）。
+- **`/changes` 读路径不裁剪（P1-5）**：改为写路径门控裁剪（超 keep+100 才删）。
+- **truncated 边界（P2-1）**：`max_rev < since`（节点 log 被清空）也返回
+  `truncated: true`。
+- **前端增量消费（默认关闭）**：`localStorage.powresIncremental==='1'` 或
+  `?powres_incr=1` 开启；开启后 PowerRes 可见时每 10s 拉 `/changes`
+  （每节点游标 Map），`removed` 删行、truncated 回退全量、patch 保留
+  筛选/选中/滚动；动作/绑定/租约成功后立即拉一次；连续 3 次失败自动回退
+  5s 全量轮询并提示。关闭时行为与 0.54.44 完全一致。
+
 ## [0.54.45] - 2026-12-04
 
 ### 设备编辑权限放开给被授权使用者

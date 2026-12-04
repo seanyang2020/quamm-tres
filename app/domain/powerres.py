@@ -448,6 +448,8 @@ def upsert_inventory_item(
     row.location = location_s
     row.driver = driver_s
     row.updated_at = now
+    # 0.54.46（P1-6）：手工登记路径也写事件（1s 窗口内幂等合并）
+    record_change_event(session, node_id, power_dev, channel, "upsert")
     session.commit()
     return list_inventory(session, node_id)
 
@@ -477,6 +479,8 @@ def delete_inventory_item(
             f"powerres inventory not found: {node_id}/{power_dev}/ch{channel}",
         )
     session.delete(row)
+    # 0.54.46（P1-6）：手工删除路径写 remove 事件
+    record_change_event(session, node_id, power_dev, channel, "remove")
     session.commit()
     return {
         "ok": True,
@@ -490,6 +494,10 @@ def delete_inventory_item(
 
 
 _CHANGE_LOG_KEEP = 1000
+# 0.54.46（P1-5）：读路径不再裁剪；写路径仅在超出 keep+gate 时才删（避免低频写也扫表）。
+_CHANGE_LOG_PRUNE_GATE = 100
+# 0.54.46：同一通道 1s 窗口内多次事件合并为一行（覆盖 op/payload/created_at）。
+_CHANGE_MERGE_WINDOW_SEC = 1.0
 
 
 def _norm(v):
@@ -526,6 +534,79 @@ def _new_change_row(
         op=op,
         payload_json=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         created_at=now,
+    )
+
+
+def _change_event_payload(
+    node_id: str, power_dev: str, channel: int, op: str, event: str | None = None
+) -> dict:
+    """0.54.46（P1-1）：事件载荷只存最小字段，不存完整行（完整行由 /changes 读时渲染）。"""
+    p = {"op": op, "node_id": node_id, "power_dev": power_dev, "channel": int(channel)}
+    if event:
+        p["event"] = event
+    return p
+
+
+def _merge_change_row(
+    session: Session,
+    now,
+    node_id: str,
+    power_dev: str,
+    channel: int,
+    op: str,
+    payload: dict,
+) -> None:
+    """0.54.46：同 (node_id, power_dev, channel) 1s 窗口内已有行 → 覆盖为最新态。
+
+    覆盖旧行不移动 id（rev 语义不变）；只保留最新 op/payload，前端按行整体替换。
+    """
+    from datetime import timedelta
+
+    window_start = now - timedelta(seconds=_CHANGE_MERGE_WINDOW_SEC)
+    row = (
+        session.query(PowerResChangeLog)
+        .filter(
+            PowerResChangeLog.node_id == node_id,
+            PowerResChangeLog.power_dev == power_dev,
+            PowerResChangeLog.channel == int(channel),
+            PowerResChangeLog.created_at > window_start,
+        )
+        .order_by(PowerResChangeLog.id.desc())
+        .first()
+    )
+    if row is not None:
+        row.op = op
+        row.payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        row.created_at = now
+        return
+    session.add(_new_change_row(now, node_id, power_dev, channel, op, payload))
+
+
+def record_change_event(
+    session: Session,
+    node_id: str,
+    power_dev: str,
+    channel: int,
+    op: str,
+    event: str | None = None,
+) -> None:
+    """0.54.46：向 change_log 追加一条最小载荷事件（同事务，不 commit，由调用方提交）。
+
+    op ∈ upsert|remove|lease|binding；lease/binding 事件带 event 细分
+    （acquire/renew/release/expire/forced_release/disable/restore/create/delete）。
+    入参非法时静默忽略（事件写入不得影响主流程）。
+    """
+    node_id = str(node_id or "").strip()
+    power_dev = str(power_dev or "").strip()
+    try:
+        channel_i = int(channel)
+    except (TypeError, ValueError):
+        return
+    if not node_id or not power_dev:
+        return
+    _merge_change_row(
+        session, utcnow(), node_id, power_dev, channel_i, op,
+        _change_event_payload(node_id, power_dev, channel_i, op, event),
     )
 
 
@@ -583,7 +664,18 @@ def _prune_node_change_log(session: Session, node_id: str, keep: int) -> int:
 
 
 def prune_change_log(session: Session, node_id: str, keep: int = _CHANGE_LOG_KEEP) -> int:
-    """裁剪单节点 change_log：只保留最近 ``keep`` 行（返回删除行数，自动提交）。"""
+    """裁剪单节点 change_log：只保留最近 ``keep`` 行（返回删除行数，自动提交）。
+
+    0.54.46（P1-5）：加门控——总行数 ≤ keep+gate 时直接跳过（避免只读/低频写
+    路径每次都做 DELETE 扫描）；超出阈值才真正裁剪回 keep。
+    """
+    total = (
+        session.query(PowerResChangeLog.id)
+        .filter(PowerResChangeLog.node_id == node_id)
+        .count()
+    )
+    if total <= keep + _CHANGE_LOG_PRUNE_GATE:
+        return 0
     n = _prune_node_change_log(session, node_id, keep)
     if n:
         session.commit()
@@ -617,7 +709,8 @@ def changes(session: Session, node_id: str, since) -> dict:
     """GET /changes?since=<rev>：返回本节点 since 之后变更的完整行 + removed。
 
     - 每个变更行与 GET /inventory 完全同构（含 lease/binding 快照）。
-    - ``since < 最小保留 id`` → truncated=true，前端强制回退全量。
+    - ``since < 最小保留 id`` 或 ``since > max_rev``（节点 log 被清空，P2-1）
+      → truncated=true，前端强制回退全量。
     - 窗口内同一通道多次 upsert/remove 收敛为最终态（last-write-wins）。
     """
     _require_node(session, node_id)
@@ -628,8 +721,11 @@ def changes(session: Session, node_id: str, since) -> dict:
     if since_i < 0:
         since_i = 0
 
-    prune_change_log(session, node_id, keep=_CHANGE_LOG_KEEP)
+    # 0.54.46（P1-5）：只读路径不再裁剪（写路径门控裁剪已覆盖增长）。
     max_rev = _node_latest_rev(session, node_id)
+    if since_i > max_rev:
+        # P2-1：游标领先于服务端最新 rev（log 被清空/换库）→ 前端回退全量重置游标
+        return {"max_rev": max_rev, "truncated": True, "channels": [], "removed": []}
 
     min_row = (
         session.query(PowerResChangeLog.id)
@@ -729,7 +825,6 @@ def sync_inventory(
     upserted = 0
     removed_n = 0
     disabled_bindings: list[dict] = []
-    change_rows: list[PowerResChangeLog] = []
 
     for raw in devices:
         if not isinstance(raw, dict):
@@ -809,18 +904,10 @@ def sync_inventory(
             upserted += 1
 
             if changed:
-                change_rows.append(_new_change_row(
-                    now, node_id, power_dev, channel, "upsert",
-                    {
-                        "power_dev": power_dev,
-                        "channel": channel,
-                        "state": state_s,
-                        "state_src": state_src_s,
-                        "state_at": state_at,
-                        "register": register,
-                        "endpoint": endpoint,
-                    },
-                ))
+                _merge_change_row(
+                    session, now, node_id, power_dev, channel, "upsert",
+                    _change_event_payload(node_id, power_dev, channel, "upsert"),
+                )
 
             # 注册状态翻转：disable / restore binding（行不删，slot 不漂移）
             if not register and prev_registered:
@@ -861,10 +948,10 @@ def sync_inventory(
             powerres_lease.release_forced_by_node(session, node_id, r_power_dev, r_ch)
             session.delete(r_row)
             removed_n += 1
-            change_rows.append(_new_change_row(
-                now, node_id, r_power_dev, r_ch, "remove",
-                {"power_dev": r_power_dev, "channel": r_ch},
-            ))
+            _merge_change_row(
+                session, now, node_id, r_power_dev, r_ch, "remove",
+                _change_event_payload(node_id, r_power_dev, r_ch, "remove"),
+            )
     else:
         # full：清理本节点未再上报的 inventory 行（旧行为）
         existing = (
@@ -876,10 +963,10 @@ def sync_inventory(
             if (row.power_dev, row.channel) not in seen:
                 session.delete(row)
                 removed_n += 1
-                change_rows.append(_new_change_row(
-                    now, node_id, row.power_dev, row.channel, "remove",
-                    {"power_dev": row.power_dev, "channel": row.channel},
-                ))
+                _merge_change_row(
+                    session, now, node_id, row.power_dev, row.channel, "remove",
+                    _change_event_payload(node_id, row.power_dev, row.channel, "remove"),
+                )
 
     # 记录 hub 增量能力声明（P0-3：老 hub 不传则不动历史记录）
     if incremental_declared is not None:
@@ -887,7 +974,6 @@ def sync_inventory(
     else:
         declared = _get_node_cap(session, node_id)
 
-    session.add_all(change_rows)
     session.commit()
 
     prune_change_log(session, node_id, keep=_CHANGE_LOG_KEEP)
@@ -922,6 +1008,10 @@ def _disable_binding_for_channel(
         binding.updated_at = utcnow()
     _disable_power_port(session, binding.device_id, binding.slot)
     session.flush()
+    # 0.54.46（P1-6）：binding disable 不改 inventory 行 → delta 不触发，需显式事件
+    record_change_event(
+        session, node_id, power_dev, channel, "binding", "disable",
+    )
     return [_binding_dict(binding)]
 
 
@@ -975,6 +1065,10 @@ def _restore_binding_for_channel(
         com=binding.com,
     )
     session.flush()
+    # 0.54.46（P1-6）：恢复绑定事件
+    record_change_event(
+        session, node_id, power_dev, channel, "binding", "restore",
+    )
 
 
 def bind(
@@ -1097,6 +1191,8 @@ def bind(
         binding.enabled = True
         binding.updated_at = now
 
+    # 0.54.46（P1-6）：绑定创建/变更事件（1s 窗口内自动合并）
+    record_change_event(session, node_id, power_dev, channel, "binding", "create")
     session.commit()
     return {
         "binding": _binding_dict(binding),
@@ -1133,6 +1229,8 @@ def unbind(session: Session, node_id: str, power_dev: str, channel: int) -> dict
     port = _disable_power_port(session, binding.device_id, binding.slot)
     brief = _binding_dict(binding)
     session.delete(binding)
+    # 0.54.46（P1-6）：解绑事件
+    record_change_event(session, node_id, power_dev, channel, "binding", "delete")
     session.commit()
     return {
         "binding": brief,
