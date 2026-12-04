@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 import socket as _socket
 
@@ -23,6 +24,36 @@ from app.models import Credential, Principal, WireLogNode, WireLogPortBinding
 from app.serial_tcp import SerialConfigError, parse_endpoint
 from app.utils import utcnow
 from app import web_auth
+
+logger = logging.getLogger(__name__)
+
+
+def _mark_shell_online_after_tcp(node_id: str, slot: int) -> None:
+    """TCP 连上后独立短事务自愈 shell_reachable（不影响 ws 主流程）。
+
+    失败静默（仅 warning）；不得复用 ws 生命周期内的 session。
+    """
+    s = SessionLocal()
+    try:
+        binding = (s.query(WireLogPortBinding)
+                   .filter_by(node_id=node_id, slot=int(slot)).one_or_none())
+        if binding is None:
+            return
+        binding.shell_reachable = True
+        binding.health_state = "online"
+        binding.last_checked_at = utcnow()
+        s.commit()
+    except Exception:  # noqa: BLE001 - 自愈不得打断 shell
+        logger.warning(
+            "shell_reachable self-heal failed node=%s slot=%s",
+            node_id, slot, exc_info=True,
+        )
+        try:
+            s.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        s.close()
 
 
 def _shell_write_access(session, node: WireLogNode) -> tuple[bool, str, str]:
@@ -405,6 +436,9 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
                                 f" com={com_name or '-'}）：{exc}")})
         await ws.close(code=1011)
         return
+
+    # 0.54.49：连上即自愈 shell_reachable（独立短事务，失败不影响 ws）
+    _mark_shell_online_after_tcp(node_id, int(slot))
 
     await send({"type": "status", "state": "tcp", "endpoint": endpoint,
                 "node": node_name, "slot": int(slot), "tty": tty, "baud": baud,

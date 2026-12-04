@@ -3,6 +3,19 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.49] - 2026-12-04
+
+### 串口就绪（shell_reachable）自愈 + 显示上次核验时间
+
+- **连上即自愈**：`node_port_shell` 在 `sock_connect` 成功后用独立短事务写回
+  `shell_reachable=True` / `health_state=online` / `last_checked_at=utcnow()`，
+  不动 `probe_json`；失败静默，不影响 ws。
+- **前端口径**：「串口接入」弹窗「串口就绪」列展示「可达 / 未核验」，
+  hover title 带「上次核验」本地时间；`device_bindings` / 节点详情 ports
+  补齐 `last_checked_at`。
+- **手动探测**：L0 且有回显时写 `health_state=probe_partial`，保留上次
+  `shell_reachable`，不再一刀切清零。
+
 ## [0.54.48] - 2026-12-04
 
 ### 电源绑定唯一化 + 能力卡片显示 channel

@@ -790,6 +790,8 @@ def get_node(session, node_id):
             "shell_ip": b.shell_ip, "bound_device_id": b.bound_device_id,
             "bound_device": _device_summary(session, b.bound_device_id),
             "health_state": b.health_state,
+            "last_checked_at": (b.last_checked_at.isoformat()
+                                if b.last_checked_at else None),
             "reach_ok": b.reach_ok, "reach_error": b.reach_error,
             "reach_checked_at": (b.reach_checked_at.isoformat()
                                  if b.reach_checked_at else None),
@@ -933,6 +935,8 @@ def device_bindings(session, device_id):
             "shell_reachable": b.shell_reachable,
             "shell_mac": b.shell_mac, "shell_ip": b.shell_ip,
             "health_state": b.health_state,
+            "last_checked_at": (b.last_checked_at.isoformat()
+                                if b.last_checked_at else None),
         })
     return out
 

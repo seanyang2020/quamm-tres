@@ -9840,10 +9840,11 @@ const legendRole = [
             </template>
           </el-table-column>
           <el-table-column prop="tty" label="tty" width="110" show-overflow-tooltip />
-          <el-table-column label="串口就绪" width="90">
+          <el-table-column label="串口就绪" width="100">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.shell_reachable ? 'success' : 'info'">
-                {{ row.shell_reachable ? '可达' : '不可达' }}
+              <el-tag size="small" :type="row.shell_reachable ? 'success' : 'info'"
+                      :title="(row.shell_reachable ? '可达' : '未核验') + ' · 上次核验 ' + (row.last_checked_at ? formatLocal(row.last_checked_at) : '—')">
+                {{ row.shell_reachable ? '可达' : '未核验' }}
               </el-tag>
             </template>
           </el-table-column>

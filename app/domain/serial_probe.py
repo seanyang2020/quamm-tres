@@ -116,7 +116,13 @@ def probe_binding(session: Session, node_id: str, slot: int, timeout: float = 3.
     }
     has_identity = any(identity.values())
     reachable = prompt_seen or bool(raw.strip())
-    level = "L3" if reachable and has_identity else ("L2" if reachable else "L0")
+    # L2 需看到 prompt；仅有回显无 prompt/指纹 → L0（可走 probe_partial）
+    if reachable and has_identity:
+        level = "L3"
+    elif prompt_seen:
+        level = "L2"
+    else:
+        level = "L0"
 
     if identity["mac"]:
         binding.shell_mac = identity["mac"]
@@ -125,6 +131,9 @@ def probe_binding(session: Session, node_id: str, slot: int, timeout: float = 3.
     if level in ("L2", "L3"):
         binding.shell_reachable = True
         binding.health_state = "probed"
+    elif raw.strip():
+        # 有回显但没拿到 prompt/指纹：保留上次成功的 shell_reachable
+        binding.health_state = "probe_partial"
     else:
         binding.shell_reachable = False
         binding.health_state = "no_response"
