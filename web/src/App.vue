@@ -3790,6 +3790,12 @@ const devicePageNodeName = computed(() => {
   return ''
 })
 
+/** 本机已有 enabled 绑定（唯一化后至多一条）——整块置灰可绑定列表 */
+const devicePowerActiveBinding = computed(() => {
+  const rows = (devicePowerBindings.value || []).filter((r) => r && r.enabled !== false)
+  return rows.length ? rows[0] : null
+})
+
 /** 可绑定通道：未绑本机（未绑优先，其次已绑他机） */
 const devicePowerCandidates = computed(() => {
   const id = devicePageId.value
@@ -4353,6 +4359,9 @@ async function doDevicePowerBind(row) {
     const code = (e && e.code) || ''
     if (code === 'POWERRES_NO_SLOT') {
       ElMessage.error('POWERRES_NO_SLOT: 该设备已达 16 个串口上限')
+    } else if (code === 'POWERRES_BIND_OCCUPIED' || (e && e.status === 409)) {
+      // 409 message 直接展示（含「已绑定 CHx，请先解绑」）
+      ElMessage.error((e && e.apiMessage) || String((e && e.message) || e))
     } else {
       const msg = String((e && e.message) || e)
       ElMessage.error(code ? (code + ': ' + msg) : msg)
@@ -6788,7 +6797,19 @@ const legendRole = [
                     }"
                   >
                     <div class="cap-card-head">
-                      <span class="cap-card-name">{{ it.label || it.name || it.id || '—' }}</span>
+                      <div
+                        v-if="it.kind === 'power' && (it.power_dev || capPowerMeta(it).power_dev)"
+                        class="cap-card-title"
+                      >
+                        <span class="cap-card-name">{{ it.power_dev || capPowerMeta(it).power_dev }}</span>
+                        <el-tag
+                          v-if="(it.channel != null ? it.channel : capPowerMeta(it).channel) != null"
+                          size="small"
+                          type="info"
+                          effect="plain"
+                        >CH{{ it.channel != null ? it.channel : capPowerMeta(it).channel }}</el-tag>
+                      </div>
+                      <span v-else class="cap-card-name">{{ it.label || it.name || it.id || '—' }}</span>
                       <div class="cap-card-tags">
                         <el-tag size="small" effect="plain">{{ capKindLabel(it.kind) }}</el-tag>
                         <el-tag size="small" :type="capStatusTagType(it)">{{ capStatusLabel(it) }}</el-tag>
@@ -7032,58 +7053,77 @@ const legendRole = [
 
                     <el-collapse v-if="devicePowerNodeId" v-model="devicePowerCandOpen" class="dev-power-cand">
                       <el-collapse-item title="可绑定通道" name="candidates">
-                        <el-table v-if="(devicePowerCandidates || []).length" :data="devicePowerCandidates" border size="small">
-                          <el-table-column prop="power_dev" label="电源设备" min-width="110" show-overflow-tooltip>
-                            <template #default="{ row }">{{ row.name || row.power_dev }}</template>
-                          </el-table-column>
-                          <el-table-column label="通道" width="70">
-                            <template #default="{ row }">CH{{ row.channel }}</template>
-                          </el-table-column>
-                          <el-table-column label="端点" min-width="140" show-overflow-tooltip>
-                            <template #default="{ row }"><span class="kv-mono">{{ row.endpoint || '—' }}</span></template>
-                          </el-table-column>
-                          <el-table-column label="位置" min-width="120" show-overflow-tooltip>
-                            <template #default="{ row }">{{ prLocationText(row) }}</template>
-                          </el-table-column>
-                          <el-table-column label="来源" min-width="130" show-overflow-tooltip>
-                            <template #default="{ row }">{{ prSourceText(row) || '—' }}</template>
-                          </el-table-column>
-                          <el-table-column label="当前状态" width="90">
-                            <template #default="{ row }">{{ row.state || '—' }}</template>
-                          </el-table-column>
-                          <el-table-column label="绑定情况" min-width="140">
-                            <template #default="{ row }">
-                              <el-tag v-if="prBoundDeviceId(row)" size="small" type="warning">
-                                已绑 {{ prDeviceName(prBoundDeviceId(row)) || prBoundDeviceId(row) }}
-                              </el-tag>
-                              <span v-else class="comres-muted">未绑定</span>
-                            </template>
-                          </el-table-column>
-                          <el-table-column label="操作" width="100" fixed="right">
-                            <template #default="{ row }">
-                              <el-tooltip
-                                v-if="!(row.endpoint && String(row.endpoint).trim())"
-                                content="该通道端点缺失，请在 PowerRes 卡片补登记"
-                                placement="top"
-                              >
-                                <span>
-                                  <el-button size="small" type="primary" disabled>绑定</el-button>
-                                </span>
-                              </el-tooltip>
-                              <el-button
-                                v-else
-                                size="small"
-                                type="primary"
-                                :loading="devicePowerBindBusy === devicePowerCandRowKey(row)"
-                                :disabled="!!devicePowerBindBusy || !devicePowerNodeId"
-                                @click="doDevicePowerBind(row)"
-                              >绑定</el-button>
-                            </template>
-                          </el-table-column>
-                        </el-table>
-                        <p v-else class="comres-muted" style="font-size:12px;margin:4px 0">
-                          该节点暂无可绑定通道（均已绑本机，或尚无登记）。
-                        </p>
+                        <el-alert
+                          v-if="devicePowerActiveBinding"
+                          :title="'已绑定 CH' + devicePowerActiveBinding.channel + '，需先解绑'"
+                          type="info"
+                          show-icon
+                          :closable="false"
+                          style="margin-bottom:8px"
+                        />
+                        <div :class="{ 'dev-power-cand--blocked': !!devicePowerActiveBinding }">
+                          <el-table v-if="(devicePowerCandidates || []).length" :data="devicePowerCandidates" border size="small">
+                            <el-table-column prop="power_dev" label="电源设备" min-width="110" show-overflow-tooltip>
+                              <template #default="{ row }">{{ row.name || row.power_dev }}</template>
+                            </el-table-column>
+                            <el-table-column label="通道" width="70">
+                              <template #default="{ row }">CH{{ row.channel }}</template>
+                            </el-table-column>
+                            <el-table-column label="端点" min-width="140" show-overflow-tooltip>
+                              <template #default="{ row }"><span class="kv-mono">{{ row.endpoint || '—' }}</span></template>
+                            </el-table-column>
+                            <el-table-column label="位置" min-width="120" show-overflow-tooltip>
+                              <template #default="{ row }">{{ prLocationText(row) }}</template>
+                            </el-table-column>
+                            <el-table-column label="来源" min-width="130" show-overflow-tooltip>
+                              <template #default="{ row }">{{ prSourceText(row) || '—' }}</template>
+                            </el-table-column>
+                            <el-table-column label="当前状态" width="90">
+                              <template #default="{ row }">{{ row.state || '—' }}</template>
+                            </el-table-column>
+                            <el-table-column label="绑定情况" min-width="140">
+                              <template #default="{ row }">
+                                <el-tag v-if="prBoundDeviceId(row)" size="small" type="warning">
+                                  已绑 {{ prDeviceName(prBoundDeviceId(row)) || prBoundDeviceId(row) }}
+                                </el-tag>
+                                <span v-else class="comres-muted">未绑定</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="操作" width="100" fixed="right">
+                              <template #default="{ row }">
+                                <el-tooltip
+                                  v-if="devicePowerActiveBinding"
+                                  :content="'已绑定 CH' + devicePowerActiveBinding.channel + '，需先解绑'"
+                                  placement="top"
+                                >
+                                  <span>
+                                    <el-button size="small" type="primary" disabled>绑定</el-button>
+                                  </span>
+                                </el-tooltip>
+                                <el-tooltip
+                                  v-else-if="!(row.endpoint && String(row.endpoint).trim())"
+                                  content="该通道端点缺失，请在 PowerRes 卡片补登记"
+                                  placement="top"
+                                >
+                                  <span>
+                                    <el-button size="small" type="primary" disabled>绑定</el-button>
+                                  </span>
+                                </el-tooltip>
+                                <el-button
+                                  v-else
+                                  size="small"
+                                  type="primary"
+                                  :loading="devicePowerBindBusy === devicePowerCandRowKey(row)"
+                                  :disabled="!!devicePowerBindBusy || !devicePowerNodeId"
+                                  @click="doDevicePowerBind(row)"
+                                >绑定</el-button>
+                              </template>
+                            </el-table-column>
+                          </el-table>
+                          <p v-else class="comres-muted" style="font-size:12px;margin:4px 0">
+                            该节点暂无可绑定通道（均已绑本机，或尚无登记）。
+                          </p>
+                        </div>
                       </el-collapse-item>
                     </el-collapse>
                   </template>
@@ -10249,13 +10289,22 @@ const legendRole = [
 .cap-card--dim { opacity: 0.65; }
 .cap-card--lease-blocked { pointer-events: none; }
 .cap-card-head {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: flex-start; justify-content: space-between;
   gap: 8px; margin-bottom: 8px; min-width: 0;
+}
+.cap-card-title {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  min-width: 0; flex: 1;
 }
 .cap-card-tags { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .cap-card-name {
   font-weight: 600; font-size: 13px;
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 100%;
+}
+.dev-power-cand--blocked {
+  opacity: 0.55;
+  pointer-events: none;
 }
 .cap-card-row {
   display: flex; align-items: center; gap: 8px;

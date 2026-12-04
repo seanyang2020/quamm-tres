@@ -1137,6 +1137,37 @@ def bind(
     label_s = (str(label).strip() if label else "") or f"{power_dev} CH{channel}"
     com_s = (str(com).strip() if com else None) or None
 
+    # 0.54.48：同一 device 同时仅允许一条 enabled binding。
+    # 排除本次 bind 的 (node_id, power_dev, channel) 本身，避免幂等换绑误报；
+    # 换绑到另一台设备时，若目标已被其它通道占用 → 仍 409。
+    occupied = (
+        session.query(PowerResBinding)
+        .filter(
+            PowerResBinding.device_id == device_id,
+            PowerResBinding.enabled.is_(True),
+            ~(
+                (PowerResBinding.node_id == node_id)
+                & (PowerResBinding.power_dev == power_dev)
+                & (PowerResBinding.channel == channel)
+            ),
+        )
+        .first()
+    )
+    if occupied is not None:
+        raise DomainError(
+            "POWERRES_BIND_OCCUPIED",
+            f"该设备已绑定 {occupied.power_dev} CH{occupied.channel}，请先解绑",
+            {
+                "existing": {
+                    "node_id": occupied.node_id,
+                    "power_dev": occupied.power_dev,
+                    "channel": occupied.channel,
+                    "slot": occupied.slot,
+                    "device_id": occupied.device_id,
+                },
+            },
+        )
+
     existing = (
         session.query(PowerResBinding)
         .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)

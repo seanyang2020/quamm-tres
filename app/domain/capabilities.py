@@ -630,8 +630,18 @@ def _build_power_or_mode_item(
     shared_peers: dict[str, list[dict]],
     powerres_binding: PowerResBinding | None = None,
 ) -> dict:
+    # cap_id 以 slot 为键：换 device 导致 slot 重分配时 key 会变（评审边界 5），
+    # 不另做稳定化；action 路由仍按当前 id。
     cap_id = f"{kind}:slot{port.slot}"
-    label = port.label or f"{kind} slot {port.slot}"
+    # 与 _powerres_binding_view 同源：顶层透出 channel/power_dev 便于卡片展示
+    channel: int | None = None
+    power_dev: str | None = None
+    if powerres_binding is not None:
+        channel = int(powerres_binding.channel)
+        power_dev = str(powerres_binding.power_dev or "")
+        label = f"{power_dev} CH{channel}"
+    else:
+        label = port.label or f"{kind} slot {port.slot}"
     reasons: list[str] = []
     status = STATUS_AVAILABLE
 
@@ -716,6 +726,8 @@ def _build_power_or_mode_item(
         "kind": kind,
         "provider": "serial",
         "label": label,
+        "channel": channel,
+        "power_dev": power_dev,
         "status": status,
         "status_reasons": reasons,
         "transport": _transport_from(port, binding),

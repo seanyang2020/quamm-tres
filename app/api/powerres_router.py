@@ -38,6 +38,7 @@ def _domain_http(fn, *args, **kwargs):
             or "UNREGISTERED" in code
             or "OFFLINE" in code
             or "DEVICE_MISSING" in code
+            or "OCCUPIED" in code
         ):
             status = 409
         else:

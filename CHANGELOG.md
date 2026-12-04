@@ -3,6 +3,25 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.48] - 2026-12-04
+
+### 电源绑定唯一化 + 能力卡片显示 channel
+
+- **绑定唯一（B1）**：`bind` 写库前校验同一 `device_id` 仅允许一条
+  `enabled` binding（排除本次 `(node,power_dev,channel)`）；冲突抛
+  `POWERRES_BIND_OCCUPIED` → HTTP 409。幂等同通道再绑不误报；换绑到
+  已被占用的目标设备同样 409。
+- **部分唯一索引**：`enabled=true` 时 `(device_id)` 唯一；迁移先收敛存量
+  再建索引，建失败 WARN 降级为仅应用层校验。
+- **存量收敛（B2）**：同 device 多条 enabled binding 保留 `slot` 最小一条，
+  其余 `enabled=False` + 禁用对应 power 口；单事务写 `binding/dedupe`
+  事件；不删行、不清理 loser `SerialAction`。
+- **label 刷新**：迁移把 enabled power 口 label 统一为 `{power_dev} CH{n}`。
+- **能力项透出（B3）**：`_build_power_or_mode_item` 顶层新增 `channel` /
+  `power_dev`，`label` 改为 `{power_dev} CH{n}`；`cap_id` 仍按 slot。
+- **前端**：能力卡片标题两行（`power_dev` + `CH` badge）；已绑设备时
+  「可绑定通道」整块置灰并提示先解绑；409 message 直接展示。
+
 ## [0.54.47] - 2026-12-04
 
 ### 「COMRes 设置」改名上提为「CtrlRes 设置」顶级页签
