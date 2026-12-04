@@ -3,6 +3,19 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [0.54.47] - 2026-12-04
+
+### 「COMRes 设置」改名上提为「CtrlRes 设置」顶级页签
+
+- CtrlRes 卡片 tabs 新增第三张 `CtrlRes 设置`（`?card=settings`）；原 COMRes
+  子页签 `settings` 整块上提，COMRes 收缩为「节点视图 / 资源池视图」两页签。
+- 页面内容按语义重组为三组（行为不变）：组织与授权（自动批准 + 待审批入口）、
+  数据维护（清理无效资源）、客户端（版本策略 + 客户端下载）。
+- 深链兼容：`#/ctrlres?card=settings` 直达；旧链接
+  `#/ctrlres?card=comres&tab=settings`、`#/ctrlres?tab=settings`
+  自动归一到 `?card=settings`。
+- PowerRes 自身「设置」子页签不受影响；后端接口无改动。
+
 ## [0.54.46] - 2026-12-04
 
 ### PowerRes 租约/绑定事件入 change_log + 增量消费前端（按评审修订稿）

@@ -62,9 +62,9 @@ const listPowerCapsCache = reactive({})   // device_id → { items, loading, err
 const listPowerHoldMs = ref(3000)
 const settingsTab = ref('system')
 const schedulingTab = ref('leases')
-/** CtrlRes 卡片：comres | powerres；默认 COMRes */
+/** CtrlRes 卡片：comres | powerres | settings；默认 COMRes */
 const ctrlresCard = ref('comres')
-/** COMRes 子页签：nodes | pool | settings；默认节点视图 */
+/** COMRes 子页签：nodes | pool；默认节点视图（设置已上提为 CtrlRes 顶级页签） */
 const comresTab = ref('nodes')
 // 0.54.30 起默认隐藏「设备资源包」子页签；接口 /api/comres/bundles 与页面代码
 // 均保留，把开关改回 true 即可恢复。
@@ -73,7 +73,6 @@ const COMRES_TABS = [
   { key: 'nodes', label: '节点视图' },
   { key: 'pool', label: '资源池视图' },
   ...(SHOW_COMRES_BUNDLES ? [{ key: 'bundles', label: '设备资源包' }] : []),
-  { key: 'settings', label: '设置' },
 ]
 
 // ---- 认证状态 ----
@@ -1460,14 +1459,15 @@ async function triggerPatrolNow() {
 }
 function syncCtrlresHash() {
   if (active.value !== 'ctrlres') return
-  const want = ctrlresCard.value === 'powerres' ? '#/ctrlres?card=powerres' : '#/ctrlres'
+  const want = ctrlresCard.value === 'powerres' ? '#/ctrlres?card=powerres'
+    : ctrlresCard.value === 'settings' ? '#/ctrlres?card=settings' : '#/ctrlres'
   if (String(window.location.hash || '') !== want) {
     history.replaceState(null, '', window.location.pathname + window.location.search + want)
   }
 }
 
 function loadComresForCurrentTab() {
-  if (comresTab.value === 'settings') {
+  if (ctrlresCard.value === 'settings') {
     loadPackages()
     loadComresAuthSummary()
     loadVersionPolicy()
@@ -1488,10 +1488,11 @@ function enterComRes() {
 }
 
 function onCtrlresCardChange(name) {
-  const card = name === 'powerres' ? 'powerres' : 'comres'
+  const card = name === 'powerres' ? 'powerres' : name === 'settings' ? 'settings' : 'comres'
   ctrlresCard.value = card
   syncCtrlresHash()
   if (card === 'powerres') enterPowerRes()
+  else if (card === 'settings') loadComresForCurrentTab()
   else enterComRes()
 }
 
@@ -1536,7 +1537,14 @@ function resolveLegacyRoute() {
     if (hashPath === 'wirelog' || hashPath === 'powerres' || hashPath === 'ctrlres') {
       let card = 'comres'
       if (hashPath === 'powerres') card = 'powerres'
-      else if (hashPath === 'ctrlres' && qs.get('card') === 'powerres') card = 'powerres'
+      else {
+        // 0.54.47：设置上提为 CtrlRes 顶级页签。card=settings 直达；
+        // 旧链接 ?card=comres&tab=settings / ?tab=settings 一律归一到 card=settings。
+        const qc = String(qs.get('card') || '').toLowerCase()
+        const qt = String(qs.get('tab') || '').toLowerCase()
+        if (qc === 'powerres') card = 'powerres'
+        else if (qc === 'settings' || qt === 'settings') card = 'settings'
+      }
       ctrlresCard.value = card
       devicePageId.value = ''
       if (active.value !== 'ctrlres') {
@@ -2444,9 +2452,6 @@ function switchComresTab(key) {
     loadComresResources()
   } else if (key === 'bundles') {
     loadComresBundles()
-  } else if (key === 'settings') {
-    loadPackages()
-    loadComresAuthSummary()
   }
 }
 
@@ -5638,6 +5643,7 @@ function switchPage(key) {
   else if (key === 'ctrlres') {
     syncCtrlresHash()
     if (ctrlresCard.value === 'powerres') enterPowerRes()
+    else if (ctrlresCard.value === 'settings') loadComresForCurrentTab()
     else enterComRes()
   }
   else if (key === 'settings') {
@@ -8014,160 +8020,6 @@ const legendRole = [
           </p>
         </el-card>
 
-        <!-- COMRes 设置：自动批准 / 清理 / 客户端下载 -->
-        <div v-else-if="comresTab === 'settings'">
-          <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
-            <template #header><span>COMRes 设置</span></template>
-            <div class="comres-settings-row">
-              <div>
-                <div style="font-weight:600;margin-bottom:4px">自动批准</div>
-                <div class="comres-muted" style="font-size:12px">关闭后客户端申请进入待审，需人工批准（授权抽屉同步）</div>
-              </div>
-              <el-switch :model-value="comresAutoApprove" @change="toggleComresAutoApprove" />
-            </div>
-            <div class="comres-settings-row" style="margin-top:16px;border-top:1px solid #ebeef5;padding-top:16px">
-              <div>
-                <div style="font-weight:600;margin-bottom:4px">清理无效资源</div>
-                <div class="comres-muted" style="font-size:12px">审计重复/失效资源后可执行清理（与资源池视图按钮相同）</div>
-              </div>
-              <el-button size="small" type="warning" plain :loading="comresPruneBusy"
-                         @click="runComresPrune">清理无效资源</el-button>
-            </div>
-          </el-card>
-
-          <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
-            <template #header>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <span>客户端版本策略</span>
-                <el-button size="small" :loading="versionPolicyLoading" @click="loadVersionPolicy">刷新</el-button>
-              </div>
-            </template>
-            <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px"
-                      title="低于 min_version 的 deskserialhub 客户端会收到升级提示（不阻断注册/共享）；节点级与平台级覆盖需通过接口配置" />
-            <template v-if="me.role === 'admin'">
-              <div class="pkg-upload-grid" style="margin-bottom:12px">
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">min_version</div>
-                  <el-input v-model="versionPolicyForm.min_version" size="small" placeholder="0.4.51" />
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">enforce（强制提示）</div>
-                  <el-switch v-model="versionPolicyForm.enforce" />
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">渠道</div>
-                  <el-select v-model="versionPolicyForm.channel" size="small" style="width:100%">
-                    <el-option label="prod" value="prod" />
-                    <el-option label="beta" value="beta" />
-                  </el-select>
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">备注 message</div>
-                  <el-input v-model="versionPolicyForm.message" size="small" placeholder="可选" />
-                </div>
-              </div>
-              <div style="display:flex;gap:8px">
-                <el-button size="small" type="primary" plain :loading="versionPolicyBusy" @click="saveVersionPolicy">保存</el-button>
-                <el-button size="small" type="danger" plain :loading="versionPolicyBusy" @click="clearVersionPolicy">清空（不限制）</el-button>
-              </div>
-            </template>
-            <el-alert v-else type="info" :closable="false" show-icon title="仅管理员可修改版本策略" />
-          </el-card>
-
-          <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
-            <template #header>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <span>客户端下载</span>
-                <el-button size="small" :loading="packagesLoading" @click="loadPackages">刷新</el-button>
-              </div>
-            </template>
-            <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px"
-                      title="下载 standalone（ELSB）安装包；解压后双击 start_gui.pyw 或 start.cmd 启动，配置 TRES 地址与 token 即可自助注册" />
-            <el-alert v-if="packagesError" type="error" :closable="false" show-icon
-                      :title="'列表：' + packagesError" style="margin-bottom:10px" />
-
-            <div v-if="me.role === 'admin'" class="pkg-upload-box" style="margin-bottom:16px">
-              <div style="font-weight:600;margin-bottom:10px">上传安装包（仅管理员）</div>
-              <div class="pkg-upload-grid">
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">文件（zip / exe / msi）</div>
-                  <el-upload :auto-upload="false" :show-file-list="true" :limit="1"
-                             accept=".zip,.exe,.msi"
-                             :on-change="onPackageFileChange"
-                             :on-remove="() => { packageForm.file = null }">
-                    <el-button size="small">选择文件</el-button>
-                  </el-upload>
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">名称</div>
-                  <el-input v-model="packageForm.name" size="small" />
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">版本</div>
-                  <el-input v-model="packageForm.version" size="small" placeholder="0.40.0" />
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">平台</div>
-                  <el-select v-model="packageForm.platform" size="small" style="width:100%">
-                    <el-option label="Windows" value="Windows" />
-                    <el-option label="Linux" value="Linux" />
-                  </el-select>
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">渠道</div>
-                  <el-select v-model="packageForm.channel" size="small" style="width:100%">
-                    <el-option label="prod" value="prod" />
-                    <el-option label="beta" value="beta" />
-                  </el-select>
-                </div>
-                <div>
-                  <div class="comres-muted" style="font-size:12px;margin-bottom:4px">说明</div>
-                  <el-input v-model="packageForm.notes" size="small" placeholder="可选" />
-                </div>
-                <div class="pkg-upload-action">
-                  <el-button size="small" type="primary" plain :loading="packageUploadBusy" @click="uploadPackage">上传</el-button>
-                </div>
-              </div>
-            </div>
-
-            <el-table :data="packages" border size="small" stripe v-loading="packagesLoading">
-              <el-table-column prop="name" label="名称" min-width="100" />
-              <el-table-column prop="version" label="版本" width="100" />
-              <el-table-column prop="platform" label="平台" width="100" />
-              <el-table-column label="渠道" width="90">
-                <template #default="{ row }">
-                  <el-tag size="small" :type="row.channel === 'prod' ? 'success' : 'warning'">{{ row.channel }}</el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column label="大小" width="100">
-                <template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template>
-              </el-table-column>
-              <el-table-column label="sha256" min-width="140">
-                <template #default="{ row }">
-                  <el-tooltip :content="row.sha256" placement="top">
-                    <el-button link type="primary" size="small" @click="copySha256(row)">{{ sha12(row.sha256) }}…</el-button>
-                  </el-tooltip>
-                </template>
-              </el-table-column>
-              <el-table-column prop="uploaded_by" label="上传人" min-width="140" show-overflow-tooltip />
-              <el-table-column label="时间" min-width="170">
-                <template #default="{ row }">{{ formatLocal(row.uploaded_at) }}</template>
-              </el-table-column>
-              <el-table-column prop="download_count" label="下载次数" width="90" />
-              <el-table-column label="操作" width="160" fixed="right">
-                <template #default="{ row }">
-                  <el-button size="small" type="primary" plain tag="a"
-                             :href="packageDownloadHref(row)">下载</el-button>
-                  <el-button v-if="me.role === 'admin'" size="small" type="danger" plain
-                             @click="deletePackage(row)">删除</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
-            <el-empty v-if="!packages.length && !packagesLoading && !packagesError"
-                      description="还没有安装包，管理员可在上方上传" />
-          </el-card>
-        </div>
-
         <el-drawer v-model="fpDrawer" :title="fpDrawerTitle" size="660px" direction="rtl">
           <div v-loading="fpDrawerLoading">
             <template v-if="fpDrawerData && fpDrawerData.fingerprint">
@@ -8942,6 +8794,185 @@ const legendRole = [
             <el-button size="small" @click="closePrRebootDlg">关闭</el-button>
           </template>
         </el-dialog>
+          </el-tab-pane>
+          <el-tab-pane label="CtrlRes 设置" name="settings">
+        <!-- CtrlRes 设置：组织与授权 / 数据维护 / 客户端（0.54.47 由 COMRes 子页签上提） -->
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:12px;flex-wrap:wrap">
+          <h2 style="margin:0">CtrlRes 设置</h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <el-tag
+              size="small"
+              :type="comresAuthPendingCount > 0 ? 'warning' : 'info'"
+              style="cursor:pointer"
+              @click="openComresAuthDrawer"
+            >待审批 {{ comresAuthPendingCount }} 条</el-tag>
+            <span v-if="comresAuthLastApprovedAt" class="comres-muted" style="font-size:12px">
+              上次批准 {{ formatLocal(comresAuthLastApprovedAt) }}
+            </span>
+            <el-button size="small" type="primary" plain @click="openComresAuthDrawer">授权</el-button>
+          </div>
+        </div>
+  <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
+    <template #header><span>组织与授权</span></template>
+    <div class="comres-settings-row">
+      <div>
+        <div style="font-weight:600;margin-bottom:4px">自动批准</div>
+        <div class="comres-muted" style="font-size:12px">关闭后客户端申请进入待审，需人工批准（授权抽屉同步）</div>
+      </div>
+      <el-switch :model-value="comresAutoApprove" @change="toggleComresAutoApprove" />
+    </div>
+    <div class="comres-settings-row" style="margin-top:16px;border-top:1px solid #ebeef5;padding-top:16px">
+      <div>
+        <div style="font-weight:600;margin-bottom:4px">待审批入口</div>
+        <div class="comres-muted" style="font-size:12px">查看待审批的授权申请并批准 / 拒绝（与 COMRes 头部「授权」按钮相同）</div>
+      </div>
+      <el-button size="small" type="primary" plain @click="openComresAuthDrawer">打开授权审批</el-button>
+    </div>
+  </el-card>
+
+  <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
+    <template #header><span>数据维护</span></template>
+    <div class="comres-settings-row">
+      <div>
+        <div style="font-weight:600;margin-bottom:4px">清理无效资源</div>
+        <div class="comres-muted" style="font-size:12px">审计重复/失效资源后可执行清理（与资源池视图按钮相同）</div>
+      </div>
+      <el-button size="small" type="warning" plain :loading="comresPruneBusy"
+                 @click="runComresPrune">清理无效资源</el-button>
+    </div>
+  </el-card>
+
+  <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
+    <template #header>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>客户端 · 版本策略</span>
+        <el-button size="small" :loading="versionPolicyLoading" @click="loadVersionPolicy">刷新</el-button>
+      </div>
+    </template>
+    <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px"
+              title="低于 min_version 的 deskserialhub 客户端会收到升级提示（不阻断注册/共享）；节点级与平台级覆盖需通过接口配置" />
+    <template v-if="me.role === 'admin'">
+      <div class="pkg-upload-grid" style="margin-bottom:12px">
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">min_version</div>
+          <el-input v-model="versionPolicyForm.min_version" size="small" placeholder="0.4.51" />
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">enforce（强制提示）</div>
+          <el-switch v-model="versionPolicyForm.enforce" />
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">渠道</div>
+          <el-select v-model="versionPolicyForm.channel" size="small" style="width:100%">
+            <el-option label="prod" value="prod" />
+            <el-option label="beta" value="beta" />
+          </el-select>
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">备注 message</div>
+          <el-input v-model="versionPolicyForm.message" size="small" placeholder="可选" />
+        </div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <el-button size="small" type="primary" plain :loading="versionPolicyBusy" @click="saveVersionPolicy">保存</el-button>
+        <el-button size="small" type="danger" plain :loading="versionPolicyBusy" @click="clearVersionPolicy">清空（不限制）</el-button>
+      </div>
+    </template>
+    <el-alert v-else type="info" :closable="false" show-icon title="仅管理员可修改版本策略" />
+  </el-card>
+
+  <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
+    <template #header>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>客户端 · 下载</span>
+        <el-button size="small" :loading="packagesLoading" @click="loadPackages">刷新</el-button>
+      </div>
+    </template>
+    <el-alert type="info" :closable="false" show-icon style="margin-bottom:12px"
+              title="下载 standalone（ELSB）安装包；解压后双击 start_gui.pyw 或 start.cmd 启动，配置 TRES 地址与 token 即可自助注册" />
+    <el-alert v-if="packagesError" type="error" :closable="false" show-icon
+              :title="'列表：' + packagesError" style="margin-bottom:10px" />
+
+    <div v-if="me.role === 'admin'" class="pkg-upload-box" style="margin-bottom:16px">
+      <div style="font-weight:600;margin-bottom:10px">上传安装包（仅管理员）</div>
+      <div class="pkg-upload-grid">
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">文件（zip / exe / msi）</div>
+          <el-upload :auto-upload="false" :show-file-list="true" :limit="1"
+                     accept=".zip,.exe,.msi"
+                     :on-change="onPackageFileChange"
+                     :on-remove="() => { packageForm.file = null }">
+            <el-button size="small">选择文件</el-button>
+          </el-upload>
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">名称</div>
+          <el-input v-model="packageForm.name" size="small" />
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">版本</div>
+          <el-input v-model="packageForm.version" size="small" placeholder="0.40.0" />
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">平台</div>
+          <el-select v-model="packageForm.platform" size="small" style="width:100%">
+            <el-option label="Windows" value="Windows" />
+            <el-option label="Linux" value="Linux" />
+          </el-select>
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">渠道</div>
+          <el-select v-model="packageForm.channel" size="small" style="width:100%">
+            <el-option label="prod" value="prod" />
+            <el-option label="beta" value="beta" />
+          </el-select>
+        </div>
+        <div>
+          <div class="comres-muted" style="font-size:12px;margin-bottom:4px">说明</div>
+          <el-input v-model="packageForm.notes" size="small" placeholder="可选" />
+        </div>
+        <div class="pkg-upload-action">
+          <el-button size="small" type="primary" plain :loading="packageUploadBusy" @click="uploadPackage">上传</el-button>
+        </div>
+      </div>
+    </div>
+
+    <el-table :data="packages" border size="small" stripe v-loading="packagesLoading">
+      <el-table-column prop="name" label="名称" min-width="100" />
+      <el-table-column prop="version" label="版本" width="100" />
+      <el-table-column prop="platform" label="平台" width="100" />
+      <el-table-column label="渠道" width="90">
+        <template #default="{ row }">
+          <el-tag size="small" :type="row.channel === 'prod' ? 'success' : 'warning'">{{ row.channel }}</el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="大小" width="100">
+        <template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template>
+      </el-table-column>
+      <el-table-column label="sha256" min-width="140">
+        <template #default="{ row }">
+          <el-tooltip :content="row.sha256" placement="top">
+            <el-button link type="primary" size="small" @click="copySha256(row)">{{ sha12(row.sha256) }}…</el-button>
+          </el-tooltip>
+        </template>
+      </el-table-column>
+      <el-table-column prop="uploaded_by" label="上传人" min-width="140" show-overflow-tooltip />
+      <el-table-column label="时间" min-width="170">
+        <template #default="{ row }">{{ formatLocal(row.uploaded_at) }}</template>
+      </el-table-column>
+      <el-table-column prop="download_count" label="下载次数" width="90" />
+      <el-table-column label="操作" width="160" fixed="right">
+        <template #default="{ row }">
+          <el-button size="small" type="primary" plain tag="a"
+                     :href="packageDownloadHref(row)">下载</el-button>
+          <el-button v-if="me.role === 'admin'" size="small" type="danger" plain
+                     @click="deletePackage(row)">删除</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-empty v-if="!packages.length && !packagesLoading && !packagesError"
+              description="还没有安装包，管理员可在上方上传" />
+  </el-card>
           </el-tab-pane>
         </el-tabs>
       </div>
