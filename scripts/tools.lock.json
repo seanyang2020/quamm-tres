@@ -1,16 +1,18 @@
 {
   "schema": "tres-tools-lock/1",
   "description": "TRES 依赖的外部可执行工具版本基线。check-tools.py 按此校验部署机；工具升级后必须同步更新本文件。",
-  "updated": "2026-11-13",
+  "updated": "2026-12-07",
   "verified_on": {
     "host": "172.16.1.201 (正式实例)",
-    "note": "2026-11-13 实测：dbxostest.py 与本地一致；xosadb2update 由 1.0.2 升至 1.0.50；adbscan 不需要"
+    "note": "2026-12-07 实测：xosadb2update 由 1.0.50 升至 1.0.52（#9053 bootcmd 按分区容量满读）；dbxostest.py 与 adbscan 不变"
   },
   "tools": [
     {
       "name": "dbxostest.py",
       "role": "res_flash 异步刷机：下载 tar.gz → 解压 → 定位 script.ini → 裸名调用 xosadb2update",
-      "paths": ["~/bin/dbxostest.py"],
+      "paths": [
+        "~/bin/dbxostest.py"
+      ],
       "which": "dbxostest.py",
       "version": "v1.00",
       "version_cmd": "{path} --version",
@@ -23,12 +25,14 @@
     {
       "name": "xosadb2update",
       "role": "res_db_upgrade 端到端 DB 升级，以及 dbxostest 内部实际刷写",
-      "paths": ["/usr/local/bin/xosadb2update"],
+      "paths": [
+        "/usr/local/bin/xosadb2update"
+      ],
       "which": "xosadb2update",
-      "version": "1.0.50",
+      "version": "1.0.52",
       "version_cmd": "{path} --version",
-      "md5": "2c8e358d612340202369c2f8f5aea668",
-      "size": 9374384,
+      "md5": "cc56ff63965363bd8de07fd5b3ee3fc4",
+      "size": 9386672,
       "critical": true,
       "source_repo": "~/github_gitee/linux-adb-update/prebuilt/xosadb2update",
       "note": "全局唯一副本，装 /usr/local/bin（root 755），worker 与登录 PATH 均覆盖；不要再往 ~/bin 或 /usr/local/sbin 放。部署流程见 linux-adb-update/doc/BUILD_AND_DEPLOY.md"
@@ -36,7 +40,10 @@
     {
       "name": "adb",
       "role": "设备探测、刷机、截图通信",
-      "paths": ["~/bin/adb", "/usr/bin/adb"],
+      "paths": [
+        "~/bin/adb",
+        "/usr/bin/adb"
+      ],
       "which": "adb",
       "version": "",
       "version_cmd": "{path} version",
@@ -46,7 +53,9 @@
     {
       "name": "adbscan",
       "role": "可选，仅作语义对齐；TRES 已用标准库复现敲门与扫描",
-      "paths": ["/usr/local/sbin/adbscan"],
+      "paths": [
+        "/usr/local/sbin/adbscan"
+      ],
       "version": "1.00",
       "version_cmd": "{path} -v",
       "critical": false,
@@ -55,7 +64,9 @@
     {
       "name": "python3",
       "role": "settings.python_bin 默认值，用于执行 dbxostest.py",
-      "paths": ["/usr/bin/python3"],
+      "paths": [
+        "/usr/bin/python3"
+      ],
       "which": "python3",
       "version": "",
       "version_cmd": "{path} --version",
