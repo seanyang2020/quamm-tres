@@ -2662,7 +2662,7 @@ def post_adb_exec(
     identity: web_auth.WebIdentity = Depends(web_auth.require_login),
     session: Session = Depends(get_session),
 ):
-    """人工调试：adb connect + adb shell <command>（破坏性命令需 confirm=true）。"""
+    """人工调试：adb connect + exec-out/shell（破坏性命令需 confirm=true）。"""
     from app.domain import adb_exec as adb_exec_svc
 
     command = str(payload.get("command") or "")
@@ -2676,6 +2676,7 @@ def post_adb_exec(
             command=command,
             timeout_ms=payload.get("timeout_ms"),
             confirm=bool(payload.get("confirm")),
+            keep_ansi=bool(payload.get("keep_ansi")),
             by=f"web:{identity.email}",
             email=identity.email,
             is_admin=(identity.role == "admin"),

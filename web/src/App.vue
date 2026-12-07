@@ -11,6 +11,7 @@ import {
   aggregateDevices as prAggregateDevices,
   filterDeviceOverview as prFilterDeviceOverview,
 } from './powerresDevices.js'
+import { appBase, appUrl } from './appBase.js'
 
 const pages = [
   { key: 'devices', label: '设备中心' },
@@ -49,14 +50,36 @@ const deviceHoldMs = ref(3000)
 /** PT10a：ADB 卡内调试区（切设备清空） */
 const adbPanelOpen = ref(false)
 const adbCmd = ref('')
-const adbOut = ref(null) // { result, rc, stdout, stderr, duration_ms, truncated }
+const adbOut = ref(null) // { result, rc, stdout, stderr, duration_ms, truncated, stripped, stdout_raw? }
 const adbBusy = ref(false)
 const adbErr = ref('')
+const adbKeepAnsi = ref(false)
+const adbHistory = ref([])
+const adbHistIdx = ref(-1)
+const ADB_HIST_KEY = 'tres.adb.cmd.history'
 const ADB_QUICK_CMDS = [
   { label: 'id', cmd: 'id' },
   { label: 'model', cmd: 'getprop ro.product.model' },
   { label: 'battery', cmd: 'dumpsys battery' },
 ]
+function loadAdbHistory() {
+  try {
+    const raw = localStorage.getItem(ADB_HIST_KEY)
+    const arr = raw ? JSON.parse(raw) : []
+    adbHistory.value = Array.isArray(arr) ? arr.map(String).filter(Boolean).slice(0, 50) : []
+  } catch (e) {
+    adbHistory.value = []
+  }
+}
+function pushAdbHistory(cmd) {
+  const c = String(cmd || '').trim()
+  if (!c) return
+  const next = [c, ...adbHistory.value.filter((x) => x !== c)].slice(0, 50)
+  adbHistory.value = next
+  adbHistIdx.value = -1
+  try { localStorage.setItem(ADB_HIST_KEY, JSON.stringify(next)) } catch (e) { /* ignore */ }
+}
+loadAdbHistory()
 /** PT6a：设备中心列表「电源」popover 缓存（按设备只拉一次 capabilities） */
 const listPowerCapsCache = reactive({})   // device_id → { items, loading, error, loaded }
 const listPowerHoldMs = ref(3000)
@@ -1035,12 +1058,10 @@ async function probeDbFeatures(targetRow) {
   }
 }
 
-const API_BASE = (import.meta.env.BASE_URL || '/').replace(/\/$/, '')
-// 把相对 BASE_URL（'./' 或 '/quamm/'）拼成绝对地址：公网隧道 / Caddy 子路径下，
-// fetch / <img> / <a download> 都能正确解析，不依赖当前 URL 是否带尾斜杠。
+// 运行时 base：反代子路径（如 /tres201/）下 API / 静态资源 / 跨页跳转的唯一来源。
+// 不再依赖 vite BASE_URL（'./' 对 window.open 与 public/ 手写页无效）。
 function apiUrl(path) {
-  const rel = API_BASE ? API_BASE + path : path
-  return new URL(rel, window.location.href).href
+  return new URL(appUrl(path, window.location.pathname), window.location.origin).href
 }
 function apiErrorDetail(j, status) {
   const d = j && j.detail
@@ -3480,6 +3501,7 @@ function resetAdbDebugState() {
   adbOut.value = null
   adbBusy.value = false
   adbErr.value = ''
+  adbHistIdx.value = -1
 }
 
 async function enterDevicePage(deviceId) {
@@ -4192,6 +4214,92 @@ function setAdbQuickCmd(cmd) {
   adbCmd.value = cmd
 }
 
+function clearAdbOut() {
+  adbOut.value = null
+  adbErr.value = ''
+}
+
+async function copyAdbOut() {
+  const o = adbOut.value
+  if (!o) return
+  const text = (o.stdout || '') + (o.stderr ? ('\n[stderr]\n' + o.stderr) : '')
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('已复制输出')
+  } catch (e) {
+    ElMessage.error('复制失败')
+  }
+}
+
+/** 极简 SGR → HTML（仅 30/90 色系 + reset；keep_ansi 时用） */
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+const ADB_SGR_FG = {
+  30: '#484f58', 31: '#ff7b72', 32: '#3fb950', 33: '#d29922',
+  34: '#58a6ff', 35: '#bc8cff', 36: '#39c5cf', 37: '#b1bac4',
+  90: '#6e7681', 91: '#ffa198', 92: '#56d364', 93: '#e3b341',
+  94: '#79c0ff', 95: '#d2a8ff', 96: '#56d4dd', 97: '#f0f6fc',
+}
+function renderAdbAnsiHtml(text) {
+  const re = /\x1b\[([0-9;]*)m/g
+  const src = String(text || '')
+  let html = ''
+  let last = 0
+  let color = ''
+  let m
+  const wrap = (chunk) => {
+    const esc = escapeHtml(chunk)
+    return color ? ('<span style="color:' + color + '">' + esc + '</span>') : esc
+  }
+  while ((m = re.exec(src))) {
+    html += wrap(src.slice(last, m.index))
+    last = m.index + m[0].length
+    const codes = (m[1] || '0').split(';').map((x) => parseInt(x, 10) || 0)
+    for (const c of codes) {
+      if (c === 0) color = ''
+      else if (ADB_SGR_FG[c]) color = ADB_SGR_FG[c]
+    }
+  }
+  html += wrap(src.slice(last))
+  return html
+}
+
+const adbOutHtml = computed(() => {
+  const o = adbOut.value
+  if (!o) return ''
+  const body = (o.stdout_raw || o.stdout || '') + (o.stderr ? ('\n[stderr]\n' + o.stderr) : '')
+  if (adbKeepAnsi.value) return renderAdbAnsiHtml(body)
+  return escapeHtml(body)
+})
+
+function onAdbCmdKeydown(ev) {
+  if (ev.key === 'Enter') {
+    ev.preventDefault()
+    runDeviceAdbExec({ command: adbCmd.value })
+    return
+  }
+  if (ev.key === 'ArrowUp') {
+    ev.preventDefault()
+    if (!adbHistory.value.length) return
+    const next = adbHistIdx.value < 0 ? 0 : Math.min(adbHistIdx.value + 1, adbHistory.value.length - 1)
+    adbHistIdx.value = next
+    adbCmd.value = adbHistory.value[next] || ''
+    return
+  }
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault()
+    if (adbHistIdx.value <= 0) {
+      adbHistIdx.value = -1
+      adbCmd.value = ''
+      return
+    }
+    adbHistIdx.value -= 1
+    adbCmd.value = adbHistory.value[adbHistIdx.value] || ''
+  }
+}
+
 async function runDeviceAdbExec(opts) {
   const id = devicePageId.value
   const command = String((opts && opts.command != null) ? opts.command : adbCmd.value || '').trim()
@@ -4213,12 +4321,14 @@ async function runDeviceAdbExec(opts) {
     const body = { command }
     if (opts && opts.confirm) body.confirm = true
     if (opts && opts.timeout_ms != null) body.timeout_ms = opts.timeout_ms
+    if (adbKeepAnsi.value || (opts && opts.keep_ansi)) body.keep_ansi = true
     const out = await api('/api/devices/' + encodeURIComponent(id) + '/adb/exec', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     })
     adbOut.value = out || null
+    pushAdbHistory(command)
     if (out && out.result === 'fail') {
       ElMessage.error((out.error_code || out.code || 'ADB') + ': ' + (out.error || out.message || '执行失败'))
     }
@@ -4234,7 +4344,11 @@ async function runDeviceAdbExec(opts) {
         )
       } catch (ce) { return }
       adbBusy.value = false
-      await runDeviceAdbExec({ command, confirm: true, timeout_ms: opts && opts.timeout_ms })
+      await runDeviceAdbExec({
+        command, confirm: true,
+        timeout_ms: opts && opts.timeout_ms,
+        keep_ansi: adbKeepAnsi.value,
+      })
       return
     }
     if (code === 'ADB_NOT_ALLOWED' || (e && e.status === 403)) {
@@ -4251,6 +4365,13 @@ async function runDeviceAdbExec(opts) {
 
 function onAdbCmdEnter() {
   runDeviceAdbExec({ command: adbCmd.value })
+}
+
+async function toggleAdbKeepAnsi(v) {
+  adbKeepAnsi.value = !!v
+  if (adbCmd.value && adbOut.value) {
+    await runDeviceAdbExec({ command: adbCmd.value })
+  }
 }
 
 async function doDevicePowerBindingAction(row, actionKey) {
@@ -5502,8 +5623,29 @@ async function submitPrAdd() {
   }
 }
 
-// ---------------- COMRes 串口终端（独立全屏 xterm 页 /shell.html，浏览器 TCP shell） ----------------
-function openWlShell(row) {
+// ---------------- COMRes 串口终端（独立全屏 xterm 页 shell.html，浏览器 TCP shell） ----------------
+function hubShellFallbackUrl(row, nodeId) {
+  const node = comresNodeById(nodeId) || (wlDetail.value && wlDetail.value.node_id === nodeId ? wlDetail.value : null)
+  const host = (node && (node.advertise_host || node.ip))
+    || (row && (row.advertise_host || row.node_host || row.host))
+    || portTcpHost(row)
+    || ''
+  if (!host) return ''
+  const httpPort = (node && node.http_port)
+    || (row && row.node_http_port)
+    || 8787
+  const q = new URLSearchParams()
+  const com = (row && (row.com || row.com_name || row.tty)) || ''
+  const baud = (row && row.baud) || ''
+  const endpoint = (row && row.endpoint) || ''
+  if (com) q.set('com', String(com))
+  if (endpoint) q.set('endpoint', String(endpoint))
+  if (baud !== '' && baud != null) q.set('baud', String(baud))
+  const qs = q.toString()
+  return 'http://' + host + ':' + httpPort + '/shell' + (qs ? ('?' + qs) : '')
+}
+
+async function openWlShell(row) {
   if (!portCanOpen(row)) {
     ElMessage.warning('无串口资源，无法打开')
     return
@@ -5521,7 +5663,43 @@ function openWlShell(row) {
     tty: (row && (row.tty || row.com || row.com_name)) || '',
     baud: String((row && row.baud) || ''),
   })
-  window.open('/shell.html?' + q.toString(), '_blank')
+  const rel = appUrl('shell.html?' + q.toString(), window.location.pathname)
+  const url = new URL(rel, window.location.origin).href
+  let ok = false
+  try {
+    const r = await fetch(url, { method: 'HEAD', credentials: 'include' })
+    ok = !!(r && r.ok)
+  } catch (e) {
+    ok = false
+  }
+  if (!ok) {
+    const hub = hubShellFallbackUrl(row, nodeId)
+    const base = appBase(window.location.pathname)
+    const msg = [
+      'Shell 页探活失败（非 2xx / 网络错误）。',
+      '',
+      '当前解析 URL：' + url,
+      '当前 base：' + base,
+      '',
+      '备用入口 1（节点控制台 hub）：',
+      hub || '（无 advertise_host/http_port，无法拼出）',
+      '',
+      '备用入口 2：用内网地址直接打开 TRES（不经 cpolar 子路径）。',
+      '',
+      '仍要打开该 URL 吗？',
+    ].join('\n')
+    try {
+      await ElMessageBox.confirm(msg, '串口 Shell 不可达', {
+        type: 'warning',
+        confirmButtonText: '仍要打开',
+        cancelButtonText: '取消',
+        distinguishCancelAndClose: true,
+      })
+    } catch (e) {
+      return
+    }
+  }
+  window.open(url, '_blank')
 }
 
 async function saveWlConfig() {
@@ -6946,17 +7124,29 @@ const legendRole = [
                         <el-input
                           v-model="adbCmd"
                           size="small"
-                          placeholder="adb shell 命令，Enter 执行"
+                          placeholder="adb shell 命令，Enter 执行；↑/↓ 历史"
                           :disabled="adbBusy"
-                          @keyup.enter="onAdbCmdEnter"
+                          @keydown="onAdbCmdKeydown"
                         >
                           <template #append>
                             <el-button :loading="adbBusy" @click="runDeviceAdbExec({ command: adbCmd })">执行</el-button>
                           </template>
                         </el-input>
+                        <div class="adb-toolbar">
+                          <el-button size="small" link @click="clearAdbOut">清空</el-button>
+                          <el-button size="small" link :disabled="!adbOut" @click="copyAdbOut">复制</el-button>
+                          <el-checkbox
+                            :model-value="adbKeepAnsi"
+                            size="small"
+                            :disabled="adbBusy"
+                            @change="toggleAdbKeepAnsi"
+                          >显示颜色</el-checkbox>
+                        </div>
                         <p v-if="adbErr" class="adb-err">{{ adbErr }}</p>
-                        <pre v-if="adbOut" class="adb-out">rc={{ adbOut.rc }} · {{ adbOut.duration_ms }}ms{{ adbOut.truncated ? ' · truncated' : '' }}
-{{ adbOut.stdout || '' }}{{ adbOut.stderr ? ('\n[stderr]\n' + adbOut.stderr) : '' }}</pre>
+                        <div v-if="adbOut" class="adb-out">
+                          <div class="adb-out-meta">rc={{ adbOut.rc }} · {{ adbOut.duration_ms }}ms{{ adbOut.truncated ? ' · 已截断' : '' }}{{ adbOut.stripped === false ? ' · ANSI' : '' }}</div>
+                          <pre class="adb-out-body" v-html="adbOutHtml"></pre>
+                        </div>
                       </div>
                     </template>
 
@@ -10360,20 +10550,35 @@ const legendRole = [
   display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px;
   margin-bottom: 6px;
 }
+.adb-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px;
+  margin-top: 4px;
+}
 .adb-err { color: #f56c6c; font-size: 12px; margin: 6px 0 0; }
 .adb-out {
   margin: 8px 0 0;
+  background: #0c0e14;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 4px;
+  color: #c9d1d9;
+}
+.adb-out-meta {
+  padding: 4px 8px;
+  font-size: 11px;
+  color: #8b949e;
+  border-bottom: 1px solid #21262d;
+  font-family: Consolas, Monaco, "Courier New", monospace;
+}
+.adb-out-body {
+  margin: 0;
   max-height: 220px;
   overflow: auto;
   padding: 8px;
-  background: #f5f7fa;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-  border-radius: 4px;
   font-family: Consolas, Monaco, "Courier New", monospace;
   font-size: 11px;
   line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-all;
+  white-space: pre;
+  word-break: normal;
 }
 .pr-bind-filters {
   display: flex;

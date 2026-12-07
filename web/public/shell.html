@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TRES 串口终端</title>
-<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="vendor/xterm.css">
 <style>
   html, body { margin: 0; padding: 0; height: 100%; background: #0c0e14; overflow: hidden; }
   body { display: flex; flex-direction: column; font-family: -apple-system, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif; }
@@ -28,6 +28,11 @@
   button:hover { background: #30363d; color: #fff; }
   #term { flex: 1 1 auto; min-height: 0; padding: 4px 6px; box-sizing: border-box; }
   #hint { flex: 0 0 auto; padding: 4px 12px; font-size: 12px; color: #8b949e; background: #161b22; border-top: 1px solid #30363d; }
+  #debug {
+    flex: 0 0 auto; padding: 2px 12px 6px; font-size: 11px; color: #6e7681;
+    background: #0d1117; border-top: 1px solid #21262d;
+    font-family: Consolas, Menlo, monospace; word-break: break-all;
+  }
 </style>
 </head>
 <body>
@@ -43,17 +48,35 @@
 </div>
 <div id="term"></div>
   <div id="hint">经 COMRes / serialhub raw TCP 接入。节点已授权时默认读写；未授权节点只读。</div>
+  <div id="debug">base=… · ws=…</div>
 
-<script src="/vendor/xterm.js"></script>
-<script src="/vendor/addon-fit.js"></script>
+<script src="vendor/xterm.js"></script>
+<script src="vendor/addon-fit.js"></script>
 <script>
 (function () {
+  // 与 web/src/appBase.js 同算法（本页不经打包器，必须内联）
+  function appBase(pathname) {
+    var p = (pathname == null || pathname === '') ? '/' : String(pathname);
+    if (p.charAt(0) !== '/') p = '/' + p;
+    if (p.charAt(p.length - 1) === '/') return p;
+    var i = p.lastIndexOf('/');
+    var last = p.slice(i + 1);
+    if (last.indexOf('.') >= 0) return (p.slice(0, i + 1) || '/');
+    return p + '/';
+  }
+  function appUrl(path, pathname) {
+    var base = appBase(pathname);
+    var rel = String(path == null ? '' : path).replace(/^\//, '');
+    return base + rel;
+  }
+
   var q = new URLSearchParams(location.search);
   var nodeId = q.get('node_id') || '';
   var slot = parseInt(q.get('slot') || '1', 10) || 1;
   var name = q.get('name') || nodeId;
   var tty = q.get('tty') || '';
   var baud = q.get('baud') || '';
+  var base = appBase(location.pathname);
 
   document.getElementById('title').textContent =
     name + ' · 第 ' + slot + ' 路 · ' + (tty || '—') + ' · ' + (baud || '—') + 'bps';
@@ -62,11 +85,17 @@
   var stateEl = document.getElementById('state');
   var epEl = document.getElementById('ep');
   var hintEl = document.getElementById('hint');
+  var debugEl = document.getElementById('debug');
 
   function setState(text, cls) {
     stateEl.textContent = text;
     stateEl.className = cls || '';
   }
+
+  function setDebug(wsUrl) {
+    debugEl.textContent = 'base=' + base + ' · ws=' + (wsUrl || '—');
+  }
+  setDebug('—');
 
   if (!nodeId) {
     setState('缺少 node_id', 'err');
@@ -75,7 +104,7 @@
   }
 
   if (typeof Terminal !== 'function') {
-    document.getElementById('term').textContent = 'xterm 加载失败（/vendor/xterm.js 不可访问）';
+    document.getElementById('term').textContent = 'xterm 加载失败（vendor/xterm.js 不可访问）';
     setState('渲染器缺失', 'err');
     return;
   }
@@ -143,8 +172,12 @@
       ws = null;
     }
     var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    var url = proto + location.host + '/api/wirelog/nodes/' +
-              encodeURIComponent(nodeId) + '/ports/' + slot + '/shell';
+    var path = appUrl(
+      'api/wirelog/nodes/' + encodeURIComponent(nodeId) + '/ports/' + slot + '/shell',
+      location.pathname
+    );
+    var url = proto + location.host + path;
+    setDebug(url);
     setState('连接中…', 'busy');
     ws = new WebSocket(url);
 

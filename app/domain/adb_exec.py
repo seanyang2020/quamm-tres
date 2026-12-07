@@ -31,6 +31,21 @@ ADB_DANGEROUS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# CSI / SGR / 光标 / OSC 等常见 ANSI（先 strip 再 truncate，避免截出半个转义）
+_ANSI_RE = re.compile(
+    r"(?:"
+    r"\x1B\[[0-?]*[ -/]*[@-~]"  # CSI（含 SGR / 光标）
+    r"|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)"  # OSC … BEL / ST
+    r"|\x1B[@-Z\\-_]"  # 单字节 Fe
+    r")"
+)
+
+
+def _strip_ansi(text: str) -> str:
+    if not text:
+        return ""
+    return _ANSI_RE.sub("", text)
+
 
 def _truncate(text: str, limit: int = ADB_OUTPUT_LIMIT) -> tuple[str, bool]:
     if text is None:
@@ -38,6 +53,18 @@ def _truncate(text: str, limit: int = ADB_OUTPUT_LIMIT) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
     return text[:limit], True
+
+
+def _exec_out_unavailable(rc: int, out: str, err: str) -> bool:
+    """旧 adb / 异常宿主无 exec-out 时回退 shell。"""
+    blob = f"{out}\n{err}".lower()
+    if rc == 127:
+        return True
+    if "unknown command" in blob and "exec-out" in blob:
+        return True
+    if "exec-out" in blob and ("not found" in blob or "unknown" in blob):
+        return True
+    return False
 
 
 def _clamp_timeout_ms(timeout_ms: int | None) -> int:
@@ -160,12 +187,13 @@ def exec_shell(
     command: str,
     timeout_ms: int | None = None,
     confirm: bool = False,
+    keep_ansi: bool = False,
     by: str,
     email: str,
     is_admin: bool,
     allow_admin_bypass: bool = True,
 ) -> dict[str, Any]:
-    """对设备执行 ``adb connect`` + ``adb -s <addr> shell <command>``。"""
+    """对设备执行 ``adb connect`` + ``exec-out``（回退 ``shell``）。"""
     cmd = str(command or "").strip()
     if not cmd:
         raise DomainError("ADB_BAD_PAYLOAD", "command 必填")
@@ -238,18 +266,34 @@ def exec_shell(
             {"stdout": cout[:512], "stderr": cerr[:512]},
         )
 
-    # 2) shell
+    # 2) 优先 exec-out（无 pty，ls 不上色）；不可用时回退 shell
     remaining = max(1.0, timeout_s - (time.monotonic() - t0))
-    src, sout, serr = _run_adb(["-s", addr, "shell", cmd], timeout_s=remaining)
-    duration_ms = int((time.monotonic() - t0) * 1000)
-
+    src, sout, serr = _run_adb(
+        ["-s", addr, "exec-out", "sh", "-c", cmd],
+        timeout_s=remaining,
+    )
     if src == 124:
+        duration_ms = int((time.monotonic() - t0) * 1000)
         _audit_exec(
             session, actor=by, device_id=device_id, command=cmd,
             rc=124, duration_ms=duration_ms, result="fail",
             error_code="ADB_TIMEOUT",
         )
-        raise DomainError("ADB_TIMEOUT", f"adb shell 超时（{timeout_ms_v}ms）")
+        raise DomainError("ADB_TIMEOUT", f"adb exec-out 超时（{timeout_ms_v}ms）")
+
+    if _exec_out_unavailable(src, sout, serr):
+        remaining = max(1.0, timeout_s - (time.monotonic() - t0))
+        src, sout, serr = _run_adb(["-s", addr, "shell", cmd], timeout_s=remaining)
+        if src == 124:
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            _audit_exec(
+                session, actor=by, device_id=device_id, command=cmd,
+                rc=124, duration_ms=duration_ms, result="fail",
+                error_code="ADB_TIMEOUT",
+            )
+            raise DomainError("ADB_TIMEOUT", f"adb shell 超时（{timeout_ms_v}ms）")
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
 
     if _looks_unauthorized(sout, serr):
         _audit_exec(
@@ -263,8 +307,12 @@ def exec_shell(
             {"stdout": sout[:512], "stderr": serr[:512]},
         )
 
-    out, out_cut = _truncate(sout)
-    err, err_cut = _truncate(serr)
+    # 先 strip 再 truncate（顺序不能反）
+    stripped = not keep_ansi
+    out_src = sout if keep_ansi else _strip_ansi(sout)
+    err_src = serr if keep_ansi else _strip_ansi(serr)
+    out, out_cut = _truncate(out_src)
+    err, err_cut = _truncate(err_src)
     truncated = out_cut or err_cut
     result = "ok" if src == 0 else "fail"
 
@@ -273,11 +321,15 @@ def exec_shell(
         rc=src, duration_ms=duration_ms, result=result,
     )
 
-    return {
+    payload: dict[str, Any] = {
         "result": result,
         "rc": src,
         "stdout": out,
         "stderr": err,
         "duration_ms": duration_ms,
         "truncated": truncated,
+        "stripped": stripped,
     }
+    if keep_ansi:
+        payload["stdout_raw"] = out
+    return payload

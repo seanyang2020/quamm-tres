@@ -3,6 +3,22 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [1.0.2] - 2026-12-07
+
+### 反代子路径 Shell 可达 + ADB ANSI 乱码
+
+- **为什么会出现**：开发环境走根路径，线上 cpolar 以 `/tres201` 子路径反代；
+  vite `base: './'` 只覆盖打包产物，`window.open('/shell.html')` 与
+  `web/public/shell.html` 手写根路径资源/WS 逃逸，导致 404 / xterm 失败 / WS 连不上。
+- **统一 base**：`web/src/appBase.js` 的 `appBase()` / `appUrl()`；App.vue 跨页跳转与
+  `apiUrl` 全部走运行时 pathname；打开 Shell 前 HEAD 探活 + hub/内网兜底提示。
+- **shell.html**：相对路径加载 `vendor/*`；WS 拼 `appBase() + api/wirelog/...`；页脚显示
+  解析出的 base 与 WS URL。
+- **ADB 调试**：`exec-out` 优先（回退 `shell`）；默认 strip CSI/SGR/OSC 再 truncate；
+  API `keep_ansi` + `stdout_raw` / `stripped`；前端等宽 pre、历史、清/复制/显示颜色。
+- **门禁**：`tests/test_web_base_path.py`、`test_subpath_proxy_smoke.py`、
+  `test_adb_exec_ansi.py`；deploy README 写明 cpolar 前缀与本地子路径预览。
+
 ## [1.0.1] - 2026-12-07
 
 ### comres 忽略语义收敛 + 陈旧自动占位 TTL
