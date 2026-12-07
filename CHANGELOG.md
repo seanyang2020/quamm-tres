@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.4 — exec-out 被 adbd 拒绝时回退 shell
+
+### 现象
+1.0.3 后 `dev_371e44d9cf`（adb 172.16.60.175:5555）执行 `ls /` 仍 `rc=255 stderr="error: closed"`。
+
+### 根因
+该机 adbd 接受连接与 `shell`，但拒绝 `exec-out` 通道（`error: closed`）。1.0.2 的
+`_exec_out_unavailable()` 只识别 rc=127 / unknown command，漏了这种传输层关闭。
+
+### 修复
+`_exec_out_unavailable()` 增加 `error: closed` 判定 → 自动回退 `adb shell <cmd>`，
+并新增单测覆盖。
+
 ## 1.0.3 — adb 二进制统一解析（修 ADB 调试 rc=255 error: closed）
 
 ### 现象

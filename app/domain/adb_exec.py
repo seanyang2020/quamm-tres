@@ -66,6 +66,10 @@ def _exec_out_unavailable(rc: int, out: str, err: str) -> bool:
         return True
     if "exec-out" in blob and ("not found" in blob or "unknown" in blob):
         return True
+    # 1.0.4：部分 Quamm XOS adbd（如 172.16.60.175）接受连接但直接拒绝 exec-out 通道，
+    # 表现为 "error: closed"（rc=255、stdout 空）。此时必须回退 shell，否则调试全挂。
+    if "error: closed" in blob:
+        return True
     return False
 
 

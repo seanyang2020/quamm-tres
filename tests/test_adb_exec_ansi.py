@@ -160,3 +160,10 @@ def test_exec_out_success_skips_shell(session, monkeypatch):
     )
     assert out["stdout"] == "uid=0"
     assert not any(c for c in calls if "shell" in c and "exec-out" not in c)
+
+
+def test_exec_out_unavailable_on_error_closed():
+    """1.0.4：部分 adbd 拒绝 exec-out 通道，返回 rc=255 + "error: closed"，须回退 shell。"""
+    assert adb_exec_svc._exec_out_unavailable(255, "", "error: closed\n") is True
+    # 正常业务错误不应误判回退
+    assert adb_exec_svc._exec_out_unavailable(1, "", "ls: /nope: No such file or directory\n") is False
