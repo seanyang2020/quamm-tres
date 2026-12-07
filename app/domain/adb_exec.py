@@ -18,7 +18,9 @@ from app.domain import serial as serial_svc
 from app.domain.catalog import DomainError
 from app.models import Device
 
-ADB_BIN = "adb"
+# 1.0.3：与 prober_real 共用同一套 adb 解析（避免 /usr/bin/adb 1.0.39 与
+# platform-tools 新版 server 互杀，导致 exec 报 "error: closed"）
+from app.domain.prober_real import ADB_BIN  # noqa: E402
 ADB_OUTPUT_LIMIT = 64 * 1024
 ADB_CMD_AUDIT_LIMIT = 512
 ADB_TIMEOUT_MS_DEFAULT = 15000

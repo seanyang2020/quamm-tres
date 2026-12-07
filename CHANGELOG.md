@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.3 — adb 二进制统一解析（修 ADB 调试 rc=255 error: closed）
+
+### 现象
+1.0.2 后 Web「ADB 调试」执行任意命令仍失败：`rc=255, stderr="error: closed"`。
+
+### 根因
+201 上同时存在两份 adb：`/usr/bin/adb`（Ubuntu 包 1.0.39）与
+`/usr/lib/android-sdk/platform-tools/adb`（server 1.0.41）。`prober_real._resolve_adb()`
+的候选路径里没有后者，于是回退到 1.0.39；而 5037 端口上的 server 是 1.0.41 起的，
+两者版本不匹配互杀 server → `error: closed`。`adb_exec.py` 更直接硬编码 `"adb"`。
+
+### 修复
+- `_ADB_CANDIDATES` 增补 `/usr/lib/android-sdk/platform-tools/adb`、`/opt/android-sdk/platform-tools/adb`；
+- `adb_exec.py` 改为复用 `prober_real.ADB_BIN`，两个入口同一口径（仍支持 `TRES_ADB_PATH` 覆盖）。
+
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 

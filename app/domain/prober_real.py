@@ -87,6 +87,10 @@ _ADB_CANDIDATES = (
     "~/bin/adb",
     "~/opt/platform-tools/adb",
     "/usr/local/bin/adb",
+    # Debian/Ubuntu 的 android-sdk 包（含新版 server，如 1.0.41）；
+    # /usr/bin/adb 是 1.0.39 老包，两者混用会互杀 server，必须优先新版
+    "/usr/lib/android-sdk/platform-tools/adb",
+    "/opt/android-sdk/platform-tools/adb",
 )
 
 
