@@ -85,4 +85,27 @@ fi
 sleep 6
 curl -s --max-time 8 "http://172.16.1.201:9100/api/health"; echo
 ssh "$HOST" "systemctl is-active quamm-tres.service quamm-worker.service; readlink -f /opt/quamm-tres/current"
+echo "== public base smoke（TRES_PUBLIC_BASE 未设置则跳过）"
+if [ -n "${TRES_PUBLIC_BASE:-}" ]; then
+  BASE="${TRES_PUBLIC_BASE%/}"
+  FAIL=0
+  for p in "/shell.html" "/vendor/xterm.js" "/"; do
+    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 "$BASE$p" || echo 000)
+    echo "  $code  $BASE$p"
+    if [ "$code" = "000" ]; then echo "  (本机网络不可达该公网 base，跳过判定；请在可访问的机器上复跑)"; continue; fi
+    [ "$code" = "200" ] || FAIL=1
+  done
+  asset=$(curl -s --max-time 15 "$BASE/" | grep -o 'src="\./assets/[^"]*"' | head -1 | sed 's/^src="\.\///; s/"$//')
+  if [ -n "$asset" ]; then
+    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 "$BASE/$asset" || echo 000)
+    echo "  $code  $BASE/$asset"
+    if [ "$code" != "000" ] && [ "$code" != "200" ]; then FAIL=1; fi
+  fi
+  if [ "$FAIL" = "1" ]; then
+    echo "!! 公网 base 冒烟失败：请检查反代前缀/WebSocket 规则，必要时回滚 current" >&2
+    exit 2
+  fi
+  echo "  public base smoke OK"
+fi
+
 echo "回滚：把 current 指回旧版本 + systemctl restart"
