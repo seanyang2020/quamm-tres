@@ -435,14 +435,16 @@ def delete_device_route(
 @router.delete("/devices/{device_id}/purge")
 def web_device_purge(
     device_id: str,
+    keep_device_rule: bool = True,
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
     session: Session = Depends(get_session),
 ):
-    """0.54.41：comres 占位设备「彻底移除」——硬删设备行与运行数据，
-    同时写端口级 tombstone；真实设备 / 有活跃租约 → 409。"""
+    """0.54.41 / 1.0.1：comres 占位「彻底移除」——硬删 + 默认写设备级与端口级
+    tombstone；``keep_device_rule=false`` 回退旧语义（仅端口）。"""
     try:
         return catalog.device_purge(
             session, device_id, actor_email=identity.email, is_admin=True,
+            keep_device_rule=keep_device_rule,
         )
     except DomainError as e:
         raise _domain_http(e)

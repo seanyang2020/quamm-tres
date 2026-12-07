@@ -312,6 +312,24 @@ def post_maintenance_prune(payload: dict = Body(default={}),
     )
 
 
+@router.post("/placeholders/purge-stale")
+def post_placeholders_purge_stale(
+    days: int | None = Query(default=None, ge=1, le=365),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_admin),
+):
+    """1.0.1：手动触发陈旧自动占位回收（retire，不写 tombstone）。
+
+    Query ``days`` 覆盖默认 TTL；返回 scanned/retired 列表。
+    """
+    return comres.retire_stale_placeholders(
+        session,
+        days=days,
+        actor=getattr(identity, "email", None) or "admin",
+        commit=True,
+    )
+
+
 @router.post("/feedback")
 def node_feedback(authorization: str | None = Header(default=None),
                   payload: dict = Body(...),

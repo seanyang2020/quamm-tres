@@ -3,6 +3,21 @@
 所有值得注意的改动都会记录在此文件。
 版本号唯一真源是根目录 `VERSION` 文件；本文件与 git tag 仅作镜像。
 
+## [1.0.1] - 2026-12-07
+
+### comres 忽略语义收敛 + 陈旧自动占位 TTL
+
+- **忽略 = 设备身份优先**：`device_unregister` 对 comres 占位必写 mac/sn
+  设备级 tombstone（端口级仍由 `ignore_port` 控制）；换 USB 口不再重生。
+- **彻底移除也写设备级**：`device_purge` 默认同时写 kind=device + kind=port；
+  `keep_device_rule=false` 回退旧语义（仅端口、清设备级行）。
+- **心跳防御下沉**：`_create_device_from_port` 建档前同时校验设备级与端口级。
+- **陈旧占位 TTL**：`COMRES_PLACEHOLDER_TTL_DAYS`（默认 7，env/settings 可覆盖）；
+  无心跳的自动占位 → `retired`（不写 tombstone，可复用复活）；挂入 comres prune；
+  admin `POST /api/comres/placeholders/purge-stale?days=N`。
+- **设备中心 UI**：「自动占位」徽标（hover 来源端口/last_seen）；操作拆成
+  「忽略此设备（按 MAC/SN）」与「忽略此端口」。
+
 ## [0.54.49] - 2026-12-04
 
 ### 串口就绪（shell_reachable）自愈 + 显示上次核验时间

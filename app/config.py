@@ -144,6 +144,8 @@ class Settings(BaseSettings):
     comres_reach_interval_s: int = 300
     # t1203：连续探测失败（open_failed/no_response）达到该次数 → 自动解绑
     comres_probe_fail_unbind_streak: int = 3
+    # 1.0.1：comres 自动占位陈旧回收 TTL（天）；env: COMRES_PLACEHOLDER_TTL_DAYS
+    comres_placeholder_ttl_days: int = 7
 
     # 客户端安装包分发（t976）：standalone / ELSB zip|exe|msi
     data_dir: str = "./var"                       # packages/ 子目录落此

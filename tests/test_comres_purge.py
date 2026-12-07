@@ -1,9 +1,9 @@
-"""0.54.41：comres 占位设备「彻底移除」（硬删 + 端口级规则）。
+"""0.54.41 / 1.0.1：comres 占位设备「彻底移除」（硬删 + 设备/端口规则）。
 
 - purge 物理删除 device 行与仅属于它的子表数据（device_serial_port / serial_action /
   serial_state / serial_log_cursor / lease 等），审计留档 comres_device_purged；
-- 必须同时写端口级 tombstone，心跳（含同口换 MAC）不再建档；
-- 恢复端口 → 心跳可正常建档；
+- 1.0.1 默认同时写设备级 + 端口级 tombstone；换口也不再建档；
+- ``keep_device_rule=False`` 回退旧语义（仅端口、清设备级）；
 - 真实设备 / 有 active lease → 409；非 admin → 403。
 """
 from __future__ import annotations
@@ -96,8 +96,8 @@ def _port_key(p, *, com="COM4", usb=USB):
 
 
 def test_purge_placeholder_hard_deletes(session):
-    """占位彻底移除：device 行不存在、子表清空、审计留档、端口 tombstone 存在；
-    忽略名单只剩端口行（不显示已删设备 MAC/ID）。"""
+    """占位彻底移除：device 行不存在、子表清空、审计留档；
+    1.0.1 默认同时写设备级 + 端口级 tombstone。"""
     p = wirelog.provision_host(session, display_name="purge-1", operator="t")
     hb = _hb(session, p, mac=MAC, sn=SN)
     device_id = hb["ports"][0]["bound_device_id"]
@@ -107,6 +107,8 @@ def test_purge_placeholder_hard_deletes(session):
     r = catalog.device_purge(session, device_id, actor_email="a@x", is_admin=True)
     assert r["purged"] is True
     assert r["port_keys"] == [_port_key(p)]
+    assert f"mac:{mac_match_key(MAC)}" in r["device_keys"]
+    assert r["keep_device_rule"] is True
     session.expire_all()
 
     assert session.get(Device, device_id) is None
@@ -127,12 +129,14 @@ def test_purge_placeholder_hard_deletes(session):
     assert detail["node"] == p["node_id"]
     assert detail["operator"] == "a@x"
     assert _port_key(p) in detail["port_keys"]
+    assert detail["keep_device_rule"] is True
 
     rows = session.query(ComresDeviceTombstone).all()
-    assert len(rows) == 1
-    port_row = rows[0]
-    assert port_row.kind == "port"
-    assert port_row.match_key == _port_key(p)
+    kinds = {t.match_key: t.kind for t in rows}
+    assert kinds.get(_port_key(p)) == "port"
+    assert kinds.get(f"mac:{mac_match_key(MAC)}") == "device"
+    assert kinds.get(f"sn:{SN}") == "device"
+    port_row = session.query(ComresDeviceTombstone).filter_by(kind="port").one()
     assert port_row.node_id == p["node_id"]
     assert port_row.com_name == "COM4"
     assert port_row.usb_serial == USB
@@ -140,9 +144,6 @@ def test_purge_placeholder_hard_deletes(session):
     # 端口行不挂已删设备信息
     assert port_row.device_id is None
     assert port_row.display_name is None
-    # 设备级（mac/sn）tombstone 已清
-    assert f"mac:{mac_match_key(MAC)}" not in {t.match_key for t in rows}
-    assert f"sn:{SN}" not in {t.match_key for t in rows}
 
 
 def test_purge_then_heartbeat_no_recreate(session):
@@ -167,7 +168,7 @@ def test_purge_then_heartbeat_no_recreate(session):
 
 
 def test_restore_port_tombstone_then_heartbeat_creates(session):
-    """恢复 = 删该端口 tombstone → 下一轮心跳可正常自动建档。"""
+    """恢复端口 + 设备级规则后 → 下一轮心跳可正常自动建档。"""
     p = wirelog.provision_host(session, display_name="purge-3", operator="t")
     hb = _hb(session, p, mac=MAC, sn=SN)
     device_id = hb["ports"][0]["bound_device_id"]
@@ -181,10 +182,43 @@ def test_restore_port_tombstone_then_heartbeat_creates(session):
 
     res = catalog.comres_tombstone_remove(session, r["port_keys"][0], actor_email="a@x")
     assert res["kind"] == "port" and res["removed"] is True
+    # 换新 MAC/SN：旧设备级规则不挡新板；端口规则已清 → 可建档
     hb2 = _hb(session, p, mac="aa:bb:cc:aa:aa:02", sn="NEW-SN-2")
     session.expire_all()
     assert hb2["ports"][0]["bound_device_id"]
     assert session.query(Device).count() == n_before + 1
+
+
+def test_purge_keep_device_rule_false_only_port(session):
+    """keep_device_rule=False：旧语义——只留端口规则，清掉设备级。"""
+    p = wirelog.provision_host(session, display_name="purge-old", operator="t")
+    hb = _hb(session, p, mac=MAC, sn=SN)
+    device_id = hb["ports"][0]["bound_device_id"]
+    r = catalog.device_purge(
+        session, device_id, actor_email="a@x", is_admin=True,
+        keep_device_rule=False,
+    )
+    session.expire_all()
+    assert r["device_keys"] == []
+    assert r["keep_device_rule"] is False
+    rows = session.query(ComresDeviceTombstone).all()
+    assert len(rows) == 1 and rows[0].kind == "port"
+    assert f"mac:{mac_match_key(MAC)}" not in {t.match_key for t in rows}
+
+
+def test_purge_then_other_port_no_recreate(session):
+    """1.0.1：purge 后换 USB 口（不同 usb_serial）同 MAC 也不再建档。"""
+    p = wirelog.provision_host(session, display_name="purge-xport", operator="t")
+    hb = _hb(session, p, mac=MAC, sn=SN, usb=USB, com="COM4")
+    device_id = hb["ports"][0]["bound_device_id"]
+    catalog.device_purge(session, device_id, actor_email="a@x", is_admin=True)
+    session.expire_all()
+    n_before = session.query(Device).count()
+    # 新口 COM21 / 新适配器序列号
+    r = _hb(session, p, mac=MAC, sn=SN, usb="1a86:7523:1-9.9", com="COM21")
+    session.expire_all()
+    assert r["ports"][0].get("device_id") is None
+    assert session.query(Device).count() == n_before
 
 
 def test_purge_rejects_real_device_and_leased_placeholder(session):

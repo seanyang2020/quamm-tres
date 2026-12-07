@@ -1298,8 +1298,8 @@ def device_unregister(session: Session, device_id: str, actor_email: str,
             {"lease_id": active.lease_id},
         )
 
-    # v0.54.37：语义分流——COMRes 自动占位设备（comres_tcp + comres- 前缀）手动移除
-    # → status=ignored（不借 retired），写忽略名单（tombstone），可恢复；
+    # v0.54.37 / 1.0.1：COMRes 自动占位手动「忽略」→ status=ignored + 设备级
+    # tombstone（mac/sn，跨端口生效）；端口级由 include_port=not ignore_port 控制。
     # 普通设备仍走真退役 retired（行为不变）。
     tombstone_written = False
     if (
@@ -1311,6 +1311,7 @@ def device_unregister(session: Session, device_id: str, actor_email: str,
         _release_serial_bindings_for_device(session, d.device_id)
         d.status = DeviceStatus.IGNORED
         d.retired_at = None
+        # 设备身份优先：_write_comres_tombstones 必写 mac/sn；端口可选
         tombstone_written = _write_comres_tombstones(
             session, d, actor_email, include_port=not ignore_port)
         audit.record(
@@ -1330,18 +1331,16 @@ def device_unregister(session: Session, device_id: str, actor_email: str,
 
 
 def device_purge(session: Session, device_id: str, actor_email: str,
-                 is_admin: bool = False) -> dict:
-    """0.54.41：comres 占位设备「彻底移除」——物理删除设备行 + 仅属于它的运行数据。
+                 is_admin: bool = False, keep_device_rule: bool = True) -> dict:
+    """0.54.41 / 1.0.1：comres 占位设备「彻底移除」——物理删除设备行 + 运行数据。
 
     - 只允许自动占位（register_channel=comres_tcp 且 display_name 以 comres- 开头）；
       真实设备 / 有 active lease → 409 拒绝（PURGE_NOT_PLACEHOLDER / HAS_ACTIVE_LEASE）。
-    - 必须同时写端口级 tombstone（port:<node>:<usb_serial|com_name>），
-      否则下一轮心跳立刻重建——这是“彻底移除”长期生效的唯一依据。
-    - 忽略名单只留端口规则（node/com/usb_serial/操作人/时间），不留已删设备 MAC/ID：
-      端口行不挂 device_id/display_name，设备级（mac/sn）tombstone 一并清除。
-    - 恢复 = 删该端口 tombstone，下一轮心跳正常自动建档（不强行恢复旧记录）。
+    - 默认同时写设备级（mac/sn）与端口级 tombstone，避免换口重生；
+      ``keep_device_rule=False`` 时回退旧语义：只写端口规则并清掉设备级行。
+    - 端口行不挂 device_id/display_name；设备级行可保留历史名称便于忽略名单展示。
     - 审计留档：action=comres_device_purged（detail 记 device_id/display_name/mac/sn/
-      node/operator/port_keys/released_bindings）。
+      node/operator/port_keys/device_keys/released_bindings）。
     """
     from app.constants import LeaseState
 
@@ -1374,6 +1373,16 @@ def device_purge(session: Session, device_id: str, actor_email: str,
             f"该占位设备有活跃租约 {active.lease_id}，请等租约结束后再彻底移除",
             {"lease_id": active.lease_id},
         )
+
+    # 1.0.1：默认先写设备级规则（删行前还能挂 display_name）
+    device_keys: list[str] = []
+    if keep_device_rule:
+        for key in _comres_tombstone_keys(d):
+            _upsert_comres_tombstone(
+                session, key, kind="device", d=d,
+                actor_email=actor_email, reason="purge",
+            )
+            device_keys.append(key)
 
     # 来源端口先算好（删除设备行后无法反查）。
     # eng_config.comres_origin 存在时只按 origin 写一条端口规则（避免同口重复行）；
@@ -1479,18 +1488,34 @@ def device_purge(session: Session, device_id: str, actor_email: str,
     ):
         entry.state = QueueState.CANCELLED
 
-    # 设备级（mac/sn）tombstone 一并清除：忽略名单只留端口规则
+    # keep_device_rule=False：旧语义，清掉设备级行，忽略名单只留端口规则
     deleted_device_keys: list[str] = []
-    for row in (
-        session.query(ComresDeviceTombstone)
-        .filter(
-            ComresDeviceTombstone.device_id == device_id,
-            ComresDeviceTombstone.kind == "device",
-        )
-        .all()
-    ):
-        deleted_device_keys.append(row.match_key)
-        session.delete(row)
+    if not keep_device_rule:
+        for row in (
+            session.query(ComresDeviceTombstone)
+            .filter(
+                ComresDeviceTombstone.device_id == device_id,
+                ComresDeviceTombstone.kind == "device",
+            )
+            .all()
+        ):
+            deleted_device_keys.append(row.match_key)
+            session.delete(row)
+        # 亦清按 mac/sn 命中、可能未挂 device_id 的设备级行
+        for key in _comres_tombstone_keys(d):
+            row = (
+                session.query(ComresDeviceTombstone)
+                .filter(
+                    ComresDeviceTombstone.match_key == key,
+                    ComresDeviceTombstone.kind == "device",
+                )
+                .first()
+            )
+            if row is None:
+                continue
+            if row.match_key not in deleted_device_keys:
+                deleted_device_keys.append(row.match_key)
+            session.delete(row)
 
     audit.record(
         session, actor=actor_email, action="comres_device_purged",
@@ -1502,6 +1527,8 @@ def device_purge(session: Session, device_id: str, actor_email: str,
             "node": (port_targets[0]["node_id"] if port_targets else None),
             "operator": actor_email,
             "port_keys": port_keys,
+            "device_keys": device_keys,
+            "keep_device_rule": keep_device_rule,
             "released_bindings": released_bindings,
             "deleted": {
                 "serial_ports": deleted_ports,
@@ -1517,10 +1544,15 @@ def device_purge(session: Session, device_id: str, actor_email: str,
     session.delete(d)
     session.commit()
     logger.info(
-        "占位设备彻底移除: device=%s port_keys=%s operator=%s",
-        device_id, port_keys, actor_email,
+        "占位设备彻底移除: device=%s port_keys=%s device_keys=%s operator=%s",
+        device_id, port_keys, device_keys, actor_email,
     )
-    return {"purged": True, "port_keys": port_keys}
+    return {
+        "purged": True,
+        "port_keys": port_keys,
+        "device_keys": device_keys,
+        "keep_device_rule": keep_device_rule,
+    }
 
 
 def _comres_tombstone_keys(d: Device) -> list[str]:

@@ -355,6 +355,20 @@ def prune_maintenance(session: Session, *, dry_run: bool = False,
                 "request_id": row.id,
             })
 
+    # 5) 1.0.1：陈旧 comres 自动占位 TTL 回收（retire，不写 tombstone）
+    from app.domain import comres as _comres
+
+    stale_ph = _comres.retire_stale_placeholders(
+        session, actor=actor, commit=False,
+    )
+    if stale_ph.get("retired_count"):
+        applied.append({
+            "action": "retire_stale_placeholders",
+            "retired_count": stale_ph["retired_count"],
+            "ttl_days": stale_ph.get("ttl_days"),
+            "device_ids": [r["device_id"] for r in stale_ph.get("retired") or []],
+        })
+
     session.commit()
     return {
         "dry_run": False,
@@ -362,4 +376,9 @@ def prune_maintenance(session: Session, *, dry_run: bool = False,
         **plan,
         "applied": applied,
         "applied_count": len(applied),
+        "stale_placeholders": {
+            "ttl_days": stale_ph.get("ttl_days"),
+            "scanned_count": stale_ph.get("scanned_count", 0),
+            "retired_count": stale_ph.get("retired_count", 0),
+        },
     }

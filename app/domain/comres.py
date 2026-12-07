@@ -57,6 +57,14 @@ AUTO_ALLOCATED_TTL_S = 2 * HEARTBEAT_INTERVAL_S
 # 兼容旧引用：全局兜底 stale（逐节点请用 comres_prune.node_stale_timeout_s）
 NODE_STALE_S = 2 * HEARTBEAT_INTERVAL_S
 
+# 1.0.1：陈旧自动占位 TTL（天）；缺省恒定，settings/env 可覆盖
+COMRES_PLACEHOLDER_TTL_DAYS = 7
+COMRES_PLACEHOLDER_RETIRE_LIMIT = 200
+# 自动占位 owner/registered_by：空 / system / 纯 IP / node_id（wl 前缀）；含 @ 视为人工
+_AUTO_PLACEHOLDER_ACTOR_RE = re.compile(
+    r"^(|system|\d{1,3}(?:\.\d{1,3}){3}|wl[a-f0-9]*)$"
+)
+
 # 不进可分配池、资源池视图灰显
 _INACTIVE_HEALTH = frozenset({"offline", "stale", "superseded"})
 
@@ -1317,11 +1325,21 @@ def _create_device_from_port(session: Session, port: dict,
     sn, mac, ip = _port_identity(port)
     if not sn and not mac:
         raise DomainError("COMRES_NO_IDENTITY", "自动建档需要 sn 或 mac")
-    # 0.54.38 防御下沉：命中 tombstone / ignored 一律拒绝建档，不依赖调用方先查
+    # 0.54.38 / 1.0.1 防御下沉：设备级 + 端口级 tombstone 一律拒绝建档
     if _tombstoned_identity(session, mac=mac, sn=sn):
         raise DomainError(
             "COMRES_TOMBSTONED",
             f"设备已被忽略（tombstone/ignored），拒绝自动建档: sn={sn} mac={mac}",
+        )
+    com_val = str(port.get("com") or port.get("com_name") or "").strip() or None
+    usv = str(port.get("usb_serial") or "").strip() or None
+    if node_id and _tombstoned_port(
+        session, node_id, usb_serial=usv, com_name=com_val,
+    ):
+        raise DomainError(
+            "COMRES_PORT_TOMBSTONED",
+            f"来源端口已被忽略，拒绝自动建档: node={node_id} "
+            f"com={com_val} usb_serial={usv}",
         )
     # 兜底防撞：含 retired 的同 mac / 同 sn → 复用，不 INSERT
     reused = _reuse_retired_by_identity(session, mac=mac, sn=sn, ip=None)
@@ -1340,10 +1358,8 @@ def _create_device_from_port(session: Session, port: dict,
     origin: dict = {}
     if node_id and str(node_id).strip():
         origin["node_id"] = str(node_id).strip()
-    com_val = str(port.get("com") or port.get("com_name") or "").strip()
     if com_val:
         origin["com_name"] = com_val
-    usv = str(port.get("usb_serial") or "").strip()
     if usv:
         origin["usb_serial"] = usv
     eng_config = None
@@ -1524,6 +1540,112 @@ def _retire_orphan_placeholders(session, usb_serial: str | None) -> None:
         _audit(session, "", "comres_placeholder_retired", result="ok",
                detail={"device_id": dev.device_id, "display_name": dev.display_name,
                        "reason": "orphan_serial", "serial": serial})
+
+
+def placeholder_ttl_days() -> int:
+    """陈旧自动占位 TTL（天）：settings/env 优先，非法/缺失回落常量。"""
+    raw = getattr(settings, "comres_placeholder_ttl_days", None)
+    try:
+        val = int(raw) if raw is not None else COMRES_PLACEHOLDER_TTL_DAYS
+    except (TypeError, ValueError):
+        return COMRES_PLACEHOLDER_TTL_DAYS
+    return val if val > 0 else COMRES_PLACEHOLDER_TTL_DAYS
+
+
+def _is_auto_placeholder_actor(value: str | None) -> bool:
+    """owner / registered_by 是否像自动占位写入（空/system/IP/node_id）。"""
+    v = (value or "").strip().lower()
+    if "@" in v:
+        return False
+    return bool(_AUTO_PLACEHOLDER_ACTOR_RE.match(v))
+
+
+def retire_stale_placeholders(
+    session: Session,
+    *,
+    days: int | None = None,
+    limit: int = COMRES_PLACEHOLDER_RETIRE_LIMIT,
+    actor: str = "prune",
+    commit: bool = True,
+) -> dict:
+    """1.0.1：陈旧 comres 自动占位 → retired（不写 tombstone，可复用复活）。
+
+    判定：register_channel=comres_tcp 且 display_name 以 comres- 开头，
+    owner/registered_by 均为自动占位形态，无 active lease，status∈(pending,offline)，
+    last_seen_at < now - TTL。单轮上限 limit（默认 200），幂等。
+    """
+    from app.constants import LeaseState
+    from app.models import Lease
+
+    ttl_days = int(days) if days is not None and int(days) > 0 else placeholder_ttl_days()
+    cap = max(1, min(int(limit or COMRES_PLACEHOLDER_RETIRE_LIMIT), 1000))
+    now = utcnow()
+    cutoff = now - timedelta(days=ttl_days)
+    candidates = (
+        session.query(Device)
+        .filter(Device.register_channel == RegisterChannel.COMRES_TCP)
+        .filter(Device.status.in_([DeviceStatus.PENDING, DeviceStatus.OFFLINE]))
+        .filter(Device.last_seen_at.isnot(None))
+        .filter(Device.last_seen_at < cutoff)
+        .order_by(Device.last_seen_at.asc())
+        .limit(cap * 3)  # 预取后按 actor/lease 过滤，仍保证单轮 ≤cap
+        .all()
+    )
+    scanned: list[dict] = []
+    retired: list[dict] = []
+    for d in candidates:
+        if len(retired) >= cap:
+            break
+        if not str(d.display_name or "").startswith("comres-"):
+            continue
+        if not (
+            _is_auto_placeholder_actor(d.owner)
+            and _is_auto_placeholder_actor(d.registered_by)
+        ):
+            continue
+        active = (
+            session.query(Lease)
+            .filter(Lease.device_id == d.device_id, Lease.state.in_(LeaseState.ACTIVE))
+            .first()
+        )
+        if active is not None:
+            continue
+        brief = {
+            "device_id": d.device_id,
+            "display_name": d.display_name,
+            "mac": d.mac,
+            "sn": d.sn,
+            "last_seen_at": (
+                d.last_seen_at.isoformat() if d.last_seen_at else None
+            ),
+            "status": d.status,
+        }
+        scanned.append(brief)
+        d.status = DeviceStatus.RETIRED
+        d.retired_at = now
+        audit_log.record(
+            session, actor=actor, action="comres_placeholder_auto_retire",
+            device_id=d.device_id,
+            detail={
+                "device_id": d.device_id,
+                "display_name": d.display_name,
+                "mac": d.mac,
+                "sn": d.sn,
+                "last_seen_at": brief["last_seen_at"],
+                "ttl_days": ttl_days,
+            },
+        )
+        retired.append({**brief, "status": DeviceStatus.RETIRED})
+    if commit:
+        session.commit()
+    return {
+        "ok": True,
+        "ttl_days": ttl_days,
+        "scanned": scanned,
+        "retired": retired,
+        "scanned_count": len(scanned),
+        "retired_count": len(retired),
+    }
 
 
 def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,

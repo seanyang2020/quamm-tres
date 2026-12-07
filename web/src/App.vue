@@ -1221,75 +1221,79 @@ async function restoreTombstone(row) {
   }
 }
 
-async function removeDevice(row) {
-  const placeholder = isComresPlaceholder(row)
-  // 0.54.40：comres 占位忽略时可选同时忽略来源端口（默认勾选）
-  const ignorePort = ref(true)
-  let message
-  let title
-  let confirmText
-  if (placeholder) {
-    // 0.54.41：三选项——忽略（保留）/ 彻底移除（清干净）/ 取消
-    message = h('div', null, [
-      h('p', { style: 'margin:0 0 8px' },
-        `确定忽略设备「${row.device_id}」（${row.display_name || ''}）？将不再自动登记；不会删除历史记录，可在忽略名单恢复。`),
-      h('label', { style: 'display:flex;align-items:center;gap:6px;font-size:13px;color:#606266' }, [
-        h('input', {
-          type: 'checkbox',
-          checked: ignorePort.value,
-          onChange: (e) => { ignorePort.value = e.target.checked },
-        }),
-        '同时忽略来源端口（该端口不再自动登记，换板也不重建）',
-      ]),
-    ])
-    title = '忽略（保留记录，可恢复）'
-    confirmText = '忽略'
-  } else {
-    message = `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
-      + '若该设备仍有活动租约，会先标记待下架、租约结束后自动摘除。'
-    title = '移除设备'
-    confirmText = '移除'
-  }
-  let action
+function comresOriginTip(row) {
+  const origin = (row && row.eng_config && row.eng_config.comres_origin) || {}
+  const parts = []
+  if (origin.node_id) parts.push('节点 ' + origin.node_id)
+  if (origin.com_name) parts.push('端口 ' + origin.com_name)
+  if (origin.usb_serial) parts.push('适配器 ' + origin.usb_serial)
+  if (row && row.last_seen_at) parts.push('上次可见 ' + row.last_seen_at)
+  return parts.length ? parts.join(' · ') : '无来源端口记录'
+}
+
+/** 1.0.1：忽略此设备（按 MAC/SN）——只写设备级 tombstone，跨端口生效 */
+async function ignoreDeviceByIdentity(row) {
   try {
-    action = await ElMessageBox.confirm(message, title,
-      placeholder
-        ? {
-            type: 'warning', confirmButtonText: confirmText,
-            cancelButtonText: '彻底移除（清干净）', distinguishCancelAndClose: true,
-          }
-        : { type: 'warning', confirmButtonText: confirmText, cancelButtonText: '取消' },
+    await ElMessageBox.confirm(
+      `按 MAC/SN 忽略「${row.device_id}」（${row.display_name || ''}）。`
+        + '此后任意端口探测到同一身份都不再自动建档；不会删除历史记录，可在忽略名单恢复。'
+        + '本操作不忽略来源端口（其它板插同一口仍可建档）。',
+      '忽略此设备（按 MAC/SN）',
+      { type: 'warning', confirmButtonText: '忽略此设备', cancelButtonText: '取消' },
     )
   } catch (e) {
-    if (e === 'cancel' && placeholder) {
-      // 彻底移除分支
-      return purgeDevice(row)
-    }
     if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '操作失败')
     return
   }
   try {
-    const qs = placeholder && !ignorePort.value ? '?ignore_port=false' : ''
-    await api('/api/devices/' + encodeURIComponent(row.device_id) + qs, { method: 'DELETE' })
-    ElMessage.success(placeholder ? '已忽略，可在忽略名单恢复' : '设备已移除')
+    // ignore_port=true → 域函数 include_port=false，只写设备级
+    await api('/api/devices/' + encodeURIComponent(row.device_id) + '?ignore_port=true', { method: 'DELETE' })
+    ElMessage.success('已按 MAC/SN 忽略，可在忽略名单恢复')
     await loadDevices()
   } catch (e) {
     ElMessage.error(e.message || '操作失败')
   }
 }
 
-// 0.54.41：占位设备彻底移除（硬删 + 端口级忽略），admin only
+async function removeDevice(row) {
+  const placeholder = isComresPlaceholder(row)
+  if (placeholder) {
+    // 1.0.1：占位列表改走「忽略此设备 / 忽略此端口」；彻底移除仍可从详情页触发
+    return ignoreDeviceByIdentity(row)
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定移除设备「${row.device_id}」（${row.ip || ''}）？将注销并从设备列表隐藏；`
+        + '若该设备仍有活动租约，会先标记待下架、租约结束后自动摘除。',
+      '移除设备',
+      { type: 'warning', confirmButtonText: '移除', cancelButtonText: '取消' },
+    )
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '操作失败')
+    return
+  }
+  try {
+    await api('/api/devices/' + encodeURIComponent(row.device_id), { method: 'DELETE' })
+    ElMessage.success('设备已移除')
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(e.message || '操作失败')
+  }
+}
+
+// 0.54.41 / 1.0.1：占位彻底移除（硬删 + 设备级与端口级忽略），admin only
 async function purgeDevice(row) {
   try {
     await ElMessageBox.confirm(
-      `将删除设备「${row.device_id}」（${row.display_name || ''}）及其串口/会话记录，并在该端口加入不再自动登记；审计留档，可在忽略名单恢复端口。`,
+      `将删除设备「${row.device_id}」（${row.display_name || ''}）及其串口/会话记录，`
+        + '并按 MAC/SN 与来源端口写入忽略名单（换口也不再自动建档）；审计留档，可在忽略名单分别恢复。',
       '彻底移除（清干净）',
       { type: 'warning', confirmButtonText: '彻底移除', cancelButtonText: '取消' },
     )
   } catch (e) { return }
   try {
-    const r = await api('/api/devices/' + encodeURIComponent(row.device_id) + '/purge', { method: 'DELETE' })
-    ElMessage.success('已彻底移除；该端口已加入忽略名单，可在忽略名单恢复端口')
+    await api('/api/devices/' + encodeURIComponent(row.device_id) + '/purge', { method: 'DELETE' })
+    ElMessage.success('已彻底移除；设备身份与端口均已加入忽略名单')
     await loadDevices()
     if (devicePage.value && devicePage.value.device_id === row.device_id) {
       backToDeviceCenter()
@@ -1299,7 +1303,7 @@ async function purgeDevice(row) {
   }
 }
 
-// 0.54.40：设备详情页（comres 占位）手动「忽略该端口」
+// 0.54.40 / 1.0.1：忽略此端口（仅端口级 tombstone，不影响其它口）
 async function ignoreDevicePort(row) {
   const origin = (row && row.eng_config && row.eng_config.comres_origin) || {}
   if (!origin.node_id) {
@@ -1308,15 +1312,16 @@ async function ignoreDevicePort(row) {
   }
   try {
     await ElMessageBox.confirm(
-      `确定忽略来源端口？节点 ${origin.node_id} · COM ${origin.com_name || '?'} · 适配器 ${origin.usb_serial || '未知'}。该端口换板/换 MAC 也不再自动登记，可在忽略名单恢复。`,
-      '忽略该端口',
-      { type: 'warning', confirmButtonText: '忽略端口', cancelButtonText: '取消' },
+      `忽略此端口：节点 ${origin.node_id} · COM ${origin.com_name || '?'} · 适配器 ${origin.usb_serial || '未知'}。`
+        + '该 USB 口换板/换 MAC 也不再自动登记；其它端口不受影响。可在忽略名单恢复。',
+      '忽略此端口',
+      { type: 'warning', confirmButtonText: '忽略此端口', cancelButtonText: '取消' },
     )
     await api('/api/comres/tombstones/port', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ node_id: origin.node_id, com_name: origin.com_name || '', usb_serial: origin.usb_serial || '', reason: 'manual' }),
     })
-    ElMessage.success('已忽略该端口，可在忽略名单恢复')
+    ElMessage.success('已忽略此端口，可在忽略名单恢复')
   } catch (e) {
     if (e !== 'cancel') ElMessage.error(e.message || '操作失败')
   }
@@ -6432,7 +6437,7 @@ const legendRole = [
           </div>
           <div class="device-table-wrap">
           <el-table v-if="detailFilteredDevices.length" :data="detailDevices" border size="small" class="device-table" height="min(70vh, 640px)" style="min-width: 1600px" @sort-change="onDeviceSortChange">
-            <el-table-column label="操作" width="200">
+            <el-table-column label="操作" :width="selectedDeviceType === UNCLASSIFIED ? 280 : 220">
               <template #default="{ row }">
                 <el-button v-if="canProbeDevice()" link type="primary" size="small"
                   :loading="probeBusy === row.device_id" @click="probeOne(row)">探测</el-button>
@@ -6447,7 +6452,13 @@ const legendRole = [
                       @click="openDeviceWlBindings(row)">串口</el-button>
                   </span>
                 </el-tooltip>
-                <el-button v-if="me.role === 'admin'" link type="danger" size="small" @click="removeDevice(row)">{{ isComresPlaceholder(row) ? '忽略' : '移除' }}</el-button>
+                <template v-if="me.role === 'admin' && isComresPlaceholder(row)">
+                  <el-button link type="danger" size="small" @click="ignoreDeviceByIdentity(row)">忽略此设备</el-button>
+                  <el-button link type="warning" size="small"
+                    :disabled="!(row.eng_config && row.eng_config.comres_origin && row.eng_config.comres_origin.node_id)"
+                    @click="ignoreDevicePort(row)">忽略此端口</el-button>
+                </template>
+                <el-button v-else-if="me.role === 'admin'" link type="danger" size="small" @click="removeDevice(row)">移除</el-button>
               </template>
             </el-table-column>
             <el-table-column prop="device_id" label="ID" width="115" show-overflow-tooltip>
@@ -6455,9 +6466,12 @@ const legendRole = [
                 <a class="dev-link" href="javascript:;" @click.prevent="openDevicePageFromList(row)">{{ row.device_id }}</a>
               </template>
             </el-table-column>
-            <el-table-column prop="display_name" label="名称" width="130" show-overflow-tooltip>
+            <el-table-column prop="display_name" label="名称" width="160" show-overflow-tooltip>
               <template #default="{ row }">
                 <a class="dev-link" href="javascript:;" @click.prevent="openDevicePageFromList(row)">{{ row.display_name || row.device_id }}</a>
+                <el-tooltip v-if="isComresPlaceholder(row)" :content="comresOriginTip(row)" placement="top">
+                  <el-tag size="small" type="info" effect="plain" style="margin-left:6px;vertical-align:middle">自动占位</el-tag>
+                </el-tooltip>
               </template>
             </el-table-column>
             <el-table-column prop="position_code" label="位置" width="85" show-overflow-tooltip />
@@ -6699,10 +6713,13 @@ const legendRole = [
               @click="openScreenshotHistory(devicePage)">记录</el-button>
             <el-button size="small" :disabled="!devicePage.serial_openable"
               @click="openDeviceWlBindings(devicePage)">串口控制台</el-button>
-            <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="warning"
-              @click="ignoreDevicePort(devicePage)">忽略该端口</el-button>
             <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="danger"
-              @click="purgeDevice(devicePage)">彻底移除该设备并忽略端口</el-button>
+              @click="ignoreDeviceByIdentity(devicePage)">忽略此设备（按 MAC/SN）</el-button>
+            <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="warning"
+              :disabled="!(devicePage.eng_config && devicePage.eng_config.comres_origin && devicePage.eng_config.comres_origin.node_id)"
+              @click="ignoreDevicePort(devicePage)">忽略此端口</el-button>
+            <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="danger"
+              @click="purgeDevice(devicePage)">彻底移除</el-button>
             <el-button size="small" :loading="devicePageLoading || deviceCapsLoading || deviceSerialLoading || devicePowerLoading"
               @click="refreshDevicePage">刷新</el-button>
           </div>
