@@ -110,6 +110,37 @@ def _resolve_adb() -> str:
 
 ADB_BIN = _resolve_adb()
 
+_ADB_CLIENT_VERSION_CACHE: str | None = None
+
+
+def _adb_client_version() -> str:
+    """取 adb 客户端版本串（缓存）。用于把「版本过旧」直接写进失败原因。"""
+    global _ADB_CLIENT_VERSION_CACHE
+    if _ADB_CLIENT_VERSION_CACHE:
+        return _ADB_CLIENT_VERSION_CACHE
+    try:
+        rc, out = _run(["version"], 5)
+        first = (out or "").strip().splitlines()
+        ver = first[1] if len(first) > 1 else (first[0] if first else "unknown")
+    except Exception:  # pragma: no cover - 诊断信息不得影响探测主流程
+        ver = "unknown"
+    _ADB_CLIENT_VERSION_CACHE = f"{ver} @{ADB_BIN}"
+    return _ADB_CLIENT_VERSION_CACHE
+
+
+def _shell_dead_message(raw: str) -> str:
+    """1.0.5：shell 探针失败时的可诊断文案。
+
+    最常见根因是宿主 adb 客户端过老（1.0.39）与设备 adbd 协议不匹配，
+    表现恒为 ``device offline``，直接报到界面上，省掉一轮人工排查。
+    """
+    base = "adb 已连接但 shell 无响应（adbd exec 异常）"
+    blob = (raw or "").lower()
+    if "offline" in blob:
+        return f"{base}：设备报 offline，多半是 adb 客户端过旧（当前 {_adb_client_version()}，需 1.0.41+）"
+    return f"{base}（adb {_adb_client_version()}）"
+
+
 # v0.28.2：shell 活性探针。大写 + 双下划线，不会被 _TOKEN_RE / _MAC_RE 误命中。
 _SHELL_PROBE = "echo __TRES_SHELL_OK__"
 _SHELL_OK_MARK = "__TRES_SHELL_OK__"
@@ -620,13 +651,13 @@ class RealXosProber:
                         address, product_name,
                     )
                 else:
-                    probe_error = "adb 已连接但 shell 无响应（adbd exec 异常）"
+                    probe_error = _shell_dead_message(alive_out)
                     logger.info(
                         "real probe shell dead %s (interactive fallback failed): %s",
                         address, (alive_out or "")[:120],
                     )
             elif not shell_ok:
-                probe_error = "adb 已连接但 shell 无响应（adbd exec 异常）"
+                probe_error = _shell_dead_message(alive_out)
                 logger.info("real probe shell dead %s: %s", address, (alive_out or "")[:120])
 
             # 3) 常规路径：逐个读文件（交互式回退已采到则跳过，保证正常设备零行为变化）
@@ -712,7 +743,7 @@ class RealXosProber:
         if shell_ok:
             probe_error = None
         elif not probe_error:
-            probe_error = "adb 已连接但 shell 无响应（adbd exec 异常）"
+            probe_error = _shell_dead_message(alive_out)
         return self._result(
             ProbeResult, level, fixed_mac, product_name, eth_mac, wlan_mac,
             storage_type, has_wifi, board_dt, firmware_version,

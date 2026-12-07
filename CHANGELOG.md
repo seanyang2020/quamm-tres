@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.5 — 探测失败原因自诊断（adb 客户端过旧）
+
+### 现象
+`172.16.60.26:37171`（红米 Redmi 14R 5G）201 能 adb connect，但 TRES 探测恒为 L0/offline，
+报「adb 已连接但 shell 无响应（adbd exec 异常）」，看不出根因。
+
+### 根因
+201 宿主只有 Ubuntu 包的 adb 1.0.39，与该机 adbd 协议不匹配 → `adb devices` 恒 offline。
+换成 platform-tools 1.0.41 后同一地址立刻 `device` 且 shell 正常（本机 Windows 侧 1.0.41 复现同理）。
+
+### 修复
+- 运维：201 安装 `/opt/platform-tools/adb`（1.0.41）+ `/usr/local/bin/adb` 软链；WSL 安装 `~/opt/platform-tools/adb`。
+- 代码：`prober_real._shell_dead_message()` 把 adb 客户端版本/路径写进失败原因，
+  offline 时直接提示「多半是 adb 客户端过旧，需 1.0.41+」。
+
 ## 1.0.4 — exec-out 被 adbd 拒绝时回退 shell
 
 ### 现象
