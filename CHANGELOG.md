@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.7 — Knock 项目名单改为从设备工程名下拉选择（不再手填）
+
+### 现象
+设置页「Knock 项目名单」的 project_name 是自由输入框，容易手误（大小写/拼写）导致 knock 精确匹配失效，
+而实际可选值本来只有设备台账里那十几个工程名。
+
+### 修复
+- 候选项取自 `GET /api/dashboard` 的 `projects`（按 `Device.project_name` 分组），过滤空值与 `-`；
+  进入设置页时加载一次，失败静默。
+- project_name 列改为 `el-select`（`filterable`、`allow-create=false`），行内自动排除其它行已选项；
+  `*`（通配，仅注册前按 IP 探测）作为固定选项，至多一条。
+- 「添加一项」在无可用工程时禁用并提示；保存前校验空值/重复并中止。
+- 后端校验与 knock 逻辑未改。
+
 ## 1.0.6 — COMRes 页 5s 静默轮询；探测可敲门拉起 adbd（按项目配置）
 
 ### 现象
