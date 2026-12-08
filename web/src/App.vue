@@ -1512,12 +1512,15 @@ function enterComRes() {
   ctrlresCard.value = 'comres'
   loadComresForCurrentTab()
   syncCtrlresHash()
+  startComresPoll()
+  kickComresRefresh()
 }
 
 function onCtrlresCardChange(name) {
   const card = name === 'powerres' ? 'powerres' : name === 'settings' ? 'settings' : 'comres'
   ctrlresCard.value = card
   syncCtrlresHash()
+  if (card !== 'comres') stopComresPoll()
   if (card === 'powerres') enterPowerRes()
   else if (card === 'settings') loadComresForCurrentTab()
   else enterComRes()
@@ -5267,6 +5270,140 @@ function prKickRefresh() {
   }
 }
 
+// ---------------- COMRes 5s 静默轮询（页面激活 + 可见 + 原地 diff） ----------------
+// 静默刷新只写数据数组：不设 comresLoading、不弹 toast、不清空列表、不碰筛选/选中/详情/表单。
+const COMRES_POLL_INTERVAL_MS = 5000
+const COMRES_POLL_FAIL_THRESHOLD = 3
+const COMRES_POLL_BACKOFF_MS = 15000
+let comresPollTimer = null
+let comresPollIntervalMs = COMRES_POLL_INTERVAL_MS
+let comresPollFailCount = 0
+let comresSilentBusy = false
+let comresLastKickMs = 0
+
+/** COMRes 卡片是否处于激活可见状态 */
+function comresPageActive() {
+  return active.value === 'ctrlres' && ctrlresCard.value === 'comres'
+}
+
+/** 稳定键：node_id + com_key/endpoint + slot/com，保证原地 diff 命中同一行 */
+function comresRowKey(r) {
+  if (!r) return ''
+  const nid = String(r.node_id || '')
+  const ck = String(r.com_key || r.endpoint || '')
+  const slot = r.slot != null ? String(r.slot) : ''
+  const com = String(r.com || r.com_name || '')
+  return nid + '|' + ck + '|' + slot + '|' + com
+}
+
+/** 原地 patch：只更新变化行、增删差异行，保留行对象与数组引用 */
+function comresPatchRows(target, next, keyOf) {
+  const list = target.value || []
+  const byKey = new Map()
+  for (const it of list) {
+    const k = keyOf(it)
+    if (k) byKey.set(k, it)
+  }
+  const seen = new Set()
+  for (const row of (next || [])) {
+    const k = keyOf(row)
+    if (!k) continue
+    seen.add(k)
+    const cur = byKey.get(k)
+    if (cur) {
+      if (JSON.stringify(cur) !== JSON.stringify(row)) Object.assign(cur, row)
+    } else {
+      list.push(row)
+    }
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!seen.has(keyOf(list[i]))) list.splice(i, 1)
+  }
+}
+
+function comresPatchResources(r) {
+  const data = r || {}
+  comresPatchRows(comresAllocated, data.allocated, comresRowKey)
+  comresPatchRows(comresBound, data.bound, comresRowKey)
+  comresPatchRows(comresPool, data.pool, comresRowKey)
+  comresPatchRows(comresInactive, data.inactive, comresRowKey)
+  const rs = data.reach_summary || {}
+  const total = Number(rs.total) || 0
+  const ok = Number(rs.ok) || 0
+  const fail = Number(rs.fail) || 0
+  const prev = comresReachSummary.value || {}
+  if (prev.total !== total || prev.ok !== ok || prev.fail !== fail) {
+    comresReachSummary.value = { total, ok, fail }
+  }
+}
+
+function comresPatchNodes(nodes) {
+  comresPatchRows(wlNodes, nodes, (n) => String((n && n.node_id) || ''))
+}
+
+async function comresSilentRefresh(tab = comresTab.value) {
+  if (!comresPageActive() || comresSilentBusy) return
+  comresSilentBusy = true
+  let ok = true
+  try {
+    if (tab === 'nodes') {
+      // 节点页的在线口数/占用标签取自资源池数据：两个接口必须一起静默拉
+      const [nodes, res] = await Promise.all([
+        api('/api/wirelog/nodes'),
+        api('/api/comres/resources'),
+      ])
+      comresPatchNodes(nodes)
+      comresPatchResources(res)
+    } else if (tab === 'pool') {
+      comresPatchResources(await api('/api/comres/resources'))
+    }
+    // bundles 等 tab 不轮询列表，仅维持成功计数
+  } catch (e) {
+    ok = false
+  } finally {
+    comresSilentBusy = false
+  }
+  if (ok) {
+    comresPollFailCount = 0
+    comresPollIntervalMs = COMRES_POLL_INTERVAL_MS
+  } else {
+    comresPollFailCount += 1
+    if (comresPollFailCount >= COMRES_POLL_FAIL_THRESHOLD) {
+      comresPollIntervalMs = COMRES_POLL_BACKOFF_MS
+    }
+  }
+  if (comresPollTimer) {
+    clearInterval(comresPollTimer)
+    comresPollTimer = setInterval(comresPollTick, comresPollIntervalMs)
+  }
+}
+
+function comresPollTick() {
+  if (document.visibilityState !== 'visible' || !comresPageActive()) return
+  comresSilentRefresh()
+}
+
+function startComresPoll() {
+  if (comresPollTimer) return
+  comresPollTimer = setInterval(comresPollTick, comresPollIntervalMs)
+}
+
+function stopComresPoll() {
+  if (comresPollTimer) {
+    clearInterval(comresPollTimer)
+    comresPollTimer = null
+  }
+}
+
+/** 进页/回前台立即静默一次；1s 内合并重复 kick，避免与 timer/visibility 双打 */
+function kickComresRefresh() {
+  if (document.visibilityState !== 'visible' || !comresPageActive()) return
+  const now = Date.now()
+  if (now - comresLastKickMs < 1000) return
+  comresLastKickMs = now
+  comresSilentRefresh()
+}
+
 // ---------------- 0.54.46：增量消费（/changes 10s 轮询） ----------------
 // 开关：localStorage.powresIncremental==='1' 或 URL ?powres_incr=1；默认关，
 // 关闭时行为与 0.54.44 完全一致（5s 全量轮询）。开启后 PowerRes 激活且可见时
@@ -5845,6 +5982,7 @@ function switchPage(key) {
     }
   }
   active.value = key
+  if (key !== 'ctrlres') stopComresPoll()
   if (key === 'devices') {
     goDevices()
     loadDevices()
@@ -5919,13 +6057,27 @@ onMounted(() => {
   window.addEventListener('hashchange', () => { resolveLegacyRoute() })
   // 回到窗口/切回设备中心时刷新一次串口统计，避免页面长时间挂着显示旧值
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && me.value) loadComresResources(0)
+    // 回前台：COMRes 走静默入口（与 timer 共用 busy/1s 合并，避免双打）；设备中心保留原一次性刷新
+    if (!document.hidden && me.value) {
+      if (comresPageActive()) kickComresRefresh()
+      else if (active.value === 'devices') loadComresResources(0)
+    }
     // 0.54.43：PowerRes 页面隐藏暂停轮询（prPollTick 自身判可见性）；回来立刻刷一次
     if (!document.hidden && prPageActive()) prSilentRefresh()
   })
 })
 onUnmounted(() => {
   stopLeaseTick()
+  stopComresPoll()
+})
+// 进入/离开 COMRes 卡片：启停静默轮询；进入时立即静默一次
+watch(() => comresPageActive(), (v) => {
+  if (v) {
+    startComresPoll()
+    kickComresRefresh()
+  } else {
+    stopComresPoll()
+  }
 })
 watch(active, (v) => {
   if (v === 'devices' && me.value) loadComresResources(0)
