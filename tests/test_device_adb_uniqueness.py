@@ -177,6 +177,22 @@ def test_duplicate_devices_not_claimable_and_skipped_by_leasing(db):
     s.close()
 
 
+def test_list_devices_claimable_only_excludes_duplicates(db):
+    """1.1.1：claimable_only 预过滤与 _public_device 同口径，不含 duplicate。"""
+    _mk_device(db, "dev_dup_a", "10.0.0.30", status="available")
+    _mk_device(db, "dev_dup_b", "10.0.0.30", status="available")
+    _mk_device(db, "dev_solo", "10.0.0.31", status="available")
+    s = db.session()
+    rows = catalog.list_devices(s, claimable_only=True, limit=999)
+    ids = {r["device_id"] for r in rows}
+    assert "dev_solo" in ids
+    assert "dev_dup_a" not in ids
+    assert "dev_dup_b" not in ids
+    assert all(r.get("claimable") is True for r in rows)
+    assert all(not (r.get("config") or {}).get("duplicate_ids") for r in rows)
+    s.close()
+
+
 def test_find_adb_duplicate_ids_shared_with_check_device(db):
     _mk_device(db, "dev_x", "10.0.0.30", mac="aa:bb:cc:dd:ee:10")
     _mk_device(db, "dev_y", "10.0.0.30", mac="aa:bb:cc:dd:ee:11")

@@ -6,14 +6,17 @@
 1. 指纹态 state：fingerprinted（有 build-info）/ legacy（能连但老固件）/ unknown
 2. 机型-配置 verdict：ProductType.defconfig（期望）vs build_info.gz_filename（实际）
 3. 机型-实况（弱检测）：model_class vs 探测到的 project_name，legacy 设备也适用
-4. 重复登记：同 ADB 地址、或同 config_sha256 出现多个 device_id
+4. 重复登记：同 ADB 地址（ip+adb_port）或同 MAC 出现多个 device_id
+   （同 config_sha256 / sha8 只说明同镜像，多板共用合法，不算重复）
 
-原则：只打标，不改变设备可用性（不阻断申领、不改变 health/status）。
+重复登记在 check_device 中打标；自 0.54.35 起 catalog/leasing 另以
+``find_adb_duplicate_ids`` 将重复设备置 ``claimable=false`` 并从分配池排除。
 """
 from __future__ import annotations
 
 import json
 import logging
+from collections import defaultdict
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -62,7 +65,7 @@ def _other_devices(session: Session, d: Device):
 def find_adb_duplicate_ids(session: Session, d: Device) -> list[str]:
     """公共口径：与 d 同 ADB 地址（ip+adb_port）或同 MAC 的其它非 retired 设备。
 
-    供 check_device 打标（只读提示）与 catalog/leasing 的可申请闸复用，
+    供 check_device 打标与 catalog/leasing 的可申请闸复用（0.54.35），
     避免两处口径漂移。返回排序去重后的 device_id 列表。
     """
     dup_ids: list[str] = []
@@ -76,6 +79,36 @@ def find_adb_duplicate_ids(session: Session, d: Device) -> list[str]:
         if my_mac and other_mac and other_mac.strip().lower() == my_mac:
             dup_ids.append(other_id)
     return sorted(set(dup_ids))
+
+
+def devices_with_adb_duplicates(session: Session) -> set[str]:
+    """一次查询标出所有「存在 ADB/MAC 重复」的非 retired device_id。
+
+    与 ``find_adb_duplicate_ids`` 同口径，供 ``list_devices(claimable_only=True)``
+    批量预过滤，避免对每台设备再扫全表。
+    """
+    rows = (
+        session.query(Device.device_id, Device.ip, Device.adb_port, Device.mac)
+        .filter(Device.status != "retired")
+        .all()
+    )
+    by_addr: dict[tuple[str, int], list[str]] = defaultdict(list)
+    by_mac: dict[str, list[str]] = defaultdict(list)
+    for did, ip, port, mac in rows:
+        ip_n = (ip or "").strip()
+        if ip_n:
+            by_addr[(ip_n, port or 5555)].append(did)
+        mac_n = (mac or "").strip().lower()
+        if mac_n:
+            by_mac[mac_n].append(did)
+    dup: set[str] = set()
+    for ids in by_addr.values():
+        if len(ids) > 1:
+            dup.update(ids)
+    for ids in by_mac.values():
+        if len(ids) > 1:
+            dup.update(ids)
+    return dup
 
 
 def check_device(session: Session, d: Device) -> dict[str, Any]:

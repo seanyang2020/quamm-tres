@@ -523,7 +523,7 @@ def _public_device(
         data["capabilities_summary"] = capabilities_summary
     # v0.31：工程配置指纹与一致性结论（Agent 视图也给精简版，便于申请前自查）
     data["config"] = consistency.check_device(session, d)
-    # v0.54.32：重复登记闸——同 ADB 地址/MAC 存在其它非 retired 设备时不可申请。
+    # v0.54.35：重复登记闸——同 ADB 地址/MAC 存在其它非 retired 设备时不可申请。
     # 与 leasing._find_available 的过滤同口径（consistency.find_adb_duplicate_ids），
     # 展示与分配两道闸并行。
     dup_ids = data["config"].get("duplicate_ids") or []
@@ -580,10 +580,15 @@ def list_devices(
     devices = q.order_by(Device.device_id).all()
     if claimable_only:
         # 只把"当前真正可申请"的设备返回给 Agent，避免拿到连不上的机器。
+        # 与 _public_device 同口径：status/health/locked + 排除 ADB/MAC 重复登记（0.54.35 / 1.1.1）。
         allow_suspect = bool(get_runtime_value(session, "allow_apply_when_suspect"))
+        from app.domain import consistency as _consistency
+        dup_ids = _consistency.devices_with_adb_duplicates(session)
         devices = [
             d for d in devices
-            if is_claimable(d.status, d.health_level, allow_suspect) and not d.locked
+            if is_claimable(d.status, d.health_level, allow_suspect)
+            and not d.locked
+            and d.device_id not in dup_ids
         ]
     devices = devices[:limit]
     lease_map: dict[str, dict] = {}

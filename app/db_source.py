@@ -7,7 +7,7 @@
 - 版本目录特征词提炼、按 feature 关键字（AND）过滤版本/包名；
 - 列出/下载 CURRENT*.gz 包（同版本多包时优先 debug，否则最大包，对齐 dbxostest）；
 - 解压并定位 qmimages/script.ini；
-- 读取设备当前 DB 版本（adb shell /.DB_*）；
+- 读取设备当前 DB 版本（优先 /.DB_* marker；无命中时兜底 /system/version、/etc/version）；
 - 经 xosadb2update 执行 DB 版本升级。
 
 只依赖标准库 + 系统 adb/xosadb2update，不引入 CLI/邮件/HTML 报告等外围逻辑。
@@ -423,6 +423,23 @@ def list_packages(
 
 # ---------------- 设备当前 DB 版本 ----------------
 
+# 合并一次 shell：marker 列表 + /system/version + /etc/version（段间用标记切分）。
+_DBV_MARK = "__TRES_DBV__"
+_DBV_SHELL = (
+    "ls -1 /.DB_* 2>/dev/null; "
+    f"echo {_DBV_MARK}; "
+    "cat /system/version 2>/dev/null; "
+    f"echo {_DBV_MARK}; "
+    "cat /etc/version 2>/dev/null"
+)
+# 常见串：DB_V1.0.0-default_5f21098-unknown_unknown_20261207_094359
+# 只抽 build_id / built_at，不猜 J 数字 version。
+_SYS_VER_TAIL_RE = re.compile(
+    r"_([0-9a-f]{7,40})-.+_(\d{8}_\d{6})\s*$",
+    re.IGNORECASE,
+)
+
+
 def _adb(addr: str, cmd: list[str], timeout: int = 8) -> tuple[int, str]:
     full = ["timeout", str(timeout), "adb", *cmd]
     try:
@@ -432,11 +449,79 @@ def _adb(addr: str, cmd: list[str], timeout: int = 8) -> tuple[int, str]:
         return 124, "adb 超时"
 
 
+def _first_usable_version_line(text: str | None) -> str | None:
+    """取版本文件首个非空、非明显错误行。"""
+    for line in (text or "").replace("\r", "\n").split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith("cat:") or "no such file" in low or "permission denied" in low:
+            continue
+        return s
+    return None
+
+
+def _parse_system_version_fields(raw: str | None) -> dict:
+    """从 /system|/etc version 原文解析可选 build_id / built_at；失败只保留 raw。"""
+    text = (raw or "").strip() or None
+    out = {
+        "system_version": text,
+        "raw": text,
+        "build_id": None,
+        "built_at": None,
+    }
+    if not text:
+        return out
+    m = _SYS_VER_TAIL_RE.search(text)
+    if m:
+        out["build_id"] = m.group(1).lower()
+        out["built_at"] = m.group(2)
+    return out
+
+
+def _split_dbv_shell_output(out: str) -> tuple[str, str, str]:
+    """按 __TRES_DBV__ 切成 marker / system / etc 三段（缺段为空串）。"""
+    parts = (out or "").split(_DBV_MARK)
+    marker = parts[0] if parts else ""
+    system = parts[1] if len(parts) > 1 else ""
+    etc = parts[2] if len(parts) > 2 else ""
+    return marker, system, etc
+
+
 def device_db_version(ip: str, port: int = 5555, project: str | None = None) -> dict:
+    """读取设备当前 DB 版本。
+
+    优先解析 ``/.DB_*`` marker 得到整数 ``version``（``source=db_marker``）。
+    无命中时兜底 ``/system/version``，再试 ``/etc/version``（``source=system_version``），
+    返回 ``system_version`` / ``raw`` / 可选 ``build_id`` / ``built_at``；
+    不把包名 J 号写成 ``version``。全失败则 ``source=none``，不抛异常。
+    """
     addr = f"{ip}:{port}"
-    _adb(addr, ["connect", addr], timeout=6)
-    rc, out = _adb(addr, ["-s", addr, "shell", "ls -1 /.DB_* 2>/dev/null"], timeout=8)
-    files = [os.path.basename(x.strip()) for x in out.splitlines() if x.strip().startswith(".DB_")]
+    try:
+        _adb(addr, ["connect", addr], timeout=6)
+        _rc, out = _adb(
+            addr, ["-s", addr, "shell", _DBV_SHELL], timeout=8,
+        )
+    except Exception as e:  # adb/子进程异常：降级为空结果，避免 MCP 500
+        logger.warning("device_db_version adb failed ip=%s: %s", ip, e)
+        return {
+            "ip": ip,
+            "version": None,
+            "files": [],
+            "system_version": None,
+            "raw": None,
+            "build_id": None,
+            "built_at": None,
+            "source": "none",
+        }
+
+    marker_out, system_out, etc_out = _split_dbv_shell_output(out)
+    files = [
+        os.path.basename(x.strip())
+        for x in marker_out.splitlines()
+        if x.strip().startswith(".DB_")
+    ]
     found = []
     for f in files:
         m = re.match(r"\.DB_(.+?)_(\d+)(?:_(\d+))?$", f)
@@ -444,10 +529,38 @@ def device_db_version(ip: str, port: int = 5555, project: str | None = None) -> 
             proj, ver, ts = m.group(1), int(m.group(2)), m.group(3)
             if project is None or project == proj or project.startswith(proj):
                 found.append({"project": proj, "version": ver, "timestamp": ts, "file": f})
-    if not found:
-        return {"ip": ip, "version": None, "files": files}
-    top = max(found, key=lambda x: x["version"])
-    return {"ip": ip, "version": top["version"], "detail": top, "all": found}
+    if found:
+        top = max(found, key=lambda x: x["version"])
+        # 有 marker：旧契约字段 + source（不附带 system_*，保持既有键集兼容）
+        return {
+            "ip": ip,
+            "version": top["version"],
+            "detail": top,
+            "all": found,
+            "source": "db_marker",
+        }
+
+    raw_line = _first_usable_version_line(system_out) or _first_usable_version_line(etc_out)
+    if raw_line:
+        fields = _parse_system_version_fields(raw_line)
+        return {
+            "ip": ip,
+            "version": None,
+            "files": files,
+            **fields,
+            "source": "system_version",
+        }
+
+    return {
+        "ip": ip,
+        "version": None,
+        "files": files,
+        "system_version": None,
+        "raw": None,
+        "build_id": None,
+        "built_at": None,
+        "source": "none",
+    }
 
 
 # ---------------- 下载 / 解压 ----------------

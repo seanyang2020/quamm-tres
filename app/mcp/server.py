@@ -782,7 +782,14 @@ def res_db_versions(source: str = "daily", project_path: str = "",
 @mcp.tool()
 def res_db_device_version(device_id: str | None = None, ip: str | None = None,
                           port: int = 5555, project: str | None = None) -> dict:
-    """读取设备当前 DB 版本（adb shell /.DB_*），可按 device_id 或 ip:port 定位。"""
+    """读取设备当前 DB 版本，可按 device_id 或 ip:port 定位。
+
+    优先 ``/.DB_*`` marker → ``version``（int）+ ``detail``/``all``，``source=db_marker``。
+    无 marker 时兜底 ``/system/version``（再试 ``/etc/version``）：``version=null``，
+    附 ``system_version``/``raw`` 及可选解析的 ``build_id``/``built_at``，
+    ``source=system_version``；不猜 J 号、不伪造数字 version。
+    全失败 ``source=none``，仍返回 ``ip``/``version``/``files`` 最小结构。
+    """
     try:
         session = SessionLocal()
         try:

@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.1 — DB 版本兜底读 /system/version；claimable_only 排除重复登记
+
+### 修复：`res_db_device_version` 无 `/.DB_*` 时不再只回 `version=null`
+- 来源 feedback `fb_8cf1a95564d2`：qm10xd 等机型升级成功后板端无 marker，
+  MM `verify_db_version` 误报无数字 build。
+- `db_source.device_db_version`：一次 adb shell 合并 `ls /.DB_*` +
+  `cat /system/version` + `cat /etc/version`；有 marker 时仍返回整数
+  `version`/`detail`/`all`，并标 `source=db_marker`（旧键集兼容）。
+- 无 marker：`version=null`，附 `system_version`/`raw` 及可选解析的
+  `build_id`/`built_at`（如 `5f21098`、`20261207_094359`），
+  `source=system_version`；解析失败只给 raw，**不猜 J 号、不伪造 version**。
+- 全失败 `source=none`，返回最小结构，不 500。
+- MCP `res_db_device_version` docstring 同步；`res_db_upgrade` 的
+  before/after 自动带新字段。
+
+### 硬化：`list_devices(claimable_only=True)` 与可申请闸同口径
+- 预过滤一次查询排除 ADB/MAC 重复登记设备（`consistency.devices_with_adb_duplicates`），
+  与 `_public_device` / leasing 的 0.54.35 闸一致，避免列表仍露出
+  `claimable=false` 的 duplicate 项。
+
+### 文档：重复闸版本注释与 consistency 模块说明
+- `leasing` / `consistency` / `_public_device` 注释中误写的 v0.54.32 改为 0.54.35；
+  consistency 模块头不再写「只打标不改变可用性」或按 sha256 全局判重。
+
 ## 1.1.0 — 占用表设备列紧凑三行；web 续租/释放；lease.origin 与 label 不覆写
 
 ### B · 占用表 / `/api/leases` 扩字段
