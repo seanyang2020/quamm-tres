@@ -3248,6 +3248,10 @@ function listPowerLeaseBlocked(row) {
 // ---- Web 短租：能力卡三态 + 点击自动申请 5 分钟 ----
 const leaseNowMs = ref(Date.now())
 const leaseApplyBusy = ref(false)
+const leaseRenewBusy = ref(false)
+// 设备页「手动申请」TTL（5/30/60）；与 ensureDeviceLease 自动短租解耦（后者固定 5）
+const deviceManualLeaseTtl = ref(5)
+const DEVICE_MANUAL_LEASE_TTLS = [5, 30, 60]
 let leaseTickTimer = null
 
 function deviceLeaseRemainMs(d) {
@@ -3267,6 +3271,13 @@ function deviceLeaseRemainText(d) {
   return s ? (m + ' 分 ' + s + ' 秒') : (m + ' 分钟')
 }
 
+function leaseOriginLabel(origin) {
+  const o = String(origin || '').trim().toLowerCase()
+  if (o === 'web' || o === 'web_admin') return 'Web'
+  if (o === 'agent') return 'Agent'
+  return o ? o : '—'
+}
+
 function deviceLeaseBanner() {
   const d = devicePage.value
   if (!d) return null
@@ -3275,6 +3286,7 @@ function deviceLeaseBanner() {
     return {
       kind: 'other',
       text: '已被 ' + d.holder_email + ' 租用 · 剩 ' + deviceLeaseRemainText(d),
+      origin: d.lease_origin,
     }
   }
   if (d.lease_is_mine && d.lease_id) {
@@ -3282,6 +3294,8 @@ function deviceLeaseBanner() {
       kind: 'mine',
       text: '已租用（你）· 剩 ' + deviceLeaseRemainText(d),
       leaseId: d.lease_id,
+      origin: d.lease_origin,
+      expiresAt: d.lease_expires_at,
     }
   }
   return { kind: 'none', text: '操作前将自动申请 5 分钟短租' }
@@ -3299,6 +3313,7 @@ async function refreshDeviceLeaseFields(deviceId) {
         lease_id: row.lease_id,
         lease_expires_at: row.lease_expires_at,
         lease_state: row.lease_state,
+        lease_origin: row.lease_origin,
         lease_is_mine: row.lease_is_mine,
         status: row.status,
       }
@@ -3312,6 +3327,7 @@ async function refreshDeviceLeaseFields(deviceId) {
         lease_id: row.lease_id,
         lease_expires_at: row.lease_expires_at,
         lease_state: row.lease_state,
+        lease_origin: row.lease_origin,
         lease_is_mine: row.lease_is_mine,
         status: row.status,
       }
@@ -3346,6 +3362,7 @@ async function ensureDeviceLease(deviceId) {
   }
   leaseApplyBusy.value = true
   try {
+    // 自动短租路径固定 5 分钟，故意不读 deviceManualLeaseTtl，避免与手动申请选择器行为分裂。
     const out = await api('/api/leases/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3366,20 +3383,175 @@ async function ensureDeviceLease(deviceId) {
   }
 }
 
-async function releaseMyDeviceLease() {
+async function applyManualDeviceLease() {
+  const id = String(devicePageId.value || '').trim()
+  if (!id) return
+  if (leaseApplyBusy.value) return
+  const ttl = Number(deviceManualLeaseTtl.value) || 5
+  leaseApplyBusy.value = true
+  try {
+    await api('/api/leases/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: id,
+        ttl_minutes: ttl,
+        purpose: 'WebUI 手动申请',
+      }),
+    })
+    await refreshDeviceLeaseFields(id)
+    const maxM = Number(settingsForm.lease_max_minutes) || 240
+    const tip = ttl > maxM
+      ? ('已申请（后端夹至 lease_max=' + maxM + ' 分钟）')
+      : ('已申请 ' + ttl + ' 分钟租约')
+    ElMessage.success(tip)
+  } catch (e) {
+    if (e && (e.status === 409 || e.code === 'DEVICE_BUSY')) {
+      const holder = (e.detail && e.detail.holder) || ''
+      ElMessage.error(holder ? ('设备已被 ' + holder + ' 租用') : (e.apiMessage || e.message || '设备已被租用'))
+      await refreshDeviceLeaseFields(id)
+      return
+    }
+    ElMessage.error(String((e && (e.apiMessage || e.message)) || e))
+  } finally {
+    leaseApplyBusy.value = false
+  }
+}
+
+async function renewLeaseById(leaseId, { refreshDeviceId = null } = {}) {
+  const id = String(leaseId || '').trim()
+  if (!id) return
+  if (leaseRenewBusy.value) return
+  leaseRenewBusy.value = true
+  try {
+    const body = await api('/api/leases/' + encodeURIComponent(id) + '/renew', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ extra_minutes: 30 }),
+    })
+    ElMessage.success('已续租 +30 分' + (body && body.expires_at ? (' · 到期 ' + formatLocal(body.expires_at)) : ''))
+    await loadLeases()
+    if (refreshDeviceId) await refreshDeviceLeaseFields(refreshDeviceId)
+    else if (devicePage.value && devicePage.value.lease_id === id) {
+      await refreshDeviceLeaseFields(devicePage.value.device_id)
+    }
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error(String((e && (e.apiMessage || e.message)) || e))
+  } finally {
+    leaseRenewBusy.value = false
+  }
+}
+
+async function renewMyDeviceLease() {
   const d = devicePage.value
   if (!d || !d.lease_id || !d.lease_is_mine) return
+  await renewLeaseById(d.lease_id, { refreshDeviceId: d.device_id })
+}
+
+async function releaseLeaseById(leaseId, { refreshDeviceId = null } = {}) {
+  const id = String(leaseId || '').trim()
+  if (!id) return
   try {
-    await api('/api/leases/' + encodeURIComponent(d.lease_id) + '/release', {
+    await api('/api/leases/' + encodeURIComponent(id) + '/release', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     })
     ElMessage.success('已释放租约')
-    await refreshDeviceLeaseFields(d.device_id)
+    await loadLeases()
+    if (refreshDeviceId) await refreshDeviceLeaseFields(refreshDeviceId)
+    else if (devicePage.value && devicePage.value.lease_id === id) {
+      await refreshDeviceLeaseFields(devicePage.value.device_id)
+    }
+    await loadDevices()
   } catch (e) {
-    ElMessage.error(String((e && e.message) || e))
+    ElMessage.error(String((e && (e.apiMessage || e.message)) || e))
   }
+}
+
+async function releaseMyDeviceLease() {
+  const d = devicePage.value
+  if (!d || !d.lease_id || !d.lease_is_mine) return
+  await releaseLeaseById(d.lease_id, { refreshDeviceId: d.device_id })
+}
+
+function isMyLeaseRow(row) {
+  if (!me.value || !row) return false
+  return !!row.email && row.email === me.value.email
+}
+
+function leaseMaxTip() {
+  const maxM = Number(settingsForm.lease_max_minutes) || 240
+  return '单次续 +30 分；到期不超过 lease_max=' + maxM + ' 分钟'
+}
+
+function healthDotClass(level) {
+  const lv = String(level || '').toUpperCase()
+  if (lv === 'L3') return 'sched-health-dot sched-health-dot--ok'
+  if (lv === 'L2' || lv === 'L1') return 'sched-health-dot sched-health-dot--warn'
+  if (lv) return 'sched-health-dot sched-health-dot--bad'
+  return ''
+}
+
+function leaseComSummary(row) {
+  const coms = (row && row.coms) || []
+  if (!coms.length) return null
+  const first = coms[0]
+  const com = first.com || ('slot' + first.slot)
+  const role = first.role ? ('@' + first.role) : ''
+  const head = 'COM' + String(com).replace(/^COM/i, '') + role
+  const extra = coms.length > 2 ? (' +' + (coms.length - 1)) : (coms.length > 1 ? (' +' + (coms.length - 1)) : '')
+  const tip = coms.map((c) => {
+    const name = c.com || ('slot' + c.slot)
+    const parts = [name]
+    if (c.role) parts.push('role=' + c.role)
+    if (c.baud != null) parts.push('baud=' + c.baud)
+    return parts.join(' ')
+  }).join('\n')
+  // COM>2 → COM30@log +N；≤2 只展示首路（tooltip 仍含全部）
+  const label = coms.length > 2 ? (head + ' +' + (coms.length - 1)) : head
+  return { label: label || head + extra, tip }
+}
+
+function leasePwrSummary(row) {
+  const pwrs = (row && row.powercom) || []
+  if (!pwrs.length) return null
+  const first = pwrs[0]
+  const head = 'PWR ' + (first.power_dev || '—') + (first.channel != null ? (' CH' + first.channel) : '')
+  const tip = pwrs.map((p) => {
+    const parts = [p.power_dev || '—']
+    if (p.channel != null) parts.push('CH' + p.channel)
+    if (p.label) parts.push(p.label)
+    if (p.endpoint) parts.push(p.endpoint)
+    if (p.enabled === false) parts.push('disabled')
+    return parts.join(' ')
+  }).join('\n')
+  const label = pwrs.length > 1 ? (head + ' +' + (pwrs.length - 1)) : head
+  return { label, tip }
+}
+
+function leaseCapTags(row) {
+  const s = row && row.caps_summary
+  if (!s || typeof s !== 'object') return []
+  const tags = []
+  const push = (key, label) => {
+    const v = s[key]
+    if (v == null || v === '' || v === 'unavailable') return
+    tags.push({ key, label: label + ':' + v })
+  }
+  push('adb', 'adb')
+  push('serial', '串口')
+  push('power', '电源')
+  push('mode', '模式')
+  if (s.counts && typeof s.counts === 'object') {
+    const c = s.counts
+    const bits = []
+    if (c.available) bits.push('可' + c.available)
+    if (c.degraded) bits.push('降' + c.degraded)
+    if (bits.length) tags.push({ key: 'counts', label: bits.join('/') })
+  }
+  return tags
 }
 
 async function maybeAutoReleaseExpiredLease() {
@@ -7213,13 +7385,41 @@ const legendRole = [
               <el-empty v-else-if="!(deviceCapsFlat || []).length" description="暂无能力项" :image-size="64" />
               <template v-else>
               <div v-if="deviceLeaseBanner()" class="cap-lease-bar" :class="'cap-lease-bar--' + deviceLeaseBanner().kind">
-                <span>{{ deviceLeaseBanner().text }}</span>
-                <el-button
-                  v-if="deviceLeaseBanner().kind === 'mine'"
-                  size="small" type="danger" plain
-                  :loading="leaseApplyBusy"
-                  @click="releaseMyDeviceLease"
-                >释放</el-button>
+                <div class="cap-lease-bar-main">
+                  <span>{{ deviceLeaseBanner().text }}</span>
+                  <span v-if="deviceLeaseBanner().origin" class="cap-lease-origin">
+                    来源：{{ leaseOriginLabel(deviceLeaseBanner().origin) }}
+                  </span>
+                </div>
+                <div class="cap-lease-bar-actions">
+                  <template v-if="deviceLeaseBanner().kind === 'none'">
+                    <el-select v-model="deviceManualLeaseTtl" size="small" style="width: 110px">
+                      <el-option
+                        v-for="m in DEVICE_MANUAL_LEASE_TTLS"
+                        :key="m"
+                        :label="m + ' 分钟'"
+                        :value="m"
+                      />
+                    </el-select>
+                    <el-tooltip :content="'后端会夹到 lease_max=' + (settingsForm.lease_max_minutes || 240) + ' 分钟'" placement="top">
+                      <el-button size="small" type="primary" plain :loading="leaseApplyBusy" @click="applyManualDeviceLease">
+                        申请租约
+                      </el-button>
+                    </el-tooltip>
+                  </template>
+                  <template v-if="deviceLeaseBanner().kind === 'mine'">
+                    <el-tooltip :content="leaseMaxTip() + ' · 到期 ' + formatLocal(deviceLeaseBanner().expiresAt)" placement="top">
+                      <el-button size="small" type="primary" plain :loading="leaseRenewBusy" @click="renewMyDeviceLease">
+                        续租 +30 分
+                      </el-button>
+                    </el-tooltip>
+                    <el-button
+                      size="small" type="danger" plain
+                      :loading="leaseApplyBusy"
+                      @click="releaseMyDeviceLease"
+                    >释放</el-button>
+                  </template>
+                </div>
               </div>
               <el-row :gutter="12" class="cap-row">
                 <el-col
@@ -7611,14 +7811,47 @@ const legendRole = [
           <el-tab-pane label="占用" name="leases">
         <el-table :data="leases" border>
           <el-table-column prop="lease_id" label="租约" width="140" />
-          <el-table-column label="设备" min-width="210">
+          <el-table-column label="设备" min-width="320">
             <template #default="{ row }">
               <div class="sched-dev">
-                <div class="sched-dev-name">{{ row.display_name || '未命名设备' }}</div>
-                <el-link v-if="row.device_id" type="primary" :underline="false"
-                         class="sched-dev-id"
-                         @click="enterDevicePage(row.device_id)">{{ row.device_id }}</el-link>
-                <span v-else class="sched-dev-id">-</span>
+                <div class="sched-dev-r1">
+                  <span v-if="healthDotClass(row.health_level)" :class="healthDotClass(row.health_level)" :title="row.health_level"></span>
+                  <el-link v-if="row.device_id" type="primary" :underline="false"
+                           class="sched-dev-id"
+                           @click="enterDevicePage(row.device_id)">{{ row.device_id }}</el-link>
+                  <span v-else class="sched-dev-id">-</span>
+                </div>
+                <div class="sched-dev-r2">
+                  <el-tooltip :content="row.display_name || '未命名设备'" placement="top" :disabled="!(row.display_name)">
+                    <span class="sched-dev-name">{{ row.display_name || '未命名设备' }}</span>
+                  </el-tooltip>
+                  <span v-if="row.device_ip" class="sched-dev-ip">· {{ row.device_ip }}</span>
+                </div>
+                <div class="sched-dev-r3">
+                  <el-tooltip v-if="leaseComSummary(row)" :content="leaseComSummary(row).tip" placement="top">
+                    <el-tag size="small" effect="plain" class="sched-dev-chip">{{ leaseComSummary(row).label }}</el-tag>
+                  </el-tooltip>
+                  <el-tooltip v-if="leasePwrSummary(row)" :content="leasePwrSummary(row).tip" placement="top">
+                    <el-tag size="small" effect="plain" type="warning" class="sched-dev-chip">{{ leasePwrSummary(row).label }}</el-tag>
+                  </el-tooltip>
+                  <template v-if="leaseCapTags(row).length">
+                    <el-tag
+                      v-for="t in leaseCapTags(row).slice(0, 3)"
+                      :key="t.key"
+                      size="small"
+                      type="info"
+                      effect="plain"
+                      class="sched-dev-chip"
+                    >{{ t.label }}</el-tag>
+                    <el-tooltip
+                      v-if="leaseCapTags(row).length > 3"
+                      :content="leaseCapTags(row).map(x => x.label).join(' · ')"
+                      placement="top"
+                    >
+                      <el-tag size="small" type="info" effect="plain" class="sched-dev-chip">+{{ leaseCapTags(row).length - 3 }}</el-tag>
+                    </el-tooltip>
+                  </template>
+                </div>
               </div>
             </template>
           </el-table-column>
@@ -7626,11 +7859,29 @@ const legendRole = [
           <el-table-column prop="name" label="申请人姓名" width="140" />
           <el-table-column prop="purpose" label="用途" />
           <el-table-column prop="agent_label" label="Agent" width="140" />
+          <el-table-column label="来源" width="90">
+            <template #default="{ row }">{{ leaseOriginLabel(row.origin) }}</template>
+          </el-table-column>
           <el-table-column label="到期" width="200"><template #default="{ row }">{{ formatLocal(row.expires_at) }}</template></el-table-column>
           <el-table-column prop="state" label="状态" width="100" />
-          <el-table-column v-if="me.role === 'admin'" label="操作" width="120" fixed="right">
+          <el-table-column label="操作" width="260" fixed="right">
             <template #default="{ row }">
-              <el-button size="small" type="danger" @click="forceReleaseLease(row.lease_id)">强制回收</el-button>
+              <div class="sched-lease-ops">
+                <template v-if="isMyLeaseRow(row)">
+                  <el-tooltip :content="leaseMaxTip() + ' · 到期 ' + formatLocal(row.expires_at)" placement="top">
+                    <el-button size="small" type="primary" plain :loading="leaseRenewBusy" @click="renewLeaseById(row.lease_id)">
+                      续租 +30 分
+                    </el-button>
+                  </el-tooltip>
+                  <el-button size="small" plain @click="releaseLeaseById(row.lease_id)">释放</el-button>
+                </template>
+                <el-button
+                  v-if="me && me.role === 'admin'"
+                  size="small"
+                  type="danger"
+                  @click="forceReleaseLease(row.lease_id)"
+                >强制回收</el-button>
+              </div>
             </template>
           </el-table-column>
         </el-table>
@@ -10757,8 +11008,12 @@ const legendRole = [
 }
 .cap-lease-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px; margin-bottom: 10px; padding: 6px 10px; border-radius: 6px;
 }
+.cap-lease-bar-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cap-lease-bar-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cap-lease-origin { color: #606266; font-size: 12px; }
 .cap-lease-bar--other { background: #fef0f0; color: #c45656; }
 .cap-lease-bar--mine { background: #f0f9eb; color: #67c23a; }
 .cap-lease-bar--none { background: #f4f4f5; color: #909399; }
@@ -10955,7 +11210,25 @@ const legendRole = [
   margin: 0; padding: 10px 12px; max-height: 320px; overflow: auto;
   background: #0f1115; color: #d7dbe7; border-radius: 8px;
   white-space: pre-wrap; word-break: break-all; font-size: 12px;
-}.sched-dev { line-height: 1.4; }
-.sched-dev-name { color: #303133; font-weight: 600; }
+}
+.sched-dev { line-height: 1.45; min-width: 0; }
+.sched-dev-r1, .sched-dev-r2, .sched-dev-r3 {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;
+}
+.sched-dev-r2 { margin-top: 2px; }
+.sched-dev-r3 { margin-top: 4px; }
+.sched-dev-name {
+  color: #303133; font-weight: 600; max-width: 180px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom;
+}
+.sched-dev-ip { color: #909399; font-size: 12px; white-space: nowrap; }
 .sched-dev-id { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.sched-dev-chip { max-width: 160px; }
+.sched-health-dot {
+  width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
+}
+.sched-health-dot--ok { background: #67c23a; }
+.sched-health-dot--warn { background: #e6a23c; }
+.sched-health-dot--bad { background: #f56c6c; }
+.sched-lease-ops { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 </style>
