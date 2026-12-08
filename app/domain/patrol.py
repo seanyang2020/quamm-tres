@@ -105,9 +105,13 @@ def run_patrol_round(
             continue
         # device 表的 ip/adb_port 即探测地址；端口缺失时按 ip:5555 组。
         # 按 device.source 分流：mock 永远走 HTTP /probe，real 走 adb 读文件。
-        elif d.source == "real" and port_open.get(d.device_id) is False:
-            # 端口不通：直接用 L0 结果记账，跳过 adb（pending 的敲门恢复分支仍会照常尝试）。
-            # 端口不通：直接 L0，并带上可读原因（与 RealXosProber 口径一致）
+        elif (
+            d.source == "real"
+            and port_open.get(d.device_id) is False
+            and not recovery.should_knock_for(session, d, allow_wildcard=False)
+        ):
+            # 端口不通且不可 knock：直接 L0 记账，跳过 adb connect 超时。
+            # 可 knock 的设备必须走 probe_device，否则会吞掉敲门（ping 通但 5555 未监听）。
             port = d.adb_port or 5555
             result = ProbeResult(
                 level=HealthLevel.L0,
@@ -118,7 +122,16 @@ def run_patrol_round(
                 d.ip, d.adb_port or 5555,
                 timeout=settings.probe_timeout_seconds,
                 source=d.source, session=session, device_id=d.device_id,
+                project_name=d.project_name,
+                device_status=d.status,
+                use_knock_cooldown=True,
             )
+            knock_detail = (result.extra or {}).get("knock")
+            if knock_detail:
+                audit.record(
+                    session, actor="system", action="pending_knock_recover",
+                    device_id=d.device_id, detail=knock_detail,
+                )
         d.last_probe_at = utcnow()
         # v0.14：真实设备探测顺带读到的固件版本回填（读不到则保留原值）
         probed_version = (result.extra or {}).get("firmware_version")
@@ -155,40 +168,8 @@ def run_patrol_round(
             # v0.54.28：巡检失败也落库可读原因（与手动探测同源字段）
             err = getattr(result, "error", None) or (result.extra or {}).get("error")
             d.last_probe_error = (str(err).strip()[:512] if err else None)
-            if d.status == DeviceStatus.PENDING:
-                # 仍探不到：对 real 且 ping 通的设备尝试端口敲门自动恢复（拉起 adbd）
-                if (
-                    get_runtime_value(session, "pending_auto_recover_enabled")
-                    and d.source == "real"
-                    and recovery.ping_ok(d.ip)
-                ):
-                    rec = recovery.knock_recover(
-                        d.ip,
-                        str(get_runtime_value(session, "pending_knock_eventcode")),
-                        adb_port=d.adb_port or 5555,
-                        wait_timeout=int(get_runtime_value(session, "pending_knock_timeout")),
-                    )
-                    audit.record(
-                        session, actor="system", action="pending_knock_recover",
-                        device_id=d.device_id, detail=rec,
-                    )
-                    if rec.get("adb_ready"):
-                        r2 = probe_device(
-                            d.ip, d.adb_port or 5555,
-                            timeout=settings.probe_timeout_seconds, source=d.source,
-                        )
-                        if r2.reachable_l3:
-                            d.health_level = HealthLevel.L3
-                            d.consecutive_failures = 0
-                            d.last_seen_at = utcnow()
-                            d.status = DeviceStatus.AVAILABLE
-                            d.last_probe_at = utcnow()
-                            l3 += 1
-                            audit.record(
-                                session, actor="system", action="auto_promote",
-                                device_id=d.device_id,
-                            )
-            elif d.status in (DeviceStatus.AVAILABLE, DeviceStatus.OFFLINE):
+            # knock 已在 probe_device 内统一处理；此处不再二次 knock_recover。
+            if d.status in (DeviceStatus.AVAILABLE, DeviceStatus.OFFLINE):
                 if d.consecutive_failures < int(get_runtime_value(session, "patrol_fail_threshold")):
                     suspect += 1
                 else:

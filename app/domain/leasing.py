@@ -25,7 +25,6 @@ from app.constants import (
 from app.config import settings
 from app.domain import audit, flash
 from app.domain import device_acl, devicelock
-from app.domain import device_recovery
 from app.domain.probe import probe_device
 from app.domain.catalog import DomainError
 from app.domain.queueing import cancel, enqueue, find_head, position
@@ -130,28 +129,21 @@ def _try_recover_for_apply(session: Session, device: Device,
     if not bool(get_runtime_value(session, "pending_auto_recover_enabled")):
         return
 
-    def probe_now():
-        # v0.28 修复：原实现把 session 当成 host 传入，导致探测地址变成
-        # "Session(...):<ip>"，申请 pending 设备的自动恢复实际一直失效。
-        return probe_device(
-            device.ip, device.adb_port or 5555,
-            timeout=settings.probe_timeout_seconds, source=device.source or "real",
-        )
-
-    r1 = probe_now()
-    if not r1.reachable_l3:
-        eventcode = str(get_runtime_value(session, "pending_knock_eventcode"))
-        wait_to = int(get_runtime_value(session, "pending_knock_timeout"))
-        knock = device_recovery.knock_recover(
-            device.ip, eventcode, adb_port=device.adb_port or 5555,
-            wait_timeout=wait_to, use_cooldown=False,  # 显式申请不受冷却限制
-        )
+    # 唯一探测入口内挂接 knock；申请路径不冷却。
+    r1 = probe_device(
+        device.ip, device.adb_port or 5555,
+        timeout=settings.probe_timeout_seconds, source=device.source or "real",
+        session=session, device_id=device.device_id,
+        project_name=device.project_name,
+        device_status=device.status,
+        use_knock_cooldown=False,
+    )
+    knock = (r1.extra or {}).get("knock")
+    if knock:
         audit.record(
             session, actor=principal.email, action="apply_knock_recover",
             device_id=device.device_id, detail=knock,
         )
-        if knock.get("adb_ready"):
-            r1 = probe_now()
 
     if r1.reachable_l3:
         device.status = DeviceStatus.AVAILABLE

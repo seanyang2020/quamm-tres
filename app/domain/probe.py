@@ -173,15 +173,91 @@ def get_prober_for(source: str | None) -> Prober:
 def probe_device(
     host: str, port: int = DEFAULT_ADB_PORT, timeout: int = 5, source: str | None = None,
     session=None, device_id: str | None = None, full: bool = False,
+    *,
+    project_name: str | None = None,
+    device_status: str | None = None,
+    allow_wildcard_knock: bool | None = None,
+    knock: bool | None = None,
+    use_knock_cooldown: bool | None = None,
 ) -> ProbeResult:
     """探测一台设备；给出 source 时按台分流，否则用全局后端。
 
     给出 session + device_id 且为 real 通道时走双通道：ADB 优先、uart 兜底。
+
+    keyword-only（默认 None，旧调用点行为不变）：
+      - project_name / device_status：knock 名单匹配（只认 Device.project_name）
+      - allow_wildcard_knock：True 时允许 knock_projects 中 ``*``（仅注册前探测）
+      - knock=False：禁止敲门（敲后重探防递归）
+      - use_knock_cooldown：None 时默认 True（巡检）；手动/注册/申请传 False
     """
     if session is not None and device_id and (source or "").lower() in ("real", "adb"):
-        return DualChannelProber().probe_dual(
+        result = DualChannelProber().probe_dual(
             host, port, timeout, session=session, device_id=device_id, full=full)
-    return get_prober_for(source).probe(host, port, timeout)
+    else:
+        result = get_prober_for(source).probe(host, port, timeout)
+
+    if knock is False or result.reachable_l3 or session is None:
+        return result
+
+    src = (source or "").strip().lower()
+    if src == "mock":
+        return result
+
+    from app.domain import device_recovery as recovery
+
+    adb_port = port or DEFAULT_ADB_PORT
+    # 端口已在监听（含 unauthorized/L2）→ 敲门无意义
+    if recovery.tcp_open(host, adb_port):
+        return result
+    if not recovery.ping_ok(host):
+        return result
+
+    wildcard = bool(allow_wildcard_knock) if allow_wildcard_knock is not None else False
+    if not recovery.should_knock_for(
+        session,
+        source=source or "real",
+        project_name=project_name,
+        device_status=device_status,
+        allow_wildcard=wildcard,
+    ):
+        return result
+
+    cfg = recovery.resolve_knock_cfg(
+        session,
+        project_name,
+        device_status,
+        allow_wildcard=wildcard,
+    )
+    if cfg is None:
+        return result
+
+    cooldown = True if use_knock_cooldown is None else bool(use_knock_cooldown)
+    kr = recovery.knock_probe(
+        host,
+        str(cfg["eventcode"]),
+        adb_port=adb_port,
+        wait_timeout=int(cfg["wait_timeout"]),
+        use_cooldown=cooldown,
+    )
+    result.extra = {**(result.extra or {}), "knock": kr}
+    if not kr.get("adb_ready"):
+        knock_err = kr.get("error") or "敲门未拉起 adbd"
+        rounds = kr.get("rounds_attempted") or 0
+        suffix = f"敲门{rounds}轮仍未起: {knock_err}"
+        if result.error:
+            result.error = f"{result.error}; {suffix}"[:512]
+        else:
+            result.error = suffix[:512]
+        return result
+
+    # 就绪后重探，禁止再 knock
+    result2 = probe_device(
+        host, port, timeout=timeout, source=source,
+        session=session, device_id=device_id, full=full,
+        knock=False,
+    )
+    result2.extra = {**(result2.extra or {}), "knock": kr}
+    return result2
 
 
 def setup_prober_from_settings(session=None) -> None:

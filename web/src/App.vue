@@ -365,7 +365,8 @@ const settingsForm = ref({
   screenshot_cleanup_on_release: true,
   pending_auto_recover_enabled: true,
   pending_knock_eventcode: '2223',
-  pending_knock_timeout: 30,
+  pending_knock_timeout: 10,
+  knock_projects: [],
 })
 const settingsSaving = ref(false)
 
@@ -1615,7 +1616,30 @@ function syncSettingsForm(data) {
     pending_auto_recover_enabled: !!data.pending_auto_recover_enabled,
     pending_knock_eventcode: data.pending_knock_eventcode,
     pending_knock_timeout: data.pending_knock_timeout,
+    knock_projects: Array.isArray(data.knock_projects)
+      ? data.knock_projects.map((row) => ({
+          project_name: row.project_name || '',
+          eventcode: row.eventcode || '',
+          wait_timeout: row.wait_timeout ?? null,
+        }))
+      : [],
   }
+}
+
+function addKnockProjectRow() {
+  if (!Array.isArray(settingsForm.value.knock_projects)) {
+    settingsForm.value.knock_projects = []
+  }
+  settingsForm.value.knock_projects.push({
+    project_name: '',
+    eventcode: '',
+    wait_timeout: null,
+  })
+}
+
+function removeKnockProjectRow(idx) {
+  if (!Array.isArray(settingsForm.value.knock_projects)) return
+  settingsForm.value.knock_projects.splice(idx, 1)
 }
 async function loadSettings() {
   settings.value = await api('/api/settings')
@@ -9279,14 +9303,45 @@ const legendRole = [
               <el-form-item label="allow_apply_when_suspect">
                 <el-switch v-model="settingsForm.allow_apply_when_suspect" />
               </el-form-item>
-              <el-form-item label="pending 自动敲门恢复">
+              <el-form-item label="knock 总开关">
                 <el-switch v-model="settingsForm.pending_auto_recover_enabled" />
               </el-form-item>
-              <el-form-item label="敲门事件码">
+              <el-form-item label="默认敲门事件码">
                 <el-input v-model="settingsForm.pending_knock_eventcode" maxlength="6" style="width: 140px" />
               </el-form-item>
-              <el-form-item label="敲门等待（秒）">
-                <el-input-number v-model="settingsForm.pending_knock_timeout" :min="5" :max="120" />
+              <el-form-item label="单轮等待（秒）">
+                <el-input-number v-model="settingsForm.pending_knock_timeout" :min="5" :max="30" />
+              </el-form-item>
+              <el-form-item label="Knock 项目名单" class="settings-grid-full">
+                <div style="width: 100%">
+                  <p style="margin: 0 0 8px; color: #909399; font-size: 12px">
+                    按 Device.project_name 精确匹配（大小写敏感）。通配 * 仅用于注册前按 IP 探测。
+                    最多 3 轮，序列内 0.5s，轮间 ≥4s，整次预算 45s。名单空时仅 PENDING 兼容降级。
+                  </p>
+                  <el-table :data="settingsForm.knock_projects" border size="small" style="width: 100%; margin-bottom: 8px">
+                    <el-table-column label="project_name" min-width="160">
+                      <template #default="{ row }">
+                        <el-input v-model="row.project_name" placeholder="工程名或 *" maxlength="128" />
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="eventcode" width="140">
+                      <template #default="{ row }">
+                        <el-input v-model="row.eventcode" placeholder="默认" maxlength="6" />
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="wait_timeout" width="140">
+                      <template #default="{ row }">
+                        <el-input-number v-model="row.wait_timeout" :min="5" :max="30" controls-position="right" />
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="" width="80">
+                      <template #default="{ $index }">
+                        <el-button link type="danger" @click="removeKnockProjectRow($index)">删</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                  <el-button size="small" @click="addKnockProjectRow">新增项目</el-button>
+                </div>
               </el-form-item>
               <el-form-item class="settings-grid-full">
                 <el-button type="primary" :loading="settingsSaving" @click="saveSettings">保存</el-button>

@@ -81,7 +81,7 @@ def test_user_non_owner_can_probe_others_device(db, monkeypatch):
         failures=2,
     )
 
-    def _l3(host, port=5555, timeout=5, source=None):
+    def _l3(host, port=5555, timeout=5, source=None, **kwargs):
         return ProbeResult(
             level=HealthLevel.L3,
             mac="aa:bb:cc:dd:ee:11",
@@ -122,7 +122,7 @@ def test_last_probe_error_set_on_fail_and_cleared_on_success(db, monkeypatch):
         health="L3",
     )
 
-    def _fail(host, port=5555, timeout=5, source=None):
+    def _fail(host, port=5555, timeout=5, source=None, **kwargs):
         return ProbeResult(
             level=HealthLevel.L0,
             error="adb 连接未授权（unauthorized），需在设备上确认调试授权",
@@ -143,7 +143,7 @@ def test_last_probe_error_set_on_fail_and_cleared_on_success(db, monkeypatch):
     finally:
         s.close()
 
-    def _ok(host, port=5555, timeout=5, source=None):
+    def _ok(host, port=5555, timeout=5, source=None, **kwargs):
         return ProbeResult(
             level=HealthLevel.L3,
             mac="aa:bb:cc:dd:ee:22",

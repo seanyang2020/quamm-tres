@@ -4,6 +4,7 @@ SMTP 仍由 mailer 单独管理（smtp.* 前缀）；此处只覆盖业务白名
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -36,13 +37,16 @@ RUNTIME_SPECS: dict[str, dict[str, Any]] = {
     "screenshot_retention_days": {"type": "int", "min": 1, "max": 3650},
     "screenshot_total_max": {"type": "int", "min": 1, "max": 100000},
     "screenshot_cleanup_on_release": {"type": "bool"},
-    # pending 设备端口敲门自动恢复
+    # 端口敲门：总开关 + 默认码/超时 + 按项目名单
     "pending_auto_recover_enabled": {"type": "bool"},
     "pending_knock_eventcode": {"type": "str", "min_length": 3, "max_length": 6, "digits": True},
-    "pending_knock_timeout": {"type": "int", "min": 5, "max": 120},
+    "pending_knock_timeout": {"type": "int", "min": 5, "max": 30},
+    "knock_projects": {"type": "json", "max_items": 100},
 }
 
 RUNTIME_KEYS = frozenset(RUNTIME_SPECS)
+
+_KNOCK_ENTRY_KEYS = frozenset({"project_name", "eventcode", "wait_timeout"})
 
 
 def _pydantic_default(key: str) -> Any:
@@ -63,7 +67,59 @@ def _parse_stored(key: str, raw: str | None) -> Any:
         return _parse_bool(raw)
     if spec["type"] == "str":
         return str(raw)
+    if spec["type"] == "json":
+        return json.loads(raw)
     return int(raw)
+
+
+def _validate_knock_projects(value: Any) -> tuple[Any | None, str | None]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else []
+        except json.JSONDecodeError:
+            return None, "knock_projects 须为合法 JSON 数组"
+    if not isinstance(value, list):
+        return None, "knock_projects 须为数组"
+    max_items = int(RUNTIME_SPECS["knock_projects"].get("max_items", 100))
+    if len(value) > max_items:
+        return None, f"knock_projects 最多 {max_items} 项"
+    seen: set[str] = set()
+    star_count = 0
+    out: list[dict] = []
+    for i, item in enumerate(value):
+        if not isinstance(item, dict):
+            return None, f"knock_projects[{i}] 须为对象"
+        unknown = set(item.keys()) - _KNOCK_ENTRY_KEYS
+        if unknown:
+            return None, f"knock_projects[{i}] 含未知字段：{', '.join(sorted(unknown))}"
+        name = str(item.get("project_name") or "").strip()
+        if not name or len(name) > 128:
+            return None, f"knock_projects[{i}].project_name 须为 1–128 字符"
+        if name in seen:
+            return None, f"knock_projects 中 project_name 重复：{name}"
+        seen.add(name)
+        if name == "*":
+            star_count += 1
+        entry: dict[str, Any] = {"project_name": name}
+        if "eventcode" in item and item["eventcode"] is not None and item["eventcode"] != "":
+            code = str(item["eventcode"]).strip()
+            if not (code.isdigit() and 3 <= len(code) <= 6):
+                return None, f"knock_projects[{i}].eventcode 须为 3–6 位数字"
+            entry["eventcode"] = code
+        if "wait_timeout" in item and item["wait_timeout"] is not None and item["wait_timeout"] != "":
+            try:
+                if isinstance(item["wait_timeout"], bool):
+                    raise ValueError("bool")
+                wt = int(item["wait_timeout"])
+            except (TypeError, ValueError):
+                return None, f"knock_projects[{i}].wait_timeout 须为整数"
+            if wt < 5 or wt > 30:
+                return None, f"knock_projects[{i}].wait_timeout 须在 5–30 之间"
+            entry["wait_timeout"] = wt
+        out.append(entry)
+    if star_count > 1:
+        return None, "knock_projects 中 project_name=\"*\" 至多一条"
+    return out, None
 
 
 def validate_runtime_value(key: str, value: Any) -> tuple[Any | None, str | None]:
@@ -81,6 +137,10 @@ def validate_runtime_value(key: str, value: Any) -> tuple[Any | None, str | None
         ):
             return _parse_bool(value), None
         return None, f"{key} 须为布尔值"
+    if spec["type"] == "json":
+        if key == "knock_projects":
+            return _validate_knock_projects(value)
+        return None, f"{key} 未实现 json 校验"
     # str
     if spec["type"] == "str":
         if not isinstance(value, str):
@@ -119,7 +179,7 @@ def get_runtime_value(session: Session, key: str, default: Any = None) -> Any:
     if row is not None and row.value is not None and row.value != "":
         try:
             return _parse_stored(key, row.value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, json.JSONDecodeError):
             pass
     if default is not None:
         return default
@@ -134,11 +194,12 @@ def set_runtime_value(session: Session, key: str, value: Any) -> Any:
     # bool 必须按真实值存 true/false：否则 False 也会被写成一个 "true"，
     # 导致 allow_apply_when_suspect / heartbeat_required / screenshot_cleanup_on_release
     # 等开关「关不掉」。
-    stored = (
-        ("true" if normalized else "false")
-        if isinstance(normalized, bool)
-        else str(normalized)
-    )
+    if isinstance(normalized, bool):
+        stored = "true" if normalized else "false"
+    elif isinstance(normalized, (list, dict)):
+        stored = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+    else:
+        stored = str(normalized)
     row = session.get(Setting, key)
     if row is None:
         session.add(Setting(key=key, value=stored, updated_at=utcnow()))

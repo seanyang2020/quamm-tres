@@ -731,7 +731,17 @@ def device_probe_registered(
     result = probe_device(
         d.ip, d.adb_port or 5555,
         timeout=settings.probe_timeout_seconds, source=d.source,
+        session=session, device_id=d.device_id,
+        project_name=d.project_name,
+        device_status=d.status,
+        use_knock_cooldown=False,
     )
+    knock_detail = (result.extra or {}).get("knock")
+    if knock_detail:
+        audit.record(
+            session, actor=actor_email, action="pending_knock_recover",
+            device_id=d.device_id, detail=knock_detail,
+        )
     promoted, demoted = _apply_probe_result(
         d, result, actor_email=actor_email, session=session, manual=True
     )
@@ -742,7 +752,7 @@ def device_probe_registered(
         session, actor=actor_email, action="device_probe", device_id=d.device_id,
         detail={"level": result.level, "promoted": promoted, "demoted": demoted,
                 "held_by_lease": held_by_lease, "source": d.source, "manual": True,
-                "error": d.last_probe_error},
+                "error": d.last_probe_error, "knock": knock_detail},
     )
     session.commit()
     note = ""
@@ -758,6 +768,7 @@ def device_probe_registered(
         "consecutive_failures": d.consecutive_failures,
         "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
         "last_probe_error": d.last_probe_error,
+        "knock": knock_detail,
     }
 
 
@@ -779,13 +790,64 @@ def device_probe_batch(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    targets = [(d.device_id, d.ip, d.adb_port or 5555, d.source) for d in rows]
+    # 线程内不碰 session：预解析 knock 判定与配置，经 kwargs 传入 probe_device。
+    from app.domain import device_recovery as recovery
+
+    targets = []
+    for d in rows:
+        allow = recovery.should_knock_for(session, d, allow_wildcard=False)
+        cfg = (
+            recovery.resolve_knock_cfg(
+                session, d.project_name, d.status, allow_wildcard=False,
+            )
+            if allow else None
+        )
+        targets.append((
+            d.device_id, d.ip, d.adb_port or 5555, d.source,
+            d.project_name, d.status, cfg,
+        ))
 
     def run(item):
-        device_id, ip, port, source = item
+        device_id, ip, port, source, project_name, device_status, knock_cfg = item
         try:
+            # 批量线程无 session：若需 knock，在线程内直接 knock_probe 再重探，
+            # 避免跨线程使用 SQLAlchemy session。
+            if knock_cfg is not None:
+                first = probe_device(
+                    ip, port, timeout=settings.probe_timeout_seconds, source=source,
+                    knock=False,
+                )
+                if first.reachable_l3:
+                    return device_id, first
+                if recovery.tcp_open(ip, port):
+                    return device_id, first
+                if not recovery.ping_ok(ip):
+                    return device_id, first
+                kr = recovery.knock_probe(
+                    ip,
+                    str(knock_cfg["eventcode"]),
+                    adb_port=port,
+                    wait_timeout=int(knock_cfg["wait_timeout"]),
+                    use_cooldown=False,
+                )
+                first.extra = {**(first.extra or {}), "knock": kr}
+                if kr.get("adb_ready"):
+                    second = probe_device(
+                        ip, port, timeout=settings.probe_timeout_seconds,
+                        source=source, knock=False,
+                    )
+                    second.extra = {**(second.extra or {}), "knock": kr}
+                    return device_id, second
+                rounds = kr.get("rounds_attempted") or 0
+                suffix = f"敲门{rounds}轮仍未起: {kr.get('error') or '敲门未拉起 adbd'}"
+                first.error = (
+                    f"{first.error}; {suffix}" if first.error else suffix
+                )[:512]
+                return device_id, first
             return device_id, probe_device(
-                ip, port, timeout=settings.probe_timeout_seconds, source=source
+                ip, port, timeout=settings.probe_timeout_seconds, source=source,
+                project_name=project_name, device_status=device_status,
+                knock=False,
             )
         except Exception:  # noqa: BLE001
             return device_id, None
@@ -912,7 +974,12 @@ def device_probe(
     # 入口闸门：禁止 mock 静默进入 form（生产 allow_mock_probe=False）。
     resolved_source = _resolve_probe_source(source)
     probe_timeout = timeout or settings.probe_timeout_seconds
-    result = probe_device(ip, port or 5555, timeout=probe_timeout, source=resolved_source)
+    result = probe_device(
+        ip, port or 5555, timeout=probe_timeout, source=resolved_source,
+        session=session,
+        allow_wildcard_knock=True,
+        use_knock_cooldown=False,
+    )
     probe = {
         "ip": ip,
         "adb_port": port,

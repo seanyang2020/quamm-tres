@@ -60,7 +60,7 @@ def _add_pending(db, *, device_id="dev_pending001", ip="10.10.0.9", model="QM102
     return device_id
 
 
-def _l3_probe(host, port=5555, timeout=5, source=None):
+def _l3_probe(host, port=5555, timeout=5, source=None, **kwargs):
     result = ProbeResult(level=HealthLevel.L3, mac="aa:bb:cc:dd:ee:ff", model="QM102V")
     result.extra = {"firmware_version": "1.0.0"}
     return result
@@ -109,7 +109,7 @@ def test_apply_falls_back_to_queue_when_probe_fails(db, monkeypatch):
     _add_pending(db, device_id="dev_pending012")
     monkeypatch.setattr(
         "app.domain.leasing.probe_device",
-        lambda host, port=5555, timeout=5, source=None: ProbeResult(level=HealthLevel.L0),
+        lambda host, port=5555, timeout=5, source=None, **kwargs: ProbeResult(level=HealthLevel.L0),
     )
 
     r = db.call(
@@ -139,7 +139,7 @@ def test_pending_probe_skips_locked_and_other_models(db, monkeypatch):
 
     calls = []
 
-    def fake_probe(host, port=5555, timeout=5, source=None):
+    def fake_probe(host, port=5555, timeout=5, source=None, **kwargs):
         calls.append(host)
         return ProbeResult(level=HealthLevel.L0)
 
@@ -181,7 +181,7 @@ def _add_device(db, *, device_id, status, model="QM102V", ip="10.10.0.7", health
         s.close()
 
 
-def _l0_probe(host, port=5555, timeout=5, source=None):
+def _l0_probe(host, port=5555, timeout=5, source=None, **kwargs):
     return ProbeResult(level=HealthLevel.L0)
 
 
