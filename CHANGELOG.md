@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0 — 占用表设备列紧凑三行；web 续租/释放；lease.origin 与 label 不覆写
+
+### B · 占用表 / `/api/leases` 扩字段
+- `GET /api/leases` 每行新增 `device_ip`、`device_model`、`coms`、`powercom`、`caps_summary`、`origin`（及健康色点用 `health_level`）。
+- 批量：`DeviceSerialPort` / `PowerResBinding` 按 device_id 一次查询分组；caps 调一次 `build_summaries`（禁止逐行 `build_snapshot`）；Device `joinedload` 防 N+1；子查询异常降级为空字段不 500。
+- 前端占用表「设备」列 min-width 320 三行：device_id 链接 · 名称/IP · COM/PWR/能力摘要 tag；操作列对本租约开放「续租 +30 / 释放」，admin 另保留强制回收。
+
+### C · 租约来源与 web 续租
+- `Lease.origin`（`agent`/`web`/`web_admin`）+ 幂等迁移；`web_apply` 仅在 `agent_label` 为空时写 `WebUI/<email>`；`ensure_web_admin_lease` 写 `web_admin`；agent `apply` 写 `agent`。判权（renew/heartbeat/release）不变。
+- 设备页：手动申请 TTL 5/30/60（默认 5）；`ensureDeviceLease` 自动短租仍固定 5 分钟并注释说明；租约条增加续租与「来源：Web/Agent」。
+
+### 测试
+`tests/test_lease_payload_fields.py`、`tests/test_lease_cross_renew.py`；更新 `test_web_manual_lease`。
+
 ## 1.0.7 — Knock 项目名单改为从设备工程名下拉选择（不再手填）
 
 ### 现象
