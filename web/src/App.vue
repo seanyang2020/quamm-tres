@@ -369,6 +369,7 @@ const settingsForm = ref({
   knock_projects: [],
 })
 const settingsSaving = ref(false)
+const knockProjectOptions = ref([])
 
 const contacts = ref([])
 const contactForm = ref({ email: '', name: '', note: '' })
@@ -1496,6 +1497,7 @@ function syncCtrlresHash() {
 function loadComresForCurrentTab() {
   if (ctrlresCard.value === 'settings') {
     loadPackages()
+    loadKnockProjectOptions()
     loadComresAuthSummary()
     loadVersionPolicy()
   } else if (comresTab.value === 'pool') {
@@ -1629,7 +1631,61 @@ function syncSettingsForm(data) {
   }
 }
 
+async function loadKnockProjectOptions() {
+  try {
+    const data = await api('/api/dashboard')
+    const rows = Array.isArray(data && data.projects) ? data.projects : []
+    const seen = new Set()
+    const names = []
+    for (const row of rows) {
+      const name = String((row && row.project_name) || '').trim()
+      if (!name || name === '-') continue
+      if (seen.has(name)) continue
+      seen.add(name)
+      names.push(name)
+    }
+    knockProjectOptions.value = names
+  } catch (_) {
+    /* 设置页静默：候选项失败不打扰 */
+  }
+}
+
+function knockSelectOptionsForRow(idx) {
+  const rows = Array.isArray(settingsForm.value.knock_projects)
+    ? settingsForm.value.knock_projects
+    : []
+  const taken = new Set()
+  rows.forEach((row, i) => {
+    if (i === idx) return
+    const name = String((row && row.project_name) || '').trim()
+    if (name) taken.add(name)
+  })
+  const current = String((rows[idx] && rows[idx].project_name) || '').trim()
+  const opts = []
+  for (const name of knockProjectOptions.value) {
+    if (taken.has(name) && name !== current) continue
+    opts.push({ value: name, label: name })
+  }
+  if (!taken.has('*') || current === '*') {
+    opts.push({ value: '*', label: '*(通配，仅注册前按 IP 探测)' })
+  }
+  return opts
+}
+
+function knockAddDisabled() {
+  const rows = Array.isArray(settingsForm.value.knock_projects)
+    ? settingsForm.value.knock_projects
+    : []
+  const selected = new Set(
+    rows.map((row) => String((row && row.project_name) || '').trim()).filter(Boolean),
+  )
+  const available = knockProjectOptions.value.filter((name) => !selected.has(name))
+  const starFree = !selected.has('*')
+  return available.length === 0 && !starFree
+}
+
 function addKnockProjectRow() {
+  if (knockAddDisabled()) return
   if (!Array.isArray(settingsForm.value.knock_projects)) {
     settingsForm.value.knock_projects = []
   }
@@ -1650,6 +1706,18 @@ async function loadSettings() {
 }
 async function saveSettings() {
   if (settingsSaving.value) return
+  const knockRows = Array.isArray(settingsForm.value.knock_projects)
+    ? settingsForm.value.knock_projects
+    : []
+  if (knockRows.some((row) => !String((row && row.project_name) || '').trim())) {
+    ElMessage.warning('请为每个项目选择工程名')
+    return
+  }
+  const knockNames = knockRows.map((row) => String(row.project_name).trim())
+  if (new Set(knockNames).size !== knockNames.length) {
+    ElMessage.warning('Knock 项目名单存在重复工程名')
+    return
+  }
   settingsSaving.value = true
   try {
     settings.value = await api('/api/settings', {
@@ -9467,13 +9535,26 @@ const legendRole = [
               <el-form-item label="Knock 项目名单" class="settings-grid-full">
                 <div style="width: 100%">
                   <p style="margin: 0 0 8px; color: #909399; font-size: 12px">
-                    按 Device.project_name 精确匹配（大小写敏感）。通配 * 仅用于注册前按 IP 探测。
+                    按 Device.project_name 精确匹配（大小写敏感），候选项来自设备台账工程名；通配 * 仅用于注册前按 IP 探测。
                     最多 3 轮，序列内 0.5s，轮间 ≥4s，整次预算 45s。名单空时仅 PENDING 兼容降级。
                   </p>
                   <el-table :data="settingsForm.knock_projects" border size="small" style="width: 100%; margin-bottom: 8px">
-                    <el-table-column label="project_name" min-width="160">
-                      <template #default="{ row }">
-                        <el-input v-model="row.project_name" placeholder="工程名或 *" maxlength="128" />
+                    <el-table-column label="project_name" min-width="200">
+                      <template #default="{ row, $index }">
+                        <el-select
+                          v-model="row.project_name"
+                          filterable
+                          :allow-create="false"
+                          placeholder="选择工程"
+                          style="width: 100%"
+                        >
+                          <el-option
+                            v-for="opt in knockSelectOptionsForRow($index)"
+                            :key="opt.value"
+                            :label="opt.label"
+                            :value="opt.value"
+                          />
+                        </el-select>
                       </template>
                     </el-table-column>
                     <el-table-column label="eventcode" width="140">
@@ -9492,7 +9573,11 @@ const legendRole = [
                       </template>
                     </el-table-column>
                   </el-table>
-                  <el-button size="small" @click="addKnockProjectRow">新增项目</el-button>
+                  <el-tooltip content="已无可用工程" placement="top" :disabled="!knockAddDisabled()">
+                    <span style="display: inline-block">
+                      <el-button size="small" :disabled="knockAddDisabled()" @click="addKnockProjectRow">添加一项</el-button>
+                    </span>
+                  </el-tooltip>
                 </div>
               </el-form-item>
               <el-form-item class="settings-grid-full">
