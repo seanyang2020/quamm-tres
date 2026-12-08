@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.6 — COMRes 页 5s 静默轮询；探测可敲门拉起 adbd（按项目配置）
+
+### 现象
+- hub 已注册新串口后，TRES「串口资源」页长时间不出现该口，甚至需要手动点「刷新资源」；
+  hub 日志告警 `免端口但未 listen` 属噪声，真正延迟来自前端页面不刷新。
+- 现场设备 adbd 未起时，探测只能停在 L2（ping 通、5555 不通），必须人工敲端口才能继续。
+
+### 修复
+- 前端（`web/src/App.vue`）：COMRes 卡片新增 5s 静默轮询。仅可见 + 页激活时发；成功才写数据数组，
+  失败只计数并退避（连续 3 次 → 15s）；按 `node_id + com_key/endpoint + slot/com` 原地 diff，
+  内容未变不赋值，避免整表重排；nodes 页同时静默拉一次 `/api/comres/resources`；
+  进页/切卡片/切页/卸载均启停，`visibilitychange` 走静默入口防双打。
+  不设 loading、不弹 toast、不清空列表、不碰详情/表单。
+- 探测（`app/domain/device_recovery.py`）：新增按项目配置的 knock 拉起 adbd——条件为
+  「未达 L3 + adb 端口不通 + ping 通 + 非 mock」，最多 3 轮、轮间 4s、总预算 45s；
+  事件码→敲击序列内化（默认 2223），只在注册前按 IP 探测时才允许通配项目；
+  `probe_device` 新增 keyword-only 参数，`knock=False` 防递归；patrol 快路径与 leasing 恢复统一走该入口。
+
+### 测试
+`tests/test_knock_probe_v2.py`（8 例）+ 既有 COMRes/探测用例；全量 `pytest tests -q` 625 passed。
+
 ## 1.0.5 — 探测失败原因自诊断（adb 客户端过旧）
 
 ### 现象
