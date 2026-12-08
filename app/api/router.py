@@ -15,7 +15,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pathlib import Path
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app import mailer, screenshot, web_auth
 from app.config import settings
@@ -43,11 +43,13 @@ from app.models import (
     Contact,
     Credential,
     Device,
+    DeviceSerialPort,
     FlashJob,
     Lease,
     Notice,
     NoticeReceipt,
     PatrolRun,
+    PowerResBinding,
     Principal,
     ProductType,
     QueueEntry,
@@ -809,6 +811,98 @@ def delete_feedback(
         raise HTTPException(status_code=400, detail=e.message)
 
 
+def _lease_device_model(device: Device | None) -> str | None:
+    """model_class + 产品显示名；缺一则退化为单侧。"""
+    if device is None:
+        return None
+    mc = (device.model_class or "").strip() or None
+    pt_name = None
+    try:
+        pt = device.product_type
+        if pt is not None:
+            pt_name = (pt.display_name or "").strip() or None
+    except Exception:  # noqa: BLE001
+        pt_name = None
+    if mc and pt_name:
+        return f"{mc}（{pt_name}）"
+    return mc or pt_name
+
+
+def _batch_lease_coms(session: Session, device_ids: list[str]) -> dict[str, list[dict]]:
+    """按 device_id 一次查出串口并分组：[{slot,com,role,baud}]。"""
+    out: dict[str, list[dict]] = {did: [] for did in device_ids}
+    if not device_ids:
+        return out
+    try:
+        ports = (
+            session.query(DeviceSerialPort)
+            .filter(DeviceSerialPort.device_id.in_(device_ids))
+            .order_by(DeviceSerialPort.device_id.asc(), DeviceSerialPort.slot.asc())
+            .all()
+        )
+    except Exception:  # noqa: BLE001
+        return out
+    for p in ports:
+        com = (p.port_name or p.channel or p.endpoint or "").strip() or None
+        out.setdefault(p.device_id, []).append(
+            {
+                "slot": p.slot,
+                "com": com,
+                "role": p.role,
+                "baud": p.baudrate,
+            }
+        )
+    return out
+
+
+def _batch_lease_powercom(session: Session, device_ids: list[str]) -> dict[str, list[dict]]:
+    """按 device_id 一次查出电源绑定并分组。"""
+    out: dict[str, list[dict]] = {did: [] for did in device_ids}
+    if not device_ids:
+        return out
+    try:
+        rows = (
+            session.query(PowerResBinding)
+            .filter(PowerResBinding.device_id.in_(device_ids))
+            .order_by(
+                PowerResBinding.device_id.asc(),
+                PowerResBinding.power_dev.asc(),
+                PowerResBinding.channel.asc(),
+            )
+            .all()
+        )
+    except Exception:  # noqa: BLE001
+        return out
+    for b in rows:
+        out.setdefault(b.device_id, []).append(
+            {
+                "power_dev": b.power_dev,
+                "channel": b.channel,
+                "endpoint": b.endpoint,
+                "label": b.label,
+                "enabled": bool(b.enabled),
+            }
+        )
+    return out
+
+
+def _batch_lease_caps_summaries(
+    session: Session, device_ids: list[str]
+) -> dict[str, dict]:
+    """一次 build_summaries；开关关闭或异常 → 空 dict（不 500）。"""
+    if not device_ids:
+        return {}
+    try:
+        from app.domain import capabilities as cap_svc
+
+        if not cap_svc.is_enabled(session):
+            return {}
+        # 禁止逐设备 build_snapshot；看板只要摘要
+        return cap_svc.build_summaries(session, device_ids) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 @router.get("/leases")
 def leases(
     identity: web_auth.WebIdentity | None = Depends(web_auth.optional_identity),
@@ -816,31 +910,77 @@ def leases(
 ):
     q = (
         session.query(Lease)
+        .options(
+            joinedload(Lease.device).joinedload(Device.product_type),
+            joinedload(Lease.principal),
+            joinedload(Lease.credential),
+        )
         .filter(Lease.state.in_(LeaseState.ACTIVE))
         .order_by(Lease.created_at.desc())
     )
     if _is_user_view(identity):
         q = q.filter(Lease.principal_id == identity.principal_id)
     rows = q.all()
-    return [
-        {
-            "lease_id": l.lease_id,
-            "device_id": l.device_id,
-            "display_name": l.device.display_name if l.device else None,
-            "state": l.state,
-            "email": l.principal.email if l.principal else None,
-            # v0.11：从 token 关联到联系人，显示申请人姓名而非仅 token 前缀。
-            "name": (
-                _contact_name(session, l.principal.email)
-                or (l.principal.name if l.principal else None)
-            ),
-            "purpose": l.purpose,
-            "expires_at": _iso(l.expires_at),
-            "adb_address": l.adb_address,
-            "agent_label": l.credential.agent_label if l.credential else None,
-        }
-        for l in rows
-    ]
+    device_ids = list({l.device_id for l in rows if l.device_id})
+
+    coms_map: dict[str, list[dict]] = {did: [] for did in device_ids}
+    power_map: dict[str, list[dict]] = {did: [] for did in device_ids}
+    caps_map: dict[str, dict] = {}
+    try:
+        coms_map = _batch_lease_coms(session, device_ids)
+    except Exception:  # noqa: BLE001
+        coms_map = {did: [] for did in device_ids}
+    try:
+        power_map = _batch_lease_powercom(session, device_ids)
+    except Exception:  # noqa: BLE001
+        power_map = {did: [] for did in device_ids}
+    try:
+        caps_map = _batch_lease_caps_summaries(session, device_ids)
+    except Exception:  # noqa: BLE001
+        caps_map = {}
+
+    out = []
+    for l in rows:
+        did = l.device_id
+        device = l.device
+        try:
+            device_model = _lease_device_model(device)
+        except Exception:  # noqa: BLE001
+            device_model = None
+        try:
+            device_ip = device.ip if device else None
+        except Exception:  # noqa: BLE001
+            device_ip = None
+        try:
+            health_level = device.health_level if device else None
+        except Exception:  # noqa: BLE001
+            health_level = None
+        out.append(
+            {
+                "lease_id": l.lease_id,
+                "device_id": did,
+                "display_name": device.display_name if device else None,
+                "device_ip": device_ip,
+                "device_model": device_model,
+                "health_level": health_level,
+                "state": l.state,
+                "email": l.principal.email if l.principal else None,
+                # v0.11：从 token 关联到联系人，显示申请人姓名而非仅 token 前缀。
+                "name": (
+                    _contact_name(session, l.principal.email)
+                    or (l.principal.name if l.principal else None)
+                ),
+                "purpose": l.purpose,
+                "expires_at": _iso(l.expires_at),
+                "adb_address": l.adb_address,
+                "agent_label": l.credential.agent_label if l.credential else None,
+                "coms": list(coms_map.get(did) or []),
+                "powercom": list(power_map.get(did) or []),
+                "caps_summary": caps_map.get(did) or None,
+                "origin": getattr(l, "origin", None) or "agent",
+            }
+        )
+    return out
 
 
 def _auth_from_web(session: Session, identity: web_auth.WebIdentity):

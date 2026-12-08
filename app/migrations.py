@@ -105,6 +105,11 @@ _LEASE_SERIAL_COLUMNS = {
     "serial_grant_at": "DATETIME",
 }
 
+# lease 表新增列（v1.1.0 租约来源）-> DDL 片段（inspect 判列后 ADD，幂等；旧行默认 agent）
+_LEASE_ORIGIN_COLUMNS = {
+    "origin": "VARCHAR(16) NOT NULL DEFAULT 'agent'",
+}
+
 # product_type 表新增列（v0.23 芯片/浮点能力）-> DDL 片段（inspect 判列后 ADD，幂等）
 # float_abi 默认 auto（由探测推断），has_fpu 默认 0；不覆盖任何已有数据。
 _PRODUCT_TYPE_CHIP_COLUMNS = {
@@ -203,6 +208,7 @@ def migrate(session: Session) -> None:
     _backfill_db_project_names(session)
     _ensure_columns(session, "lease", _LEASE_COLUMNS)
     _ensure_columns(session, "lease", _LEASE_SERIAL_COLUMNS)
+    _ensure_columns(session, "lease", _LEASE_ORIGIN_COLUMNS)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_CHIP_COLUMNS)
     _ensure_screenshot_table(session)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_BUILD_COLUMNS)

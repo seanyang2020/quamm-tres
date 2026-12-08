@@ -244,6 +244,10 @@ class Lease(Base):
     serial_token_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
     serial_grant_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     serial_grant_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    # v1.1.0：租约来源（agent / web / web_admin）；旧行迁移默认 agent
+    origin: Mapped[str] = mapped_column(
+        String(16), default="agent", server_default="agent", nullable=False
+    )
 
     device: Mapped["Device"] = relationship()
     principal: Mapped["Principal"] = relationship()

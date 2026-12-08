@@ -408,6 +408,7 @@ def _batch_active_leases(session: Session) -> dict[str, dict]:
             Lease.lease_id,
             Lease.state,
             Lease.expires_at,
+            Lease.origin,
             Principal.email,
         )
         .join(Principal, Principal.id == Lease.principal_id)
@@ -415,12 +416,13 @@ def _batch_active_leases(session: Session) -> dict[str, dict]:
         .all()
     )
     out: dict[str, dict] = {}
-    for device_id, lease_id, state, expires_at, email in rows:
+    for device_id, lease_id, state, expires_at, origin, email in rows:
         out[device_id] = {
             "holder_email": email,
             "lease_id": lease_id,
             "lease_expires_at": expires_at.isoformat() if expires_at else None,
             "lease_state": state,
+            "lease_origin": origin or "agent",
         }
     return out
 
@@ -433,6 +435,7 @@ def _active_lease_for_device(session: Session, device_id: str) -> dict | None:
             Lease.lease_id,
             Lease.state,
             Lease.expires_at,
+            Lease.origin,
             Principal.email,
         )
         .join(Principal, Principal.id == Lease.principal_id)
@@ -441,12 +444,13 @@ def _active_lease_for_device(session: Session, device_id: str) -> dict | None:
     )
     if row is None:
         return None
-    lease_id, state, expires_at, email = row
+    lease_id, state, expires_at, origin, email = row
     return {
         "holder_email": email,
         "lease_id": lease_id,
         "lease_expires_at": expires_at.isoformat() if expires_at else None,
         "lease_state": state,
+        "lease_origin": origin or "agent",
     }
 
 
@@ -480,6 +484,7 @@ def _public_device(
     lease_id = li.get("lease_id")
     lease_expires_at = li.get("lease_expires_at")
     lease_state = li.get("lease_state")
+    lease_origin = li.get("lease_origin")
     lease_is_mine = bool(
         resolved_holder and viewer_email and resolved_holder == viewer_email
     ) if (resolved_holder or viewer_email) else False
@@ -505,6 +510,7 @@ def _public_device(
         "lease_id": None if for_agent else lease_id,
         "lease_expires_at": None if for_agent else lease_expires_at,
         "lease_state": None if for_agent else lease_state,
+        "lease_origin": None if for_agent else lease_origin,
         "lease_is_mine": False if for_agent else lease_is_mine,
         # 只读派生：设备中心「串口」按钮灰显用；不落库
         "serial_openable": bool(serial_stats[0]),

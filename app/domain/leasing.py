@@ -75,6 +75,7 @@ def _lease_dict(lease: Lease, device: Device | None = None) -> dict:
         "granted_at": lease.granted_at.isoformat() if lease.granted_at else None,
         "agent_label": lease.credential.agent_label if lease.credential else None,
         "display_name": d.display_name if d else None,
+        "origin": getattr(lease, "origin", None) or "agent",
     }
 
 
@@ -520,9 +521,11 @@ def _grant_if_free(
     purpose: str | None,
     ttl: int,
     agent_info: str | None = None,
+    origin: str = "agent",
 ) -> Lease:
     """设备空闲时签发 GRANTED 租约；调用方负责 commit / IntegrityError 回退。"""
     now = utcnow()
+    origin_norm = (origin or "agent").strip()[:16] or "agent"
     lease = Lease(
         lease_id=new_lease_id(),
         device_id=device.device_id,
@@ -536,6 +539,7 @@ def _grant_if_free(
         adb_address=device.adb_address,
         created_at=now,
         last_heartbeat_at=now,
+        origin=origin_norm,
     )
     device.status = DeviceStatus.OCCUPIED
     if agent_info:
@@ -572,7 +576,12 @@ def ensure_web_admin_lease(
             getattr(settings, "web_admin_auto_lease_ttl_minutes", 30) or 30
         )
     return web_apply(
-        session, auth, device_id, ttl_minutes=ttl_minutes, purpose=purpose
+        session,
+        auth,
+        device_id,
+        ttl_minutes=ttl_minutes,
+        purpose=purpose,
+        origin="web_admin",
     )
 
 
@@ -583,10 +592,12 @@ def web_apply(
     *,
     ttl_minutes: int = 5,
     purpose: str | None = None,
+    origin: str = "web",
 ) -> dict:
     """Web 人工短租：他人持有 → DEVICE_BUSY(409) 且不建 QueueEntry；TTL 严格夹 max。
 
-    与 agent ``apply`` 不同：忙设备不入队；TTL 不做 1.5× 放大；agent_label 固定 WebUI/ 前缀。
+    与 agent ``apply`` 不同：忙设备不入队；TTL 不做 1.5× 放大；
+    agent_label 仅在为空时写 WebUI/ 前缀（不覆写已有 agent 身份）。
     """
     principal = auth.principal
     if auth.credential is None:
@@ -594,7 +605,11 @@ def web_apply(
     credential_id = auth.credential.id
 
     agent_info = _clean_agent_info(f"WebUI/{principal.email}") or f"WebUI/{principal.email}"
-    auth.credential.agent_label = agent_info
+    # 已有非空 label（含真 agent）一律不改；仅空才写 WebUI/<email>
+    if not (auth.credential.agent_label or "").strip():
+        auth.credential.agent_label = agent_info
+    # ACL 裁决仍用 WebUI/ 前缀身份（与看板展示的 agent_label 解耦）
+    acl_agent = (auth.credential.agent_label or "").strip() or agent_info
 
     device = session.get(Device, device_id)
     if device is None:
@@ -632,7 +647,7 @@ def web_apply(
         )
 
     if not device_acl.can_use_device(
-        session, device, principal.email, agent_info, auth.is_admin
+        session, device, principal.email, acl_agent, auth.is_admin
     ):
         raise DomainError(
             "ACCESS_DENIED",
@@ -665,7 +680,7 @@ def web_apply(
         device.status == DeviceStatus.AVAILABLE
         and device.health_level == HealthLevel.L3
     ):
-        _try_recover_for_apply(session, device, principal, agent_info)
+        _try_recover_for_apply(session, device, principal, acl_agent)
         session.refresh(device)
         if not (
             device.status == DeviceStatus.AVAILABLE
@@ -686,6 +701,7 @@ def web_apply(
         raise DomainError("BAD_TTL", f"ttl_minutes 非法: {ttl_minutes!r}") from e
     # 严格 TTL：min(请求, max)，不做 1.5×
     ttl = max(1, min(ttl_raw, lease_max))
+    origin_norm = (origin or "web").strip()[:16] or "web"
 
     try:
         lease = _grant_if_free(
@@ -695,7 +711,8 @@ def web_apply(
             credential_id=credential_id,
             purpose=purpose,
             ttl=ttl,
-            agent_info=agent_info,
+            agent_info=acl_agent,
+            origin=origin_norm,
         )
         session.commit()
         return {"state": "GRANTED", "lease": _lease_dict(lease, device)}
@@ -866,6 +883,7 @@ def apply(
                 purpose=purpose,
                 ttl=ttl,
                 agent_info=agent_info,
+                origin="agent",
             )
             session.commit()
             lease_dict = _lease_dict(lease, device)

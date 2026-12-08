@@ -108,7 +108,13 @@ def test_web_apply_granted_occupies_device(client, session, db):
     mine = [x for x in leases.json() if x["device_id"] == "dev_web_lease_a"]
     assert len(mine) == 1
     assert mine[0]["lease_id"] == lease["lease_id"]
+    # label 原为空时仍写 WebUI/；非空预置不被覆写见 test_lease_cross_renew
     assert mine[0].get("agent_label", "").startswith("WebUI/")
+    assert mine[0].get("origin") == "web"
+    assert lease.get("origin") == "web"
+    assert "coms" in mine[0]
+    assert "powercom" in mine[0]
+    assert "device_ip" in mine[0]
 
 
 def test_agent_cannot_steal_web_occupied_device(client, session, db):
