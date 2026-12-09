@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.0 — 节点资源占用视图与本地 detach
+
+### 新增：`/api/node-res/*`（节点 token）
+- `GET /api/node-res/resource-status`：按 node_id 聚合本节点 tcp-com / powercom 占用；
+  tcp-com 主源为 `WireLogPortBinding.allocated_*`，powercom 主源为
+  `powerres_lease.list_leases`；powercom 稳定 key=`{power_dev}:CHn`；
+  响应含 `counts` 与 `truncated`（>200 截断）。
+- `POST /api/node-res/detach`：资源级收回；tcp-com 只清该 COM allocation 并持久化
+  `detached_by_node`（默认不 force_release 整设备 Lease；`force_device=true` 才整机收回并写审计）；
+  powercom 只 release 该通道 powerres lease（`origin=node_local`）；幂等。
+
+### 新增：`resource_detached` 409
+- 串口访问（comres allocated-heartbeat / serial open）与电源动作（powerres action / lease acquire）
+  对已 detach 资源返回 HTTP 409，body
+  `{error,kind,key,message,detached_at}`，不与无租约/他租 403/409 混码。
+- MCP `_err` 透传稳定 `code=resource_detached`，不吞不重试。
+- 节点重新 `comres.register` 上报该 COM / powerres sync `register=true` 时清除 detached。
+
+### 测试
+`tests/test_node_res.py`（评审清单 15–21）；旧 `/api/leases`、`/api/powerres/leases` 行为不变。
+
 ## 1.1.1 — DB 版本兜底读 /system/version；claimable_only 排除重复登记
 
 ### 修复：`res_db_device_version` 无 `/.DB_*` 时不再只回 `version=null`

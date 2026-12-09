@@ -2538,6 +2538,13 @@ def send_credentials(
 # ---- v0.25：编译服务器（账号级私有，一账号一台，自助配置 + 自动探测）----
 def _domain_http(exc: DomainError) -> HTTPException:
     code = getattr(exc, "code", "")
+    if code == "resource_detached":
+        from app.domain import node_res as node_res_svc
+        # FastAPI 将 detail 包一层；调用方可用 detail 或扁平字段
+        return HTTPException(
+            status_code=409,
+            detail=node_res_svc.resource_detached_http_body(exc),
+        )
     if code in ("FORBIDDEN", "ACCESS_DENIED", "ADB_NOT_ALLOWED", "NO_LEASE"):
         status = 403
     elif code == "NOT_FOUND":

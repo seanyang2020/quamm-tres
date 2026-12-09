@@ -681,6 +681,8 @@ def run_action(
     """服务端执行一个已定义的动作（含 power_cycle 的 off/hold/on 组合）。"""
     _device(session, device_id)
     port, act = _find_action(session, device_id, action_key)
+    from app.domain import node_res as node_res_svc
+    node_res_svc.ensure_serial_port_accessible(session, device_id, port)
     key = _hold_key(port)
     hold = _clamp_hold_ms(hold_ms)
     # 入口闸：confirm → enabled →（其后）acquire
@@ -960,6 +962,8 @@ def read_serial(
         raise DomainError("SERIAL_NOT_CONFIGURED", f"{device_id} 没有可用串口")
     # 默认优先读 log 口，其次第一个
     port = next((p for p in ports if p.role == "log"), ports[0])
+    from app.domain import node_res as node_res_svc
+    node_res_svc.ensure_serial_port_accessible(session, device_id, port)
 
     key = _hold_key(port)
     try:
@@ -1011,8 +1015,10 @@ def probe_port(
         ports = [p for p in ports if p.slot == slot]
     if not ports:
         raise DomainError("SERIAL_NOT_CONFIGURED", f"{device_id} 没有配串口")
+    from app.domain import node_res as node_res_svc
     results = []
     for p in ports:
+        node_res_svc.ensure_serial_port_accessible(session, device_id, p)
         key = _hold_key(p)
         holder = serial_tcp.holder_of(key)
         if holder:

@@ -17,6 +17,7 @@ from app.api.router import router as api_router
 from app.api.comres_router import router as comres_router
 from app.api.packages_router import router as packages_router
 from app.api.powerres_router import router as powerres_router
+from app.api.node_res_router import router as node_res_router
 from app.api.update_router import router as update_router
 from app.api.wirelog_router import router as wirelog_router
 from app.config import settings
@@ -54,6 +55,7 @@ app.include_router(comres_router, prefix="/api")  # COMRes §2.7；旧 /api/wire
 app.include_router(packages_router, prefix="/api")  # t976 客户端安装包分发
 app.include_router(update_router, prefix="/api")  # P1 客户端自更新 manifest
 app.include_router(powerres_router, prefix="/api")  # PowerRes 电源资源域
+app.include_router(node_res_router, prefix="/api")  # 1.2.0 节点资源占用/detach
 app.mount("/mcp", mcp_app)
 
 # 静态看板：优先 web/dist（Vue 构建产物），否则退化为内联看板

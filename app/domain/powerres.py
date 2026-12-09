@@ -903,6 +903,11 @@ def sync_inventory(
             row.updated_at = now
             upserted += 1
 
+            # 1.2.0：通道重新 register=true → 清除资源级 detached
+            if register:
+                from app.domain import node_res as node_res_svc
+                node_res_svc.clear_powercom_detached(row)
+
             if changed:
                 _merge_change_row(
                     session, now, node_id, power_dev, channel, "upsert",
@@ -1306,6 +1311,10 @@ def channel_action(
         channel = int(channel)
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
+
+    # 1.2.0：节点已 detach 的通道拒绝动作（与 POWERRES_LEASE_HELD 分码）
+    from app.domain import node_res as node_res_svc
+    node_res_svc.ensure_powercom_accessible(session, node_id, power_dev, channel)
 
     action_key = str(action or "").strip()
     # 0.54.44：前端「刷新状态」= power_query 且 refresh=true → 审计事件独立化

@@ -152,6 +152,11 @@ def acquire(
         channel = int(channel)
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
+
+    # 1.2.0：已 detach 通道不可新占（与 LEASE_HELD 分码）
+    from app.domain import node_res as node_res_svc
+    node_res_svc.ensure_powercom_accessible(session, node_id, power_dev, channel)
+
     ttl = default_ttl_sec() if ttl_sec in (None, "") else int(ttl_sec)
     if ttl < 1 or ttl > 86400:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 ttl_sec: {ttl}")

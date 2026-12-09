@@ -8,10 +8,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.db import get_session
-from app.domain import comres, comres_apply, comres_prune
+from app.domain import comres, comres_apply, comres_prune, node_res
 from app.domain.catalog import DomainError
 from app import web_auth
 
@@ -28,6 +29,11 @@ def _domain_http(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except DomainError as e:
+        if e.code == node_res.CODE_RESOURCE_DETACHED:
+            return JSONResponse(
+                status_code=409,
+                content=node_res.resource_detached_http_body(e),
+            )
         if e.code == "COMRES_RATE_LIMITED":
             raise HTTPException(status_code=429, detail={
                 "code": e.code, "message": e.message, "detail": e.detail})
