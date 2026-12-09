@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 — 节点资源占用视图与本地 detach
+## 1.2.0 — 节点资源占用/detach；knock 名单按设备类型匹配
 
 ### 新增：`/api/node-res/*`（节点 token）
 - `GET /api/node-res/resource-status`：按 node_id 聚合本节点 tcp-com / powercom 占用；
@@ -18,8 +18,18 @@
 - MCP `_err` 透传稳定 `code=resource_detached`，不吞不重试。
 - 节点重新 `comres.register` 上报该 COM / powerres sync `register=true` 时清除 detached。
 
+### 新增：knock 名单按设备类型匹配
+- `knock_projects` 兼容扩展：`match=type|project|any`；缺 `match` 视为 `project`，
+  旧写法 `project_name="*"` 视为 `any`。
+- 匹配优先级：`type` > `project` > `any`（`any` 仅注册前 `allow_wildcard`）；
+  `runtime_config` 校验字段互斥与唯一性。
+- probe / patrol 透传 `device_type`；触发门槛不变（非 mock real + 总开关 + 名单 +
+  adb 端口关 + ping 通 → 敲 → 重探 adb，禁递归）。
+- 前端设置页名单 UI 支持选择匹配方式（设备类型 / 工程名 / 任意）。
+
 ### 测试
-`tests/test_node_res.py`（评审清单 15–21）；旧 `/api/leases`、`/api/powerres/leases` 行为不变。
+`tests/test_node_res.py`（评审清单 15–21）；`tests/test_knock_match.py`；
+`tests/test_knock_probe_v2.py` 扩展；旧 `/api/leases`、`/api/powerres/leases` 行为不变。
 
 ## 1.1.1 — DB 版本兜底读 /system/version；claimable_only 排除重复登记
 
