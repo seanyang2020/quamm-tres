@@ -1654,6 +1654,16 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
 
     F6：auto 绑定响应 ``allocated=false, bound=true``，避免 registrar 误跳探活。
     """
+    # 1.2.0：节点已 detach 的口不自动占位/建档（heartbeat 不清标记；register 才清）
+    from app.domain import node_res as node_res_svc
+    if node_res_svc.is_tcp_com_detached(binding):
+        return {
+            "basis": "detached_by_node",
+            "device_id": binding.bound_device_id,
+            "allocated": False,
+            "bound": bool(binding.bound_device_id),
+        }
+
     # 真实租用：不抢占（也不累计 probe_fail_streak）
     if _is_allocated(binding):
         return {
@@ -2019,6 +2029,9 @@ def register(session: Session, token: str, payload: dict) -> dict:
             matches.append({"basis": "endpoint_conflict", "reason": binding.get("reason")})
             touched.append(binding)
             continue
+        # 1.2.0：节点重新 register 上报该口 → 清除资源级 detached
+        from app.domain import node_res as node_res_svc
+        node_res_svc.clear_tcp_com_detached(binding)
         m = _apply_auto_match(session, binding, port, node.ip)
         matches.append(m)
         touched.append(binding)
@@ -2157,6 +2170,9 @@ def allocated_heartbeat(session: Session, payload: dict,
     )
     if binding is None:
         raise DomainError("COMRES_RESOURCE_NOT_FOUND", "资源不存在")
+
+    from app.domain import node_res as node_res_svc
+    node_res_svc.ensure_tcp_com_accessible(binding)
 
     if not binding.bound_device_id and not binding.allocated_by:
         raise DomainError("COMRES_NOT_ALLOCATED", "资源未分配，无法续约")

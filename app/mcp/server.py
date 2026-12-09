@@ -35,7 +35,12 @@ logger = logging.getLogger("quamm-tres.mcp")
 
 
 def _err(e: DomainError) -> dict:
-    return {"error": e.code, "message": e.message, **(e.detail or {})}
+    """DomainError → MCP tool 错误 dict。resource_detached 透传稳定 code，不吞不重试。"""
+    out = {"error": e.code, "message": e.message, **(e.detail or {})}
+    # 1.2.0：与 HTTP body.error 对齐，显式带 code=resource_detached
+    if e.code == "resource_detached":
+        out["code"] = "resource_detached"
+    return out
 
 
 def _guard(fn, *args, **kwargs):

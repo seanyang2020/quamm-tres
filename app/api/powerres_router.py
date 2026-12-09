@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app import web_auth
 from app.db import get_session
-from app.domain import powerres, powerres_lease, wirelog
+from app.domain import powerres, powerres_lease, wirelog, node_res
 from app.domain import powerreboot
 from app.domain.catalog import DomainError
 
@@ -27,6 +28,11 @@ def _domain_http(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except DomainError as e:
+        if e.code == node_res.CODE_RESOURCE_DETACHED:
+            return JSONResponse(
+                status_code=409,
+                content=node_res.resource_detached_http_body(e),
+            )
         code = e.code or ""
         if "UNAUTHORIZED" in code or "RETIRED" in code:
             status = 401

@@ -165,6 +165,13 @@ _WL_PROBE_STREAK_COLUMNS = {
     "probe_fail_streak": "INTEGER NOT NULL DEFAULT 0",
 }
 
+# 1.2.0：节点资源级 detach 标记（重启不丢）
+_WL_DETACH_COLUMNS = {
+    "detached_by_node": "BOOLEAN NOT NULL DEFAULT 0",
+    "detached_at": "DATETIME",
+    "detached_reason": "VARCHAR(256)",
+}
+
 # wl_node：管理面可复制 node_token（Fernet 密文，t942）
 _WL_NODE_COLUMNS = {
     "token_cipher": "TEXT",
@@ -219,6 +226,7 @@ def migrate(session: Session) -> None:
     _ensure_columns(session, "wl_port_binding", _WL_REACH_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_FP_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_PROBE_STREAK_COLUMNS)
+    _ensure_columns(session, "wl_port_binding", _WL_DETACH_COLUMNS)
     _ensure_columns(session, "wl_node", _WL_NODE_COLUMNS)
     _ensure_comres_unique_index(session)
     # t942：先清理历史重复，再补 (node_id, com_name) 唯一索引
@@ -375,6 +383,10 @@ _POWERRES_INV_COLUMNS = {
     # 0.54.44：状态来源与状态时间（hub epoch 秒）
     "state_src": "VARCHAR(16)",
     "state_at": "INTEGER",
+    # 1.2.0：节点资源级 detach
+    "detached_by_node": "BOOLEAN NOT NULL DEFAULT 0",
+    "detached_at": "DATETIME",
+    "detached_reason": "VARCHAR(256)",
 }
 
 

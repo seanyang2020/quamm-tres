@@ -745,6 +745,13 @@ class WireLogPortBinding(Base):
         Integer, default=0, server_default="0", nullable=False
     )
 
+    # 1.2.0：节点本地 detach（资源级）；重启不丢；访问返回 resource_detached
+    detached_by_node: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    detached_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    detached_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+
     __table_args__ = (
         Index("uq_wl_port", "node_id", "slot", unique=True),
         # COMRes Q5：同 node 下 ip:tcp_port 唯一；不同 node 可共存。SQLite 允许多 NULL。
@@ -865,6 +872,13 @@ class PowerResInventory(Base):
     state_src: Mapped[str | None] = mapped_column(String(16), nullable=True)
     state_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+    # 1.2.0：节点本地 detach（通道级）；重启不丢
+    detached_by_node: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    detached_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    detached_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
 
     __table_args__ = (
         Index("uq_power_res_inventory", "node_id", "power_dev", "channel", unique=True),
