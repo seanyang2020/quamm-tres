@@ -46,7 +46,10 @@ RUNTIME_SPECS: dict[str, dict[str, Any]] = {
 
 RUNTIME_KEYS = frozenset(RUNTIME_SPECS)
 
-_KNOCK_ENTRY_KEYS = frozenset({"project_name", "eventcode", "wait_timeout"})
+_KNOCK_ENTRY_KEYS = frozenset({
+    "match", "device_type", "project_name", "eventcode", "wait_timeout",
+})
+_KNOCK_MATCHES = frozenset({"type", "project", "any"})
 
 
 def _pydantic_default(key: str) -> Any:
@@ -73,6 +76,7 @@ def _parse_stored(key: str, raw: str | None) -> Any:
 
 
 def _validate_knock_projects(value: Any) -> tuple[Any | None, str | None]:
+    """校验 knock 名单；老数据无 match 按 project；project_name='*' 规范化为 any。"""
     if isinstance(value, str):
         try:
             value = json.loads(value) if value.strip() else []
@@ -83,8 +87,8 @@ def _validate_knock_projects(value: Any) -> tuple[Any | None, str | None]:
     max_items = int(RUNTIME_SPECS["knock_projects"].get("max_items", 100))
     if len(value) > max_items:
         return None, f"knock_projects 最多 {max_items} 项"
-    seen: set[str] = set()
-    star_count = 0
+    seen: set[tuple[str, str]] = set()
+    any_count = 0
     out: list[dict] = []
     for i, item in enumerate(value):
         if not isinstance(item, dict):
@@ -92,15 +96,52 @@ def _validate_knock_projects(value: Any) -> tuple[Any | None, str | None]:
         unknown = set(item.keys()) - _KNOCK_ENTRY_KEYS
         if unknown:
             return None, f"knock_projects[{i}] 含未知字段：{', '.join(sorted(unknown))}"
-        name = str(item.get("project_name") or "").strip()
-        if not name or len(name) > 128:
-            return None, f"knock_projects[{i}].project_name 须为 1–128 字符"
-        if name in seen:
-            return None, f"knock_projects 中 project_name 重复：{name}"
-        seen.add(name)
-        if name == "*":
-            star_count += 1
-        entry: dict[str, Any] = {"project_name": name}
+
+        raw_match = item.get("match")
+        if raw_match is None or raw_match == "":
+            match = "project"
+        else:
+            match = str(raw_match).strip().lower()
+        if match not in _KNOCK_MATCHES:
+            return None, f"knock_projects[{i}].match 须为 type / project / any"
+
+        device_type = str(item.get("device_type") or "").strip()
+        project_name = str(item.get("project_name") or "").strip()
+
+        # 老写法 project_name="*" → 规范化为 match=any
+        if match == "project" and project_name == "*":
+            match = "any"
+            project_name = ""
+
+        if match == "type":
+            if not device_type or len(device_type) > 64:
+                return None, f"knock_projects[{i}].device_type 须为 1–64 字符"
+            if project_name:
+                return None, f"knock_projects[{i}] match=type 时不得填 project_name"
+            key = device_type
+        elif match == "project":
+            if not project_name or len(project_name) > 128:
+                return None, f"knock_projects[{i}].project_name 须为 1–128 字符"
+            if device_type:
+                return None, f"knock_projects[{i}] match=project 时不得填 device_type"
+            key = project_name
+        else:  # any
+            if device_type or project_name:
+                return None, f"knock_projects[{i}] match=any 时不得填 device_type / project_name"
+            key = "*"
+            any_count += 1
+
+        uniq = (match, key)
+        if uniq in seen:
+            return None, f"knock_projects 中重复：match={match}，键={key}"
+        seen.add(uniq)
+
+        entry: dict[str, Any] = {"match": match}
+        if match == "type":
+            entry["device_type"] = device_type
+        elif match == "project":
+            entry["project_name"] = project_name
+
         if "eventcode" in item and item["eventcode"] is not None and item["eventcode"] != "":
             code = str(item["eventcode"]).strip()
             if not (code.isdigit() and 3 <= len(code) <= 6):
@@ -117,8 +158,8 @@ def _validate_knock_projects(value: Any) -> tuple[Any | None, str | None]:
                 return None, f"knock_projects[{i}].wait_timeout 须在 5–30 之间"
             entry["wait_timeout"] = wt
         out.append(entry)
-    if star_count > 1:
-        return None, "knock_projects 中 project_name=\"*\" 至多一条"
+    if any_count > 1:
+        return None, "knock_projects 中 match=any（通配 *）至多一条"
     return out, None
 
 

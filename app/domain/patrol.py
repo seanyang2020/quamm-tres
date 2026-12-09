@@ -123,6 +123,7 @@ def run_patrol_round(
                 timeout=settings.probe_timeout_seconds,
                 source=d.source, session=session, device_id=d.device_id,
                 project_name=d.project_name,
+                device_type=recovery.extract_device_type(d),
                 device_status=d.status,
                 use_knock_cooldown=True,
             )

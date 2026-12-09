@@ -1622,13 +1622,34 @@ function syncSettingsForm(data) {
     pending_knock_eventcode: data.pending_knock_eventcode,
     pending_knock_timeout: data.pending_knock_timeout,
     knock_projects: Array.isArray(data.knock_projects)
-      ? data.knock_projects.map((row) => ({
-          project_name: row.project_name || '',
-          eventcode: row.eventcode || '',
-          wait_timeout: row.wait_timeout ?? null,
-        }))
+      ? data.knock_projects.map((row) => normalizeKnockRow(row))
       : [],
   }
+}
+
+function normalizeKnockRow(row) {
+  const rawMatch = String((row && row.match) || '').trim().toLowerCase()
+  let match = ['type', 'project', 'any'].includes(rawMatch) ? rawMatch : 'project'
+  const projectName = String((row && row.project_name) || '').trim()
+  const deviceType = String((row && row.device_type) || '').trim()
+  // 老写法 project_name='*' → any
+  if (match === 'project' && projectName === '*') {
+    match = 'any'
+  }
+  return {
+    match,
+    device_type: match === 'type' ? deviceType : '',
+    project_name: match === 'project' ? projectName : '',
+    eventcode: (row && row.eventcode) || '',
+    wait_timeout: (row && row.wait_timeout) ?? null,
+  }
+}
+
+function knockRowKey(row) {
+  const match = String((row && row.match) || 'project').trim().toLowerCase() || 'project'
+  if (match === 'type') return `type:${String((row && row.device_type) || '').trim()}`
+  if (match === 'any') return 'any:*'
+  return `project:${String((row && row.project_name) || '').trim()}`
 }
 
 async function loadKnockProjectOptions() {
@@ -1648,15 +1669,42 @@ async function loadKnockProjectOptions() {
   } catch (_) {
     /* 设置页静默：候选项失败不打扰 */
   }
+  try {
+    if (!productTypes.value.length) await loadProductTypes()
+  } catch (_) { /* 静默 */ }
 }
 
-function knockSelectOptionsForRow(idx) {
+function knockTypeOptionsForRow(idx) {
   const rows = Array.isArray(settingsForm.value.knock_projects)
     ? settingsForm.value.knock_projects
     : []
   const taken = new Set()
   rows.forEach((row, i) => {
     if (i === idx) return
+    if (String((row && row.match) || '') !== 'type') return
+    const code = String((row && row.device_type) || '').trim()
+    if (code) taken.add(code)
+  })
+  const current = String((rows[idx] && rows[idx].device_type) || '').trim()
+  const opts = []
+  for (const p of enabledProductTypes.value) {
+    const code = String((p && p.type_code) || '').trim()
+    if (!code) continue
+    if (taken.has(code) && code !== current) continue
+    const name = String((p && p.display_name) || code).trim()
+    opts.push({ value: code, label: `${name} (${code})` })
+  }
+  return opts
+}
+
+function knockProjectSelectOptionsForRow(idx) {
+  const rows = Array.isArray(settingsForm.value.knock_projects)
+    ? settingsForm.value.knock_projects
+    : []
+  const taken = new Set()
+  rows.forEach((row, i) => {
+    if (i === idx) return
+    if (String((row && row.match) || 'project') !== 'project') return
     const name = String((row && row.project_name) || '').trim()
     if (name) taken.add(name)
   })
@@ -1666,22 +1714,33 @@ function knockSelectOptionsForRow(idx) {
     if (taken.has(name) && name !== current) continue
     opts.push({ value: name, label: name })
   }
-  if (!taken.has('*') || current === '*') {
-    opts.push({ value: '*', label: '*(通配，仅注册前按 IP 探测)' })
-  }
   return opts
+}
+
+function onKnockMatchChange(row) {
+  const match = String((row && row.match) || 'project')
+  if (match === 'type') {
+    row.project_name = ''
+  } else if (match === 'project') {
+    row.device_type = ''
+  } else {
+    row.project_name = ''
+    row.device_type = ''
+  }
 }
 
 function knockAddDisabled() {
   const rows = Array.isArray(settingsForm.value.knock_projects)
     ? settingsForm.value.knock_projects
     : []
-  const selected = new Set(
-    rows.map((row) => String((row && row.project_name) || '').trim()).filter(Boolean),
-  )
-  const available = knockProjectOptions.value.filter((name) => !selected.has(name))
-  const starFree = !selected.has('*')
-  return available.length === 0 && !starFree
+  const taken = new Set(rows.map((row) => knockRowKey(row)).filter((k) => !k.endsWith(':')))
+  const typeFree = enabledProductTypes.value.some((p) => {
+    const code = String((p && p.type_code) || '').trim()
+    return code && !taken.has(`type:${code}`)
+  })
+  const projectFree = knockProjectOptions.value.some((name) => !taken.has(`project:${name}`))
+  const anyFree = !taken.has('any:*')
+  return !typeFree && !projectFree && !anyFree
 }
 
 function addKnockProjectRow() {
@@ -1690,6 +1749,8 @@ function addKnockProjectRow() {
     settingsForm.value.knock_projects = []
   }
   settingsForm.value.knock_projects.push({
+    match: 'project',
+    device_type: '',
     project_name: '',
     eventcode: '',
     wait_timeout: null,
@@ -1709,20 +1770,37 @@ async function saveSettings() {
   const knockRows = Array.isArray(settingsForm.value.knock_projects)
     ? settingsForm.value.knock_projects
     : []
-  if (knockRows.some((row) => !String((row && row.project_name) || '').trim())) {
-    ElMessage.warning('请为每个项目选择工程名')
+  for (const row of knockRows) {
+    const match = String((row && row.match) || 'project')
+    if (match === 'type' && !String((row && row.device_type) || '').trim()) {
+      ElMessage.warning('请为「设备类型」匹配行选择设备类型')
+      return
+    }
+    if (match === 'project' && !String((row && row.project_name) || '').trim()) {
+      ElMessage.warning('请为「工程」匹配行选择工程名')
+      return
+    }
+  }
+  const keys = knockRows.map((row) => knockRowKey(row))
+  if (new Set(keys).size !== keys.length) {
+    ElMessage.warning('Knock 名单存在重复（按匹配方式+键判重）')
     return
   }
-  const knockNames = knockRows.map((row) => String(row.project_name).trim())
-  if (new Set(knockNames).size !== knockNames.length) {
-    ElMessage.warning('Knock 项目名单存在重复工程名')
-    return
+  const payload = {
+    ...settingsForm.value,
+    knock_projects: knockRows.map((row) => {
+      const match = String((row && row.match) || 'project')
+      const out = { match, eventcode: row.eventcode || '', wait_timeout: row.wait_timeout ?? null }
+      if (match === 'type') out.device_type = String(row.device_type || '').trim()
+      else if (match === 'project') out.project_name = String(row.project_name || '').trim()
+      return out
+    }),
   }
   settingsSaving.value = true
   try {
     settings.value = await api('/api/settings', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settingsForm.value),
+      body: JSON.stringify(payload),
     })
     syncSettingsForm(settings.value)
     ElMessage.success('系统设置已保存')
@@ -9786,13 +9864,38 @@ const legendRole = [
               <el-form-item label="Knock 项目名单" class="settings-grid-full">
                 <div style="width: 100%">
                   <p style="margin: 0 0 8px; color: #909399; font-size: 12px">
-                    按 Device.project_name 精确匹配（大小写敏感），候选项来自设备台账工程名；通配 * 仅用于注册前按 IP 探测。
+                    匹配优先级：设备类型 &gt; 工程 &gt; 通配（通配仅注册前探测生效）。
+                    设备类型提交 type_code；工程按 Device.project_name 精确匹配。
                     最多 3 轮，序列内 0.5s，轮间 ≥4s，整次预算 45s。名单空时仅 PENDING 兼容降级。
                   </p>
-                  <el-table :data="settingsForm.knock_projects" border size="small" style="width: 100%; margin-bottom: 8px">
-                    <el-table-column label="project_name" min-width="200">
+                  <el-table :data="settingsForm.knock_projects" border size="small" style="width: 100%; margin-bottom: 8px" table-layout="auto">
+                    <el-table-column label="匹配方式" min-width="130">
+                      <template #default="{ row }">
+                        <el-select v-model="row.match" style="width: 100%" @change="onKnockMatchChange(row)">
+                          <el-option value="type" label="设备类型" />
+                          <el-option value="project" label="工程" />
+                          <el-option value="any" label="通配*" />
+                        </el-select>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="匹配目标" min-width="220">
                       <template #default="{ row, $index }">
                         <el-select
+                          v-if="row.match === 'type'"
+                          v-model="row.device_type"
+                          filterable
+                          placeholder="选择设备类型"
+                          style="width: 100%"
+                        >
+                          <el-option
+                            v-for="opt in knockTypeOptionsForRow($index)"
+                            :key="opt.value"
+                            :label="opt.label"
+                            :value="opt.value"
+                          />
+                        </el-select>
+                        <el-select
+                          v-else-if="row.match === 'project'"
                           v-model="row.project_name"
                           filterable
                           :allow-create="false"
@@ -9800,31 +9903,32 @@ const legendRole = [
                           style="width: 100%"
                         >
                           <el-option
-                            v-for="opt in knockSelectOptionsForRow($index)"
+                            v-for="opt in knockProjectSelectOptionsForRow($index)"
                             :key="opt.value"
                             :label="opt.label"
                             :value="opt.value"
                           />
                         </el-select>
+                        <span v-else style="color: #909399; font-size: 12px">通配（仅注册前）</span>
                       </template>
                     </el-table-column>
-                    <el-table-column label="eventcode" width="140">
+                    <el-table-column label="eventcode" min-width="120">
                       <template #default="{ row }">
                         <el-input v-model="row.eventcode" placeholder="默认" maxlength="6" />
                       </template>
                     </el-table-column>
-                    <el-table-column label="wait_timeout" width="140">
+                    <el-table-column label="wait_timeout" min-width="130">
                       <template #default="{ row }">
-                        <el-input-number v-model="row.wait_timeout" :min="5" :max="30" controls-position="right" />
+                        <el-input-number v-model="row.wait_timeout" :min="5" :max="30" controls-position="right" style="width: 100%" />
                       </template>
                     </el-table-column>
-                    <el-table-column label="" width="80">
+                    <el-table-column label="" width="72">
                       <template #default="{ $index }">
                         <el-button link type="danger" @click="removeKnockProjectRow($index)">删</el-button>
                       </template>
                     </el-table-column>
                   </el-table>
-                  <el-tooltip content="已无可用工程" placement="top" :disabled="!knockAddDisabled()">
+                  <el-tooltip content="已无可用匹配项" placement="top" :disabled="!knockAddDisabled()">
                     <span style="display: inline-block">
                       <el-button size="small" :disabled="knockAddDisabled()" @click="addKnockProjectRow">添加一项</el-button>
                     </span>

@@ -1,24 +1,18 @@
-# quamm-res 0.54.32 —— update manifest 节点 token + 包名兼容 elsb — 停住等审
+# knock-devicetype-120 —— R9 knock 按设备类型匹配 — 停住等审
 
-> task_id: `quamm-res-0.54.32`  
-> 状态：**实现完成 + 全量 pytest 504 passed**；已本地 commit；未 push / tag / 部署 201  
-> VERSION：`0.54.32`
+> task_id: `knock-devicetype-120`
+> 分支：`feat/knock-devicetype-120`（基线 `b97df59`）
+> 范围：knock 名单 type/project/any；探测链路透传 device_type；前端匹配方式 UI；单测锁死触发条件。不含 VERSION/CHANGELOG、不 push、不部署。
 
-## 做了什么
+## 完成项
 
-1. **A**：`web_auth` 新增可复用节点 token 鉴权（复用 `wirelog._auth_node`），`require_login_or_node` = cookie 或 Bearer 其一。
-2. **B**：`GET /api/update/manifest` 改用上述鉴权；包名 `elsb`→`deskserialhub`→`tres-serialhub`；返回 `name`；404「该渠道暂无 elsb 安装包」。
-3. **C**：`GET /api/packages/{id}/download` 同样放行 node_token；审计 actor=`node:<node_id>`。
-4. 版本 0.54.32；新增 `tests/test_update_manifest_node_token.py`；顺手修测试夹具机型字典 + mcp http `agent_info`，全量绿。
+1. `knock_projects` 扩展 match=type|project|any；老配置无 match=project；`project_name=*` 规范化为 any；唯一性按 `(match,key)`。
+2. 匹配优先级：device_type → project_name → any（any 仅 `allow_wildcard=True` / 注册前）。
+3. `probe` / `patrol` / `catalog` / `leasing` 申请路径透传 `device_type`；缺参退化为 project。
+4. 前端 Knock 名单：匹配方式下拉 + 设备类型（`/api/product-types`）/ 工程 / 通配；文案写明优先级。
+5. 新增 `tests/test_knock_match.py` + 扩展 `test_knock_probe_v2.py`；功能提交 `027118c`。
+6. 续跑复验：全量 pytest 656 绿；`npm run build` 绿（exit 0）。
 
-## 未做 / 待审
+## 等审
 
-- 未改前端 `web/dist`
-- 未 push / tag / 部署 172.16.1.201
-- 上线需重启 `quamm-tres.service`（纯后端）；**不需要**重建 web/dist
-
----
-
-# t1282 放开 usr 手动探测 + 探测失败原因（0.54.28）— 历史
-
-> 见 git 历史；本文件顶部为当前任务。
+- 请审证据四要素（见 `.AGENT_BRIDGE_EVIDENCE.md`）；勿自动部署 / push。

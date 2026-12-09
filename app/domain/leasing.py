@@ -131,11 +131,14 @@ def _try_recover_for_apply(session: Session, device: Device,
         return
 
     # 唯一探测入口内挂接 knock；申请路径不冷却。
+    from app.domain import device_recovery as recovery
+
     r1 = probe_device(
         device.ip, device.adb_port or 5555,
         timeout=settings.probe_timeout_seconds, source=device.source or "real",
         session=session, device_id=device.device_id,
         project_name=device.project_name,
+        device_type=recovery.extract_device_type(device),
         device_status=device.status,
         use_knock_cooldown=False,
     )

@@ -1,73 +1,53 @@
 ---
-task_id: quamm-res-0.54.33
+task_id: knock-devicetype-120
 ---
-
-# TRES 0.54.33 —— COMRes 节点展示客户端上报的位置与接入信息
-
-本地 commit 完成；未 push / 未打 tag / 未碰部署目录与 201。VERSION 0.54.32 → 0.54.33。
 
 ## a. 编译/构建
 
-```
-$ .venv/bin/python -m pytest tests/ -q --tb=line
-508 passed, 103 warnings in 104.81s
-EXIT:0
+- 命令：`cd web && npm run build`
+  - 退出码：`0`
+  - 关键结果：`✓ built in 4.91s`；产物 `web/dist/index.html`、`web/dist/assets/index-BhTkj9E3.js`、`web/dist/assets/index-GiS3fng8.css`（gitignore，未提交）
 
-$ cd web && npm run build
-vite v5.4.21 building for production...
-✓ built in 4.48s
-EXIT:0
-产物：web/dist/ 已生成（gitignore，需部署时重建）
-```
+- 命令：`.venv/bin/python -m pytest -q`
+  - 退出码：`0`
+  - 关键结果：`656 passed`（约 190s；含 knock match / probe v2）
 
 ## b. 改动文件清单
 
-- `app/domain/comres.py` — `_merge_location_fields`；register/heartbeat 调用
-- `app/domain/wirelog.py` — `_node_location` / `_console_url_effective`；`get_node.location`；`list_nodes` 列字段
-- `web/src/App.vue` — 列表「位置」列 + 详情「位置与接入」卡片
-- `tests/test_comres_location.py` — 4 例覆盖 A/B
-- `VERSION` / `CHANGELOG.md` — 0.54.33
+- `app/config.py`
+- `app/runtime_config.py`
+- `app/domain/device_recovery.py`
+- `app/domain/probe.py`
+- `app/domain/patrol.py`
+- `app/domain/catalog.py`
+- `app/domain/leasing.py`
+- `web/src/App.vue`
+- `tests/test_knock_match.py`（新增）
+- `tests/test_knock_probe_v2.py`
+- `.AGENT_BRIDGE_EVIDENCE.md`
+- `.AGENT_BRIDGE_PROGRESS.md`
 
 ## c. 版本/提交证据
 
-```
-$ cat VERSION
-0.54.33
-
-$ git log -1 --oneline
-2177a8e feat(0.54.33): COMRes 节点展示客户端上报的位置与接入信息
-
-$ git status --short
-（干净）
-
-$ git log -1 --oneline   # bridge 证据提交
-40e6914 docs(bridge): 0.54.33 验收证据与进展
-
-$ git diff --stat 2177a8e^..2177a8e
-6 files changed, 378 insertions(+), 3 deletions(-)
-
-无 Gerrit change（本地仓库，禁止 push）。
-```
+- 功能提交：`027118c feat(knock): 名单支持按设备类型匹配并透传探测链路`
+- tip：`docs(bridge): 续跑复验证据（pytest 656 / npm build）`（以 `git log -1 --oneline` 为准）
+- `git status --short`：（空；web/dist 未跟踪）
+- `git diff --stat b97df59..027118c`：10 files, +622/−78（源码/测试/前端；不含后续 bridge 文档）
+- VERSION 仍为 `1.1.1`（未改）；CHANGELOG 未改
+- Gerrit：无/不适用
+- 未 push / 未部署
 
 ## d. 验证/自测
 
 ```
-$ .venv/bin/python -m pytest tests/test_comres_location.py -q
-4 passed
-EXIT:0
+.venv/bin/python -m pytest tests/test_knock_match.py tests/test_knock_probe_v2.py -q
+→ 18 passed, exit 0（约 3.6s）
 
-$ .venv/bin/python -m pytest tests/ -q --tb=line
-508 passed, 103 warnings
-EXIT:0
+.venv/bin/python -m pytest -q
+→ 656 passed, exit 0（约 190s）
+
+cd web && npm run build
+→ exit 0；dist 已生成（未提交）
 ```
 
-### A~D 落点
-
-- A 接收持久化：`app/domain/comres.py:135` `_merge_location_fields`；`:1735` register；`:1792` heartbeat
-- B API：`app/domain/wirelog.py:669` `_console_url_effective`；`:683` `_node_location`；`:768` `get_node.location`；`:887-890` `_node_brief` 列表字段
-- C 前端：`web/src/App.vue:1799` `wlNodeLocationText`；`:6630` 列表「位置」列；`:6721` 「位置与接入」卡片
-- D 版本：`VERSION` → 0.54.33；测试 `tests/test_comres_location.py`
-
-### 部署
-
-**需要重建 web/dist**（改了 `web/src/App.vue`；本地 `npm run build` 已成功，dist 在 gitignore）。
+续跑说明：主跑超时后于同分支复验；实现与功能提交已齐全，本轮仅刷新证据并停住等审。

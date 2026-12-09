@@ -175,6 +175,7 @@ def probe_device(
     session=None, device_id: str | None = None, full: bool = False,
     *,
     project_name: str | None = None,
+    device_type: str | None = None,
     device_status: str | None = None,
     allow_wildcard_knock: bool | None = None,
     knock: bool | None = None,
@@ -185,8 +186,9 @@ def probe_device(
     给出 session + device_id 且为 real 通道时走双通道：ADB 优先、uart 兜底。
 
     keyword-only（默认 None，旧调用点行为不变）：
-      - project_name / device_status：knock 名单匹配（只认 Device.project_name）
-      - allow_wildcard_knock：True 时允许 knock_projects 中 ``*``（仅注册前探测）
+      - project_name / device_type / device_status：knock 名单匹配
+        （type → project → any；缺 device_type 退化为 project）
+      - allow_wildcard_knock：True 时允许 knock_projects 中 any/``*``（仅注册前探测）
       - knock=False：禁止敲门（敲后重探防递归）
       - use_knock_cooldown：None 时默认 True（巡检）；手动/注册/申请传 False
     """
@@ -217,6 +219,7 @@ def probe_device(
         session,
         source=source or "real",
         project_name=project_name,
+        device_type=device_type,
         device_status=device_status,
         allow_wildcard=wildcard,
     ):
@@ -226,6 +229,7 @@ def probe_device(
         session,
         project_name,
         device_status,
+        device_type=device_type,
         allow_wildcard=wildcard,
     )
     if cfg is None:
