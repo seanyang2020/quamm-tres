@@ -389,7 +389,7 @@ def res_apply(
 
 @mcp.tool()
 def res_renew(lease_id: str, extra_minutes: int = 30) -> dict:
-    """续约：延长租约到期时间。宽限期内续约可恢复 ACTIVE。"""
+    """续约：延长租约到期时间，并刷新心跳时间（等价一次 res_heartbeat）。"""
     return _guard(leasing.renew, lease_id, extra_minutes=extra_minutes)
 
 
@@ -398,6 +398,7 @@ def res_heartbeat(lease_id: str, agent_info: str | None = None) -> dict:
     """心跳（v0.18，强制）：确认设备仍在使用，同时刷新 TTL。
 
     应按 res_health 返回的 heartbeat_interval 周期调用；超时未心跳会被 worker 强制回收。
+    只调 res_renew 也算心跳，但推荐按 interval 周期调用 res_heartbeat。
     agent_info 可带调用方身份（如 WorkBuddy/豆包，可带版本），回写到凭据。
     """
     result = _guard(leasing.heartbeat, lease_id, agent_info=agent_info)
@@ -451,6 +452,11 @@ def res_whoami() -> dict:
 @mcp.tool()
 def res_health() -> dict:
     """服务健康：MCP 状态、版本、最近一轮巡检时间、数据新鲜度。"""
+    from datetime import timedelta
+
+    from app.constants import LeaseState
+    from app.security import get_current_auth
+
     session = SessionLocal()
     try:
         last = session.query(PatrolRun).order_by(PatrolRun.ended_at.desc()).first()
@@ -458,15 +464,45 @@ def res_health() -> dict:
         fresh = None
         if last and last.ended_at:
             fresh = int((now - last.ended_at).total_seconds())
+        interval = int(get_runtime_value(session, "heartbeat_interval_minutes"))
+        grace = int(get_runtime_value(session, "heartbeat_miss_grace_minutes"))
+        ttl = int(get_runtime_value(session, "lease_ttl_minutes"))
+        next_by = None
+        auth = get_current_auth()
+        if auth is not None:
+            active = (
+                session.query(Lease)
+                .filter(
+                    Lease.principal_id == auth.principal.id,
+                    Lease.state.in_(LeaseState.ACTIVE),
+                    Lease.last_heartbeat_at.isnot(None),
+                )
+                .order_by(Lease.last_heartbeat_at.asc())
+                .first()
+            )
+            if active and active.last_heartbeat_at is not None:
+                next_by = (active.last_heartbeat_at + timedelta(minutes=interval)).isoformat()
         return {
             "status": "ok",
             "version": get_version(),
             "contract_version": AGENT_CONTRACT_VERSION,
             "required_fields": list(AGENT_REQUIRED_FIELDS),
             "heartbeat": {
+                "tool": "res_heartbeat",
+                "how_to": (
+                    "每 interval_minutes 内调用一次 res_heartbeat(lease_id, agent_info)，"
+                    "超时未心跳将被强制回收。"
+                    "租约实际有效期取 min(TTL, interval+grace)，不心跳会被提前回收；"
+                    "只是续期请用 res_renew（同样算一次心跳）"
+                ),
                 "required": bool(get_runtime_value(session, "heartbeat_required")),
-                "interval_minutes": int(get_runtime_value(session, "heartbeat_interval_minutes")),
-                "miss_grace_minutes": int(get_runtime_value(session, "heartbeat_miss_grace_minutes")),
+                "interval_minutes": interval,
+                "miss_grace_minutes": grace,
+                "ttl_minutes": ttl,
+                "effective_deadline_rule": (
+                    "min(ttl_minutes, heartbeat_interval_minutes + heartbeat_miss_grace_minutes)"
+                ),
+                "next_heartbeat_by": next_by,
             },
             "device_lock_path": settings.device_lock_path,
             "last_patrol_at": last.ended_at.isoformat() if last and last.ended_at else None,

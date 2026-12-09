@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1 — 心跳/续约一致性修复
+
+- `res_renew` 续约同时刷新 `last_heartbeat_at`（视同一次心跳），避免只续期仍被 `heartbeat_scan` 回收。
+- 授权/`res_health` 心跳块补充 `ttl_minutes`、`effective_deadline_rule` 与有效期说明；`res_heartbeat` 返回 `ttl_minutes`/`next_heartbeat_by`。
+- 设置页在 TTL > interval+grace 时只读提示提前回收风险。
+
 ## 1.2.0 — 节点资源占用/detach；knock 名单按设备类型匹配
 
 ### 新增：`/api/node-res/*`（节点 token）

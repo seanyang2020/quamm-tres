@@ -899,10 +899,19 @@ def apply(
                 "agent_contract_version": AGENT_CONTRACT_VERSION,
                 "heartbeat": {
                     "tool": "res_heartbeat",
-                    "how_to": "每 interval_minutes 内调用一次 res_heartbeat(lease_id, agent_info)，超时未心跳将被强制回收",
+                    "how_to": (
+                        "每 interval_minutes 内调用一次 res_heartbeat(lease_id, agent_info)，"
+                        "超时未心跳将被强制回收。"
+                        "租约实际有效期取 min(TTL, interval+grace)，不心跳会被提前回收；"
+                        "只是续期请用 res_renew（同样算一次心跳）"
+                    ),
                     "required": bool(get_runtime_value(session, "heartbeat_required")),
                     "interval_minutes": int(get_runtime_value(session, "heartbeat_interval_minutes")),
                     "miss_grace_minutes": int(get_runtime_value(session, "heartbeat_miss_grace_minutes")),
+                    "ttl_minutes": int(get_runtime_value(session, "lease_ttl_minutes")),
+                    "effective_deadline_rule": (
+                        "min(ttl_minutes, heartbeat_interval_minutes + heartbeat_miss_grace_minutes)"
+                    ),
                     "next_heartbeat_by": (
                         now + timedelta(
                             minutes=int(get_runtime_value(session, "heartbeat_interval_minutes"))
@@ -955,6 +964,11 @@ def apply(
 
 
 def renew(session: Session, auth: AuthContext, lease_id: str, extra_minutes: int = 30) -> dict:
+    """续约：延长 expires_at，并刷新 last_heartbeat_at（视同一次心跳）。
+
+    与 heartbeat 一致：宽限期内恢复 GRANTED；expires_at 受 lease_max 绝对上限约束。
+    审计 action 仍记 renew（不记 heartbeat）。
+    """
     lease = session.get(Lease, lease_id)
     if lease is None:
         raise DomainError("NOT_FOUND", f"lease {lease_id} not found")
@@ -964,6 +978,7 @@ def renew(session: Session, auth: AuthContext, lease_id: str, extra_minutes: int
         raise DomainError("INVALID_STATE", f"租约状态 {lease.state} 不可续约")
 
     now = utcnow()
+    lease.last_heartbeat_at = now  # 续约视同一次心跳，避免 heartbeat_scan 误杀
     base = max(lease.expires_at, now) if lease.expires_at else now
     lease_max = int(get_runtime_value(session, "lease_max_minutes"))
     new_expiry = min(base + timedelta(minutes=extra_minutes), now + timedelta(minutes=lease_max))
@@ -993,6 +1008,7 @@ def heartbeat(
     lease.last_heartbeat_at = now
     ttl = int(get_runtime_value(session, "lease_ttl_minutes"))
     lease_max = int(get_runtime_value(session, "lease_max_minutes"))
+    interval = int(get_runtime_value(session, "heartbeat_interval_minutes"))
     new_expiry = min(
         max(lease.expires_at, now + timedelta(minutes=ttl)),
         now + timedelta(minutes=lease_max),
@@ -1010,6 +1026,8 @@ def heartbeat(
         "lease_id": lease_id, "state": lease.state,
         "last_heartbeat_at": now.isoformat(),
         "expires_at": lease.expires_at.isoformat(),
+        "ttl_minutes": ttl,
+        "next_heartbeat_by": (now + timedelta(minutes=interval)).isoformat(),
     }
 
 

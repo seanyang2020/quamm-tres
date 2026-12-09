@@ -9846,6 +9846,14 @@ const legendRole = [
               <el-form-item label="心跳超时宽限（分钟）">
                 <el-input-number v-model="settingsForm.heartbeat_miss_grace_minutes" :min="1" :max="1440" />
               </el-form-item>
+              <el-form-item
+                v-if="Number(settingsForm.lease_ttl_minutes) > Number(settingsForm.heartbeat_interval_minutes) + Number(settingsForm.heartbeat_miss_grace_minutes)"
+                label=" "
+              >
+                <span style="color: #e6a23c; font-size: 12px">
+                  当前 TTL 大于心跳宽限，未心跳的租约将在 interval+grace 分钟后被提前回收
+                </span>
+              </el-form-item>
               <el-form-item label="凭据有效期（天）">
                 <el-input-number v-model="settingsForm.credential_valid_days" :min="1" :max="3650" />
               </el-form-item>
