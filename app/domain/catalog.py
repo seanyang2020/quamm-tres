@@ -739,11 +739,14 @@ def device_probe_registered(
     if not d.ip:
         raise DomainError("NO_IP", f"设备 {device_id} 没有登记 IP，无法探测")
 
+    from app.domain import device_recovery as recovery
+
     result = probe_device(
         d.ip, d.adb_port or 5555,
         timeout=settings.probe_timeout_seconds, source=d.source,
         session=session, device_id=d.device_id,
         project_name=d.project_name,
+        device_type=recovery.extract_device_type(d),
         device_status=d.status,
         use_knock_cooldown=False,
     )
@@ -806,20 +809,22 @@ def device_probe_batch(
 
     targets = []
     for d in rows:
+        dtype = recovery.extract_device_type(d)
         allow = recovery.should_knock_for(session, d, allow_wildcard=False)
         cfg = (
             recovery.resolve_knock_cfg(
-                session, d.project_name, d.status, allow_wildcard=False,
+                session, d.project_name, d.status,
+                device_type=dtype, allow_wildcard=False,
             )
             if allow else None
         )
         targets.append((
             d.device_id, d.ip, d.adb_port or 5555, d.source,
-            d.project_name, d.status, cfg,
+            d.project_name, dtype, d.status, cfg,
         ))
 
     def run(item):
-        device_id, ip, port, source, project_name, device_status, knock_cfg = item
+        device_id, ip, port, source, project_name, device_type, device_status, knock_cfg = item
         try:
             # 批量线程无 session：若需 knock，在线程内直接 knock_probe 再重探，
             # 避免跨线程使用 SQLAlchemy session。
@@ -857,7 +862,8 @@ def device_probe_batch(
                 return device_id, first
             return device_id, probe_device(
                 ip, port, timeout=settings.probe_timeout_seconds, source=source,
-                project_name=project_name, device_status=device_status,
+                project_name=project_name, device_type=device_type,
+                device_status=device_status,
                 knock=False,
             )
         except Exception:  # noqa: BLE001

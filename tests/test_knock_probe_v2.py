@@ -197,13 +197,21 @@ def test_knock_projects_validation(db):
     from app.runtime_config import validate_runtime_value
 
     ok, err = validate_runtime_value("knock_projects", [{"project_name": "a"}])
-    assert err is None and ok == [{"project_name": "a"}]
+    assert err is None and ok == [{"match": "project", "project_name": "a"}]
     _, err = validate_runtime_value("knock_projects", [
         {"project_name": "*"}, {"project_name": "*"},
     ])
-    assert err and "*" in err
+    assert err and ("any" in err or "*" in err)
     _, err = validate_runtime_value("knock_projects", [{"project_name": "a", "wait_timeout": 99}])
     assert err
+    # type 与 project 同名不冲突；显式 match=any
+    ok2, err2 = validate_runtime_value("knock_projects", [
+        {"match": "type", "device_type": "a"},
+        {"match": "project", "project_name": "a"},
+        {"match": "any"},
+    ])
+    assert err2 is None and len(ok2) == 3
+    assert ok2[2]["match"] == "any"
 
 
 def test_probe_device_knocks_when_port_closed(db, monkeypatch):

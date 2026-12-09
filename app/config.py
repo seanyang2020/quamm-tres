@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     pending_auto_recover_enabled: bool = True   # knock 总开关（巡检/探测挂钩）
     pending_knock_eventcode: str = "2223"       # 默认端口敲门事件码（3–6 位数字）
     pending_knock_timeout: int = 10             # 单轮等待 adbd 起来的秒数（5–30，受总预算 45s 约束）
-    knock_projects: list = []                   # 支持 knock 的项目名单（settings KV JSON）
+    knock_projects: list = []                   # knock 名单（type/project/any，settings KV JSON）
 
     # 固件下载 / 刷机（v0.14，复用现成工具，不重新实现）
     xos_base_url: str = "http://172.16.1.201/Daily/XOS"  # DB 目录根（末尾无 /）

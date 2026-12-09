@@ -82,61 +82,111 @@ def clamp_wait_timeout(value: int | float | None, default: int = 10) -> int:
     return max(KNOCK_WAIT_MIN, min(KNOCK_WAIT_MAX, iv))
 
 
+def knock_entry_match(entry: dict | None) -> str:
+    """解析条目 match；缺省按 project；老写法 project_name='*' 视为 any。"""
+    if not isinstance(entry, dict):
+        return "project"
+    raw = str(entry.get("match") or "").strip().lower()
+    if raw in ("type", "project", "any"):
+        return raw
+    if str(entry.get("project_name") or "").strip() == "*":
+        return "any"
+    return "project"
+
+
+def extract_device_type(device) -> str | None:
+    """从 device 取 type_code：product_type → device_type → model_class。"""
+    if device is None:
+        return None
+    pt = getattr(device, "product_type", None)
+    if isinstance(pt, str) and pt.strip():
+        return pt.strip()
+    if pt is not None:
+        code = getattr(pt, "type_code", None)
+        if code is not None and str(code).strip():
+            return str(code).strip()
+    for attr in ("device_type", "model_class"):
+        val = getattr(device, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def lookup_knock_entry(
     projects: list | None,
-    project_name: str | None,
+    project_name: str | None = None,
     *,
+    device_type: str | None = None,
     allow_wildcard: bool = False,
 ) -> dict | None:
-    """精确 project_name 优先；仅 allow_wildcard 时可用 ``*`` 兜底。"""
-    items = projects or []
+    """匹配优先级：device_type 精确 → project_name 精确 → any（仅 allow_wildcard）。
+
+    缺 device_type 时退化为仅 project（及可选 any），不抛错。
+    """
+    items = [e for e in (projects or []) if isinstance(e, dict)]
+    dt = (device_type or "").strip()
     name = (project_name or "").strip()
+    if dt:
+        for entry in items:
+            if knock_entry_match(entry) != "type":
+                continue
+            if str(entry.get("device_type") or "").strip() == dt:
+                return entry
     if name:
         for entry in items:
-            if not isinstance(entry, dict):
+            if knock_entry_match(entry) != "project":
                 continue
-            if str(entry.get("project_name") or "") == name:
+            if str(entry.get("project_name") or "").strip() == name:
                 return entry
     if allow_wildcard:
         for entry in items:
-            if not isinstance(entry, dict):
-                continue
-            if str(entry.get("project_name") or "") == "*":
+            if knock_entry_match(entry) == "any":
                 return entry
     return None
 
 
 def resolve_knock_cfg(
     session,
-    project_name: str | None,
+    project_name: str | None = None,
     device_status: str | None = None,
     *,
+    device_type: str | None = None,
     allow_wildcard: bool = False,
 ) -> dict[str, Any] | None:
     """解析事件码与单轮等待；无命中返回 None。
 
-    - 名单非空：精确名，或（仅注册探测）``*``。
+    - 名单非空：type → project →（仅注册探测）any。
     - 名单空：兼容降级——仅 ``PENDING`` 用全局 pending_knock_*。
     """
     from app.runtime_config import get_runtime_value
 
     projects = get_runtime_value(session, "knock_projects") or []
-    entry = lookup_knock_entry(projects, project_name, allow_wildcard=allow_wildcard)
+    entry = lookup_knock_entry(
+        projects,
+        project_name,
+        device_type=device_type,
+        allow_wildcard=allow_wildcard,
+    )
     default_code = str(get_runtime_value(session, "pending_knock_eventcode"))
     default_wait = clamp_wait_timeout(get_runtime_value(session, "pending_knock_timeout"))
     if entry is not None:
         code = entry.get("eventcode") or default_code
         wait = entry.get("wait_timeout")
+        match = knock_entry_match(entry)
         return {
             "eventcode": str(code),
             "wait_timeout": clamp_wait_timeout(wait, default=default_wait),
+            "match": match,
             "project_name": str(entry.get("project_name") or ""),
+            "device_type": str(entry.get("device_type") or ""),
         }
     if not projects and device_status == DeviceStatus.PENDING:
         return {
             "eventcode": default_code,
             "wait_timeout": default_wait,
+            "match": "project",
             "project_name": (project_name or "").strip() or None,
+            "device_type": (device_type or "").strip() or None,
             "legacy_pending": True,
         }
     return None
@@ -148,6 +198,7 @@ def should_knock_for(
     *,
     source: str | None = None,
     project_name: str | None = None,
+    device_type: str | None = None,
     device_status: str | None = None,
     allow_wildcard: bool = False,
 ) -> bool:
@@ -161,6 +212,8 @@ def should_knock_for(
         source = device.source
         project_name = getattr(device, "project_name", None)
         device_status = getattr(device, "status", None)
+        if device_type is None:
+            device_type = extract_device_type(device)
     src = (source or "real").strip().lower()
     if src == "mock" or src not in ("real", "adb"):
         return False
@@ -170,6 +223,7 @@ def should_knock_for(
         session,
         project_name,
         device_status,
+        device_type=device_type,
         allow_wildcard=allow_wildcard,
     ) is not None
 
