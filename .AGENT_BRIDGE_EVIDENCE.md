@@ -33,10 +33,10 @@ task_id: tres-1.2.3
 ## c. 版本/提交证据
 
 - `VERSION`：`1.2.3`
-- `git log -1 --oneline`：`dd69b9b docs(bridge): 补全 tres-1.2.3 提交号证据`
+- `git log -1 --oneline`：`5b1c2d8 docs(bridge): tres-1.2.3 进度更新`
 - 本任务功能提交：`c5ae960 feat(comres): register 即时可达探测 + reach 60s + 1.2.3`（基于 `ba36ff8`，16 文件 +511/−93）
-- `git status --short`：仅 M `.AGENT_BRIDGE_EVIDENCE.md`（本轮补证据）
-- `git diff --stat`：`.AGENT_BRIDGE_EVIDENCE.md | 4 ++--`（仅证据文件）
+- `git status --short`：空工作树
+- `git diff --stat`：空（相对 HEAD）
 - Gerrit：无/不适用
 - 未 push / 未部署
 
