@@ -1,15 +1,15 @@
-# tres-1.2.1 —— 心跳/续约一致性修复 — 停住等审
+# tres-1.2.2 —— node-res 暴露绑定设备与 owner — 停住等审
 
-> task_id: `tres-1.2.1`
-> 范围：TRES 侧 renew 视同心跳、心跳块字段对齐、设置页只读提示、VERSION 1.2.1；不 push / 不部署
+> task_id: `tres-1.2.2`
+> 范围：仅 node-res 读视图补 bound/owner 字段 + 单测 + VERSION 1.2.2；不 push / 不部署 / 不动 DB
 
 ## 完成项
 
-1. `renew()` 刷新 `last_heartbeat_at`（审计仍记 `renew`）；`heartbeat()` 返回补 `ttl_minutes`/`next_heartbeat_by`。
-2. `res_apply` / `res_health` 心跳块补齐 tool/how_to/effective_deadline_rule/ttl_minutes；MCP docstring 同步。
-3. 设置页：TTL > interval+grace 时只读提示提前回收；保存逻辑未改。
-4. 新增 `tests/test_lease_heartbeat.py`（4）；全量 pytest `674 passed`；`npm run build` 绿。
-5. 提交：`fix(lease): 心跳/续约一致性修复 + 1.2.1`。
+1. `_tcp_com_item` 无条件返回 `bound_*` + owner/ACL；旧 `device_id`/`display_name` 语义不变。
+2. `_powercom_item` / idle 经 `PowerResBinding` 补 `bound_device_id`/`bound_display_name`/`device_owner`。
+3. 批量 Device + PowerResBinding，避免 N+1。
+4. 新增 3 条单测；全量 pytest `677 passed`。
+5. 提交：`feat(node-res): 暴露绑定设备与 owner 信息 + 1.2.2`。
 
 ## 等审
 

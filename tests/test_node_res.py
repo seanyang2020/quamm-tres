@@ -436,3 +436,125 @@ def test_detach_api_ok(client, session):
     )
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
+
+
+# ---- 1.2.2：未占用也暴露绑定设备 + owner -------------------------------------
+
+def test_resource_status_unoccupied_still_has_bound_device(client, session):
+    """绑定未占用：bound_* / device_owner 有值；旧 device_id/display_name 仍为 None。"""
+    import json
+
+    prov = _prov(session, "nr-bound-idle")
+    nid = prov["node_id"]
+    _register_com(session, prov, com="COM3", port=20001)
+    dev = _add_device(session, "dev_bound_idle", "样机-未占")
+    dev.owner = "owner@corp.com"
+    dev.register_agent = "agent-alpha"
+    dev.share_scope = "restricted"
+    dev.allowed_agent_labels = json.dumps(["lab-a", "lab-b"])
+    b = session.query(WireLogPortBinding).filter_by(node_id=nid, com_name="COM3").one()
+    b.bound_device_id = dev.device_id
+    session.commit()
+
+    r = client.get(
+        "/api/node-res/resource-status",
+        headers={"Authorization": f"Bearer {prov['node_token']}"},
+    )
+    assert r.status_code == 200, r.text
+    tcp = [x for x in r.json()["resources"] if x["kind"] == "tcp-com" and x["key"] == "COM3"]
+    assert len(tcp) == 1
+    item = tcp[0]
+    assert item["occupied"] is False
+    assert item["device_id"] is None
+    assert item["display_name"] is None
+    assert item["bound_device_id"] == "dev_bound_idle"
+    assert item["bound_display_name"] == "样机-未占"
+    assert item["device_owner"] == "owner@corp.com"
+    assert item["device_register_agent"] == "agent-alpha"
+    assert item["device_share_scope"] == "restricted"
+    assert item["device_allowed_agent_labels"] == ["lab-a", "lab-b"]
+
+
+def test_resource_status_power_item_has_bound_device(client, session):
+    """powercom 有 PowerResBinding 时暴露 bound_device_id / display_name / owner。"""
+    from app.domain import powerres
+
+    prov = _prov(session, "nr-pwr-bound")
+    nid = prov["node_id"]
+    _sync_power(session, nid, ch=1, power_dev="relay1")
+    dev = _add_device(session, "dev_pwr_bound", "电源样机")
+    dev.owner = "pwr-owner@corp.com"
+    session.commit()
+    powerres.bind(
+        session, nid, "relay1", 1, "tcp://127.0.0.1:9901",
+        device_id=dev.device_id,
+    )
+
+    r = client.get(
+        "/api/node-res/resource-status",
+        headers={"Authorization": f"Bearer {prov['node_token']}"},
+    )
+    assert r.status_code == 200, r.text
+    pwr = [
+        x for x in r.json()["resources"]
+        if x["kind"] == "powercom" and x["key"] == "relay1:CH1"
+    ]
+    assert len(pwr) == 1
+    item = pwr[0]
+    assert item["occupied"] is False
+    assert item["bound_device_id"] == "dev_pwr_bound"
+    assert item["bound_display_name"] == "电源样机"
+    assert item["device_owner"] == "pwr-owner@corp.com"
+    assert item["holder"] == {"email": "", "name": ""}
+    assert item["expires_at"] is None
+
+
+def test_resource_status_owner_fields_do_not_break_occupied_payload(client, session):
+    """占用时 holder/purpose/expires/lease_id 保持；新 bound_* 与旧 device_id 并存。"""
+    from app.models import Lease
+
+    prov = _prov(session, "nr-bound-occ")
+    nid = prov["node_id"]
+    _register_com(session, prov, com="COM3", port=20003)
+    dev = _add_device(session, "dev_bound_occ", "样机-占用")
+    dev.owner = "occ-owner@corp.com"
+    b = session.query(WireLogPortBinding).filter_by(node_id=nid, com_name="COM3").one()
+    b.bound_device_id = dev.device_id
+    now = utcnow()
+    b.allocated_by = "agent:tester@corp.com"
+    b.allocated_at = now
+    b.allocated_expire = now + timedelta(hours=1)
+    principal = session.query(Principal).filter(Principal.email == "admin@corp.com").one()
+    session.add(Lease(
+        lease_id="lease_nr_occ_1",
+        device_id=dev.device_id,
+        principal_id=principal.id,
+        ttl_minutes=60,
+        state="GRANTED",
+        purpose="联调占用",
+        origin="agent",
+        created_at=now,
+        granted_at=now,
+        expires_at=now + timedelta(hours=1),
+        last_heartbeat_at=now,
+    ))
+    session.commit()
+
+    r = client.get(
+        "/api/node-res/resource-status",
+        headers={"Authorization": f"Bearer {prov['node_token']}"},
+    )
+    assert r.status_code == 200, r.text
+    tcp = [x for x in r.json()["resources"] if x["kind"] == "tcp-com" and x["key"] == "COM3"]
+    assert len(tcp) == 1
+    item = tcp[0]
+    assert item["occupied"] is True
+    assert item["device_id"] == "dev_bound_occ"
+    assert item["display_name"] == "样机-占用"
+    assert item["bound_device_id"] == "dev_bound_occ"
+    assert item["bound_display_name"] == "样机-占用"
+    assert item["device_owner"] == "occ-owner@corp.com"
+    assert item["lease_id"] == "lease_nr_occ_1"
+    assert item["purpose"] == "联调占用"
+    assert item["expires_at"]
+    assert item["holder"]["email"] == "admin@corp.com"

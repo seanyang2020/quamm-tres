@@ -14,11 +14,12 @@ from datetime import datetime
 from sqlalchemy.orm import Session, joinedload
 
 from app.constants import LeaseState
-from app.domain import audit, comres, powerres_lease, wirelog
+from app.domain import audit, comres, device_acl, powerres_lease, wirelog
 from app.domain.catalog import DomainError
 from app.models import (
     Device,
     Lease,
+    PowerResBinding,
     PowerResInventory,
     Principal,
     WireLogPortBinding,
@@ -225,6 +226,38 @@ def _tcp_endpoint_port(binding: WireLogPortBinding) -> str:
     return ep or ""
 
 
+def _bound_device_view(
+    bound_device_id: str | None,
+    device: Device | None,
+    *,
+    full: bool = True,
+) -> dict:
+    """绑定设备视图：未占用也暴露，供节点侧 apply 用。
+
+    full=True（tcp-com）含 owner/ACL 全量；powercom 仅 bound + owner。
+    """
+    did = bound_device_id or None
+    out = {
+        "bound_device_id": did,
+        "bound_display_name": (
+            device.display_name if device is not None else None
+        ),
+        "device_owner": (device.owner if device is not None else None),
+    }
+    if not full:
+        return out
+    out["device_register_agent"] = (
+        device.register_agent if device is not None else None
+    )
+    out["device_share_scope"] = (
+        (device.share_scope or "shared") if device is not None else None
+    )
+    out["device_allowed_agent_labels"] = (
+        device_acl.allowed_agent_labels(device) if device is not None else []
+    )
+    return out
+
+
 def _tcp_com_item(
     binding: WireLogPortBinding,
     *,
@@ -240,13 +273,14 @@ def _tcp_com_item(
             by = str(binding.allocated_by)
             if not by.startswith("auto:"):
                 holder = {"email": by, "name": ""}
-    return {
+    item = {
         "kind": KIND_TCP_COM,
         "key": (binding.com_name or f"slot{binding.slot}").strip(),
         "endpoint": _tcp_endpoint_port(binding),
         "occupied": bool(occupied),
         "lease_id": lease.lease_id if (occupied and lease is not None) else None,
         "holder": holder,
+        # 旧字段：仅占用时非空，保持 deskserialhub 1.2.0+ 语义
         "device_id": binding.bound_device_id if occupied else None,
         "display_name": (
             (device.display_name if device is not None else None) if occupied else None
@@ -255,9 +289,18 @@ def _tcp_com_item(
         "expires_at": _iso(binding.allocated_expire) if occupied else None,
         "origin": (lease.origin if (occupied and lease is not None) else None),
     }
+    item.update(
+        _bound_device_view(binding.bound_device_id, device, full=True)
+    )
+    return item
 
 
-def _powercom_item(lease_row: dict) -> dict:
+def _powercom_item(
+    lease_row: dict,
+    *,
+    bound_device_id: str | None = None,
+    device: Device | None = None,
+) -> dict:
     power_dev = lease_row["power_dev"]
     channel = int(lease_row["channel"])
     holder_raw = str(lease_row.get("holder") or "")
@@ -271,7 +314,7 @@ def _powercom_item(lease_row: dict) -> dict:
     origin = ORIGIN_NODE_LOCAL if "node_local" in (lease_row.get("reason") or "") else (
         "web" if holder_raw.startswith("web:") else "agent"
     )
-    return {
+    item = {
         "kind": KIND_POWERCOM,
         "key": powercom_key(power_dev, channel),
         "endpoint": power_dev,
@@ -284,10 +327,19 @@ def _powercom_item(lease_row: dict) -> dict:
         "expires_at": lease_row.get("expire_at"),
         "origin": origin,
     }
+    item.update(
+        _bound_device_view(bound_device_id, device, full=False)
+    )
+    return item
 
 
-def _powercom_idle_item(inv: PowerResInventory) -> dict:
-    return {
+def _powercom_idle_item(
+    inv: PowerResInventory,
+    *,
+    bound_device_id: str | None = None,
+    device: Device | None = None,
+) -> dict:
+    item = {
         "kind": KIND_POWERCOM,
         "key": powercom_key(inv.power_dev, inv.channel),
         "endpoint": inv.power_dev,
@@ -300,6 +352,10 @@ def _powercom_idle_item(inv: PowerResInventory) -> dict:
         "expires_at": None,
         "origin": None,
     }
+    item.update(
+        _bound_device_view(bound_device_id, device, full=False)
+    )
+    return item
 
 
 def resource_status(
@@ -324,7 +380,19 @@ def resource_status(
         if (b.com_name or b.endpoint or b.com_key)
     ]
 
+    power_bindings = (
+        session.query(PowerResBinding)
+        .filter_by(node_id=nid)
+        .all()
+    )
+    power_bind_by_ch: dict[tuple[str, int], PowerResBinding] = {
+        (b.power_dev, int(b.channel)): b for b in power_bindings
+    }
+
     device_ids = [b.bound_device_id for b in bindings if b.bound_device_id]
+    device_ids.extend(b.device_id for b in power_bindings if b.device_id)
+    # 保序去重，一次批量查 Device（含 owner / ACL 字段）
+    device_ids = list(dict.fromkeys(device_ids))
     leases = _active_leases_by_device(session, device_ids)
     devices = _devices_by_id(session, device_ids)
 
@@ -337,7 +405,10 @@ def resource_status(
     power_leases = powerres_lease.list_leases(session, nid)
     leased_keys: set[str] = set()
     for row in power_leases:
-        item = _powercom_item(row)
+        pb = power_bind_by_ch.get((row["power_dev"], int(row["channel"])))
+        bound_id = pb.device_id if pb is not None else None
+        device = devices.get(bound_id) if bound_id else None
+        item = _powercom_item(row, bound_device_id=bound_id, device=device)
         leased_keys.add(item["key"])
         resources.append(item)
 
@@ -352,7 +423,12 @@ def resource_status(
         k = powercom_key(inv.power_dev, inv.channel)
         if k in leased_keys:
             continue
-        resources.append(_powercom_idle_item(inv))
+        pb = power_bind_by_ch.get((inv.power_dev, int(inv.channel)))
+        bound_id = pb.device_id if pb is not None else None
+        device = devices.get(bound_id) if bound_id else None
+        resources.append(
+            _powercom_idle_item(inv, bound_device_id=bound_id, device=device)
+        )
 
     occupied_n = sum(1 for r in resources if r.get("occupied"))
     total = len(resources)

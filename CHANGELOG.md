@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.2 — node-res 暴露绑定设备与 owner
+
+### 变更：`GET /api/node-res/resource-status` 资源条目字段
+- **tcp-com**：无论 `occupied` 与否，均返回绑定设备视图（与旧 `device_id`/`display_name` 并存；
+  旧字段仍仅占用时非空，兼容 deskserialhub 1.2.0+）：
+
+  | 字段 | 说明 |
+  |---|---|
+  | `bound_device_id` | `WireLogPortBinding.bound_device_id`；未绑定为 `null` |
+  | `bound_display_name` | `Device.display_name` |
+  | `device_owner` | `Device.owner` |
+  | `device_register_agent` | `Device.register_agent` |
+  | `device_share_scope` | `Device.share_scope`（`shared` / `private` / `restricted`） |
+  | `device_allowed_agent_labels` | `Device.allowed_agent_labels` JSON → `list`；无则 `[]` |
+
+- **powercom**：若存在 `PowerResBinding`，补 `bound_device_id` / `bound_display_name` /
+  `device_owner`；无绑定则为 `null`。`holder` / `expires_at` 语义不变。
+- 批量 `_devices_by_id` + 一次查本节点 `PowerResBinding`，避免 N+1。
+- 鉴权 / 租约逻辑未改。
+
+### 测试
+`tests/test_node_res.py`：未占用仍有 bound、power 绑定、占用载荷不破。
+
 ## 1.2.1 — 心跳/续约一致性修复
 
 - `res_renew` 续约同时刷新 `last_heartbeat_at`（视同一次心跳），避免只续期仍被 `heartbeat_scan` 回收。
