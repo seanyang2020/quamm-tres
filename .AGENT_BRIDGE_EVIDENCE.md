@@ -33,9 +33,9 @@ task_id: tres-1.2.3
 ## c. 版本/提交证据
 
 - `VERSION`：`1.2.3`
-- 提交：以 `git log -1 --oneline` 为准（本任务本地 commit）
-- `git status --short`：提交后应空工作树（证据文件若纳入则一并提交）
-- `git diff --stat`：提交后空
+- `git log -1 --oneline`：`c5ae960 feat(comres): register 即时可达探测 + reach 60s + 1.2.3`
+- `git status --short`：空工作树
+- `git diff --stat`：空（相对 HEAD）
 - Gerrit：无/不适用
 - 未 push / 未部署
 
