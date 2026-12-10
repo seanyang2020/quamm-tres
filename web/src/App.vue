@@ -2052,6 +2052,12 @@ function wlOnlinePortCount(nodeId) {
     (r) => r && (r.health_state === 'online' || r.health_state === 'ready'),
   ).length
 }
+/** 1.2.4：优先 client_app_version，缺失回退 sw_version */
+function wlClientVersion(row) {
+  if (!row) return '—'
+  const v = row.display_client_version || row.client_app_version || row.sw_version
+  return (v != null && String(v).trim()) ? String(v).trim() : '—'
+}
 function wlNodeAuthStatus(row) {
   return (row && row.auth_status) || 'none'
 }
@@ -3143,6 +3149,24 @@ function prDeviceStatusMeta(status) {
   if (status === 'partial') return { type: 'warning', label: '部分在线' }
   if (status === 'failed') return { type: 'danger', label: '失败' }
   return { type: 'info', label: '未知' }
+}
+
+/** 1.2.4：电源状态陈旧文案（设备侧读取失败 / 心跳停更） */
+function prStaleMinutes(row) {
+  if (!row || !row.stale) return null
+  const since = row.stale_since || row.updated_at
+  if (!since) return null
+  const t = Date.parse(since)
+  if (!Number.isFinite(t)) return null
+  return Math.max(1, Math.floor((Date.now() - t) / 60000))
+}
+
+function prStaleAlertText(row) {
+  const mins = prStaleMinutes(row)
+  if (mins == null) return ''
+  const name = (row && (row.name || row.power_dev)) || '电源设备'
+  const com = row && row.com ? ` / ${row.com}` : ''
+  return `状态陈旧 ${mins} 分钟（设备侧读取失败）· ${name}${com}`
 }
 
 function prNodeDisplayName(nodeId) {
@@ -8303,11 +8327,10 @@ const legendRole = [
               </template>
             </el-table-column>
             <el-table-column prop="model_class" label="机型" width="110" />
-            <el-table-column prop="sw_version" label="版本" width="90" />
             <el-table-column label="客户端版本" width="170">
               <template #default="{ row }">
                 <el-tag v-if="row.version_too_old" type="danger" size="small" style="margin-right:6px">待升级</el-tag>
-                <span>{{ row.client_app_version || '—' }}</span>
+                <span>{{ wlClientVersion(row) }}</span>
               </template>
             </el-table-column>
             <el-table-column label="位置" width="140" show-overflow-tooltip>
@@ -8387,7 +8410,7 @@ const legendRole = [
               <el-tag size="small" :type="wlStatusType(wlDetail.status)">{{ wlDetail.status }}</el-tag>
             </el-descriptions-item>
             <el-descriptions-item label="IP">{{ wlDetail.ip }}</el-descriptions-item>
-            <el-descriptions-item label="版本">{{ wlDetail.sw_version }}</el-descriptions-item>
+            <el-descriptions-item label="客户端版本">{{ wlClientVersion(wlDetail) }}</el-descriptions-item>
             <el-descriptions-item label="node_token">
               <span class="comres-muted">{{ wlDetail.node_token_masked || (wlDetail.token_prefix ? wlDetail.token_prefix + '…' : '—') }}</span>
               <el-button size="small" link type="primary" style="margin-left:8px"
@@ -8457,7 +8480,7 @@ const legendRole = [
               {{ wlDetailLocVal('platform') || (wlDetail.config && wlDetail.config.platform) || '—' }}
             </el-descriptions-item>
             <el-descriptions-item label="客户端版本">
-              {{ wlDetail.client_app_version || '—' }}
+              {{ wlClientVersion(wlDetail) }}
             </el-descriptions-item>
             <el-descriptions-item label="渠道">
               {{ wlDetail.app_channel || '—' }}
@@ -9130,7 +9153,7 @@ const legendRole = [
                 <el-table-column label="通道数" width="80">
                   <template #default="{ row }">{{ row.channels }}</template>
                 </el-table-column>
-                <el-table-column label="在线状态" width="130">
+                <el-table-column label="在线状态" width="200">
                   <template #default="{ row }">
                     <el-tag size="small" :type="prDeviceStatusMeta(row.status).type">
                       {{ prDeviceStatusMeta(row.status).label }}
@@ -9138,6 +9161,12 @@ const legendRole = [
                     <span class="comres-muted" style="margin-left:4px;font-size:11px">
                       {{ row.online_channels }}/{{ row.channels }}
                     </span>
+                    <div v-if="row.stale" style="margin-top:4px">
+                      <el-tag size="small" type="warning" effect="plain"
+                              :title="prStaleAlertText(row)">
+                        {{ prStaleAlertText(row) }}
+                      </el-tag>
+                    </div>
                   </template>
                 </el-table-column>
                 <el-table-column label="已绑定" width="90">
@@ -9181,7 +9210,7 @@ const legendRole = [
                 <el-table-column label="位置" min-width="120" show-overflow-tooltip>
                   <template #default="{ row }">{{ prLocationText(row) }}</template>
                 </el-table-column>
-                <el-table-column label="状态" width="180">
+                <el-table-column label="状态" width="220">
                   <template #default="{ row }">
                     <div style="display:flex;flex-direction:column;gap:2px;line-height:1.3">
                       <span>{{ row.state || '—' }}</span>
@@ -9192,6 +9221,11 @@ const legendRole = [
                         <el-tag v-if="prStateStaleMark(row)" size="small" type="info"
                                 style="margin-left:4px">待确认</el-tag>
                       </span>
+                      <el-tag v-if="row.stale" size="small" type="warning" effect="plain"
+                              style="align-self:flex-start;max-width:100%;white-space:normal;height:auto"
+                              :title="prStaleAlertText(row)">
+                        {{ prStaleAlertText(row) }}
+                      </el-tag>
                     </div>
                   </template>
                 </el-table-column>
@@ -9329,7 +9363,7 @@ const legendRole = [
                 <el-table-column label="来源" min-width="140" show-overflow-tooltip>
                   <template #default="{ row }">{{ prSourceText(row) || '—' }}</template>
                 </el-table-column>
-                <el-table-column label="当前状态" min-width="190">
+                <el-table-column label="当前状态" min-width="220">
                   <template #default="{ row }">
                     <div style="display:flex;flex-direction:column;gap:2px;line-height:1.3">
                       <span>{{ row.state || '—' }}</span>
@@ -9340,6 +9374,11 @@ const legendRole = [
                         <el-tag v-if="prStateStaleMark(row)" size="small" type="info"
                                 style="margin-left:4px">待确认</el-tag>
                       </span>
+                      <el-tag v-if="row.stale" size="small" type="warning" effect="plain"
+                              style="align-self:flex-start;max-width:100%;white-space:normal;height:auto"
+                              :title="prStaleAlertText(row)">
+                        {{ prStaleAlertText(row) }}
+                      </el-tag>
                     </div>
                   </template>
                 </el-table-column>

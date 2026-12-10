@@ -17,6 +17,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import time
 from dataclasses import dataclass
 
@@ -26,12 +27,21 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_session
 from app.domain.catalog import DomainError
-from app.models import Contact, Credential, Principal
-from app.utils import utcnow
+from app.models import Contact, Credential, Principal, WireLogNode
+from app.utils import token_prefix, utcnow
 
 SESSION_COOKIE = "quamm_session"
 _ROLE_ADMIN = "admin"
 _ROLE_USER = "user"
+
+_LOG = logging.getLogger("app.web_auth")
+
+NODE_TOKEN_INVALID_CODE = "NODE_TOKEN_INVALID"
+NODE_TOKEN_INVALID_HINT = (
+    "本地 token 已失效，请用 TRES 控制台重新签发或在节点侧重新 apply"
+)
+# 按节点（或 token 前缀）去重：进程内每个 key 只 WARNING 一次
+_invalid_token_warned: set[str] = set()
 
 
 @dataclass
@@ -170,6 +180,51 @@ def optional_node(
     return NodeIdentity(node_id=node.node_id, display_name=node.display_name)
 
 
+def _node_token_invalid_detail() -> dict:
+    return {
+        "code": NODE_TOKEN_INVALID_CODE,
+        "hint": NODE_TOKEN_INVALID_HINT,
+    }
+
+
+def _warn_invalid_node_token_once(session: Session, token: str) -> None:
+    """API 日志按节点去重警告一次（不泄露库内 / 明文 token）。"""
+    prefix = token_prefix(token)
+    node = (
+        session.query(WireLogNode)
+        .filter_by(token_prefix=prefix)
+        .order_by(WireLogNode.last_heartbeat_at.desc())
+        .first()
+    )
+    key = node.node_id if node is not None else f"prefix:{prefix}"
+    if key in _invalid_token_warned:
+        return
+    _invalid_token_warned.add(key)
+    if node is not None:
+        _LOG.warning(
+            "node token invalid (node_id=%s display=%s)：%s",
+            node.node_id, node.display_name, NODE_TOKEN_INVALID_HINT,
+        )
+    else:
+        _LOG.warning(
+            "node token invalid (unknown prefix=%s…)：%s",
+            prefix, NODE_TOKEN_INVALID_HINT,
+        )
+
+
+def _raise_node_auth_error(session: Session, token: str, err: DomainError) -> None:
+    """非法 / 退役 node token → 401；非法时带 NODE_TOKEN_INVALID + hint。"""
+    code = err.code or ""
+    if "RETIRED" in code:
+        raise HTTPException(status_code=401, detail={
+            "code": code,
+            "message": err.message,
+            "hint": NODE_TOKEN_INVALID_HINT,
+        })
+    _warn_invalid_node_token_once(session, token)
+    raise HTTPException(status_code=401, detail=_node_token_invalid_detail())
+
+
 def require_node(
     request: Request, session: Session = Depends(get_session)
 ) -> NodeIdentity:
@@ -180,7 +235,7 @@ def require_node(
     try:
         node = resolve_node_token(session, token)
     except DomainError as e:
-        raise HTTPException(status_code=401, detail=e.message or "node token 无效")
+        _raise_node_auth_error(session, token, e)
     return NodeIdentity(node_id=node.node_id, display_name=node.display_name)
 
 
@@ -198,7 +253,7 @@ def require_login_or_node(
     try:
         node = resolve_node_token(session, token)
     except DomainError as e:
-        raise HTTPException(status_code=401, detail=e.message or "node token 无效")
+        _raise_node_auth_error(session, token, e)
     return NodeIdentity(node_id=node.node_id, display_name=node.display_name)
 
 

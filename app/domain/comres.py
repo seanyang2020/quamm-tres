@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from sqlalchemy import and_, not_, or_, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -1979,51 +1980,93 @@ def _ports_response(items: list) -> list[dict]:
     return out
 
 
-def _probe_bindings_for_register(
+def _reach_probe_snapshots(
     bindings: list[WireLogPortBinding],
     *,
-    timeout: float = REGISTER_REACH_TIMEOUT_S,
     max_probe: int = REGISTER_REACH_MAX,
+) -> list[dict]:
+    """从 ORM 抽探测快照（id/com/slot/endpoint）；不含会话引用。"""
+    out: list[dict] = []
+    for b in bindings:
+        ep = (b.endpoint or "").strip()
+        if not ep or b.id is None:
+            continue
+        out.append({
+            "id": int(b.id),
+            "com": b.com_name,
+            "slot": b.slot,
+            "endpoint": ep,
+        })
+        if len(out) >= max_probe:
+            break
+    return out
+
+
+def _write_reach_row(
+    binding_id: int,
+    *,
+    reach_ok: bool,
+    reach_error: str | None,
+    reach_checked_at,
+) -> None:
+    """独立短会话：单条 UPDATE reach_* + 立即 commit。异常上抛由调用方吞掉。"""
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        s.execute(
+            update(WireLogPortBinding)
+            .where(WireLogPortBinding.id == int(binding_id))
+            .values(
+                reach_ok=bool(reach_ok),
+                reach_error=reach_error,
+                reach_checked_at=reach_checked_at,
+            )
+        )
+        s.commit()
+    except Exception:
+        s.rollback()
+        raise
+    finally:
+        s.close()
+
+
+def _probe_bindings_for_register(
+    snapshots: list[dict],
+    *,
+    timeout: float = REGISTER_REACH_TIMEOUT_S,
     max_workers: int = REGISTER_REACH_WORKERS,
 ) -> dict:
-    """register 即时 TRES→endpoint 探测；写 reach_*；永不抛到调用方。
+    """事务外 TRES→endpoint 探测；短会话写回 reach_*；永不抛到调用方。
 
-    返回 ``{checked, ok, failed:[{com,slot,endpoint,error}]}``。
-    超出 ``max_probe`` 的留给 worker；并发写结果仅在主线程落库字段。
+    ``snapshots``: ``[{id, com, slot, endpoint}, ...]``（主事务已 commit）。
+    返回 ``{checked, ok, failed:[{com,slot,endpoint,error}], by_id:{id: {...}}}``。
     """
-    empty = {"checked": 0, "ok": 0, "failed": []}
-    if not bindings:
-        return empty
-    to_probe: list[WireLogPortBinding] = []
-    for b in bindings:
-        if (b.endpoint or "").strip():
-            to_probe.append(b)
-        if len(to_probe) >= max_probe:
-            break
-    if not to_probe:
+    empty: dict = {"checked": 0, "ok": 0, "failed": [], "by_id": {}}
+    if not snapshots:
         return empty
 
     budget = max(0.2, float(timeout))
-    workers = max(1, min(int(max_workers), len(to_probe)))
-    probe_results: list[tuple[WireLogPortBinding, bool, str | None, str]] = []
+    workers = max(1, min(int(max_workers), len(snapshots)))
+    probe_results: list[tuple[dict, bool, str | None]] = []
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
-                pool.submit(_tcp_probe, (b.endpoint or "").strip(), budget): b
-                for b in to_probe
+                pool.submit(_tcp_probe, str(snap["endpoint"]), budget): snap
+                for snap in snapshots
             }
             for fut in as_completed(futs):
-                b = futs[fut]
-                ep = (b.endpoint or "").strip()
+                snap = futs[fut]
+                ep = str(snap["endpoint"])
                 try:
                     ok, err = fut.result()
                 except Exception as exc:  # noqa: BLE001 - 探测不得拖垮 register
                     _LOG.debug(
                         "register reach probe exception com=%s ep=%s: %s",
-                        b.com_name, ep, exc,
+                        snap.get("com"), ep, exc,
                     )
                     ok, err = False, "error"
-                probe_results.append((b, bool(ok), err, ep))
+                probe_results.append((snap, bool(ok), err))
     except Exception as exc:  # noqa: BLE001
         _LOG.debug("register reach pool failed: %s", exc)
         return empty
@@ -2032,25 +2075,51 @@ def _probe_bindings_for_register(
     checked = 0
     ok_n = 0
     failed: list[dict] = []
-    try:
-        for b, ok, err, ep in probe_results:
-            b.reach_ok = bool(ok)
-            b.reach_error = None if ok else (err or "error")
-            b.reach_checked_at = now
-            checked += 1
-            if ok:
-                ok_n += 1
-            else:
-                failed.append({
-                    "com": b.com_name,
-                    "slot": b.slot,
-                    "endpoint": ep,
-                    "error": b.reach_error,
-                })
-    except Exception as exc:  # noqa: BLE001
-        _LOG.debug("register reach writeback failed: %s", exc)
-        return empty
-    return {"checked": checked, "ok": ok_n, "failed": failed}
+    by_id: dict = {}
+    for snap, ok, err in probe_results:
+        ep = str(snap["endpoint"])
+        reach_err = None if ok else (err or "error")
+        try:
+            _write_reach_row(
+                int(snap["id"]),
+                reach_ok=ok,
+                reach_error=reach_err,
+                reach_checked_at=now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug(
+                "register reach writeback failed id=%s: %s", snap.get("id"), exc,
+            )
+            # 写回失败不阻断 register；也不记入 checked（库未更新）
+            continue
+        by_id[int(snap["id"])] = {
+            "reach_ok": ok,
+            "reach_error": reach_err,
+            "reach_checked_at": now,
+        }
+        checked += 1
+        if ok:
+            ok_n += 1
+        else:
+            failed.append({
+                "com": snap.get("com"),
+                "slot": snap.get("slot"),
+                "endpoint": ep,
+                "error": reach_err,
+            })
+    return {"checked": checked, "ok": ok_n, "failed": failed, "by_id": by_id}
+
+
+def _allocated_sql_predicate(now):
+    """与 ``_is_allocated`` 对齐的 SQL 表达式（排除 auto:*）。"""
+    return and_(
+        WireLogPortBinding.allocated_by.isnot(None),
+        not_(WireLogPortBinding.allocated_by.like("auto:%")),
+        or_(
+            WireLogPortBinding.allocated_expire.is_(None),
+            WireLogPortBinding.allocated_expire > now,
+        ),
+    )
 
 
 def _mark_absent_ports_offline(session: Session, node_id: str,
@@ -2060,16 +2129,24 @@ def _mark_absent_ports_offline(session: Session, node_id: str,
     契约：register / 带 ports 的 heartbeat 为全量视图；空 ports 心跳不触发下线。
     有效占用（_is_allocated）的端口不置 offline——占用方续约期间宿主可停报存在性，
     物理在线仍归占用语义；未分配端口仍按「未上报即 offline」。
+
+    1.2.4：单条 ``UPDATE ... WHERE node_id=? AND slot NOT IN (...)``，
+    allocated 判断落在 SQL；不再 Python 逐行 flush。
     """
     session.flush()
-    reported_ids = {b.id for b in reported if b.id is not None}
-    existing = (session.query(WireLogPortBinding)
-                .filter_by(node_id=node_id).all())
+    reported_slots = [int(b.slot) for b in reported if b.slot is not None]
     now = utcnow()
-    offlined = []
-    for b in existing:
-        if b.id in reported_ids:
-            continue
+    allocated_pred = _allocated_sql_predicate(now)
+
+    # 审计：先只读筛出将处理的行（不改 ORM），再单语句 UPDATE
+    q = session.query(WireLogPortBinding).filter(
+        WireLogPortBinding.node_id == node_id,
+    )
+    if reported_slots:
+        q = q.filter(~WireLogPortBinding.slot.in_(reported_slots))
+    candidates = q.all()
+    offlined: list[dict] = []
+    for b in candidates:
         was = b.health_state
         if (was or "").lower() == "offline":
             continue
@@ -2079,7 +2156,6 @@ def _mark_absent_ports_offline(session: Session, node_id: str,
             "endpoint": b.endpoint,
             "was_health_state": was,
         }
-        # 已分配：保持原 health_state，不置 offline
         if _is_allocated(b, now):
             detail["allocated_by"] = b.allocated_by
             detail["allocated_expire"] = (
@@ -2088,9 +2164,28 @@ def _mark_absent_ports_offline(session: Session, node_id: str,
             _audit(session, node_id, "comres_port_skipped_allocated",
                    result="ok", detail=detail)
             continue
-        b.health_state = "offline"
         _audit(session, node_id, "comres_port_offline", result="ok", detail=detail)
         offlined.append(detail)
+
+    stmt = (
+        update(WireLogPortBinding)
+        .where(WireLogPortBinding.node_id == node_id)
+        .where(WireLogPortBinding.health_state != "offline")
+        .where(~allocated_pred)
+        .values(health_state="offline")
+    )
+    if reported_slots:
+        stmt = stmt.where(~WireLogPortBinding.slot.in_(reported_slots))
+    session.execute(stmt)
+    # 同步 identity map，避免同会话后续读到旧 health_state
+    for b in candidates:
+        if (b.health_state or "").lower() == "offline":
+            continue
+        if _is_allocated(b, now):
+            continue
+        if reported_slots and b.slot in reported_slots:
+            continue
+        b.health_state = "offline"
     return offlined
 
 
@@ -2144,22 +2239,37 @@ def register(session: Session, token: str, payload: dict) -> dict:
     if ports_in:
         _mark_absent_ports_offline(session, node.node_id, real_bindings)
 
-    # 1.2.3：新建 / endpoint·tcp_port 变化 → 即时探测（失败不阻断 register）
-    reach = _probe_bindings_for_register(probe_candidates)
+    # 1.2.4：先落库 commit，再在事务外探测；探测/写回失败不阻断 register
+    session.flush()
+    probe_snap = _reach_probe_snapshots(probe_candidates)
 
     version_policy = resolve_version_policy(session, node, payload)
     _audit(session, node.node_id, "comres_register", actor=node.ip,
            detail={"ports": len(real_bindings), "matches": matches,
                    "heartbeat_interval_s": interval_s,
-                   "reach_checked": reach.get("checked"),
-                   "reach_ok": reach.get("ok")})
+                   "reach_pending": len(probe_snap)})
     session.commit()
+
+    reach = _probe_bindings_for_register(probe_snap)
+    by_id = reach.pop("by_id", {}) or {}
+    for b in real_bindings:
+        info = by_id.get(b.id) if b.id is not None else None
+        if not info:
+            continue
+        b.reach_ok = info["reach_ok"]
+        b.reach_error = info["reach_error"]
+        b.reach_checked_at = info["reach_checked_at"]
+
     resp = {
         "ok": True,
         "node_id": node.node_id,
         "heartbeat_interval_s": interval_s,
         "ports": _ports_response(touched),
-        "reach": reach,
+        "reach": {
+            "checked": reach.get("checked", 0),
+            "ok": reach.get("ok", 0),
+            "failed": reach.get("failed") or [],
+        },
     }
     if version_policy is not None:
         resp["version_policy"] = version_policy
@@ -2453,14 +2563,12 @@ def _tcp_probe(endpoint: str, timeout: float) -> tuple[bool, str | None]:
     return False, last_err
 
 
-def probe_reach(session: Session, node_id: str | None = None,
-                slot: int | None = None, timeout: float = 1.5) -> dict:
-    """TRES→endpoint TCP 可达性探测，写 wl_port_binding.reach_*。
-
-    - 未限定 node_id/slot：只扫「有效 online」（心跳未超时）节点上有 endpoint 的端口
-    - 限定 node_id/slot：按条件扫，但心跳已超时的节点跳过（避免把端口当在线刷新）
-    返回 ``{checked, ok, failed:[{node_id,slot,com,endpoint,error}]}``。
-    """
+def _reach_targets_snapshot(
+    session: Session,
+    node_id: str | None = None,
+    slot: int | None = None,
+) -> list[dict]:
+    """只读快照：收集待探测端口（plain dict）；调用方应在事务外再探测。"""
     from app.domain.comres_prune import node_effectively_online
 
     now = utcnow()
@@ -2476,37 +2584,100 @@ def probe_reach(session: Session, node_id: str | None = None,
             if node_effectively_online(n, now=now)
         ]
         if not online_ids:
-            return {"checked": 0, "ok": 0, "failed": []}
+            return []
         q = q.filter(WireLogPortBinding.node_id.in_(online_ids))
 
-    rows = [b for b in q.order_by(
-        WireLogPortBinding.node_id, WireLogPortBinding.slot).all()
-        if (b.endpoint or "").strip()]
-    checked = 0
-    ok_n = 0
-    failed: list[dict] = []
+    rows = q.order_by(
+        WireLogPortBinding.node_id, WireLogPortBinding.slot,
+    ).all()
+    out: list[dict] = []
     for b in rows:
+        ep = (b.endpoint or "").strip()
+        if not ep:
+            continue
         node = nodes.get(b.node_id)
         if not node_effectively_online(node, now=now):
             continue
-        ep = (b.endpoint or "").strip()
+        out.append({
+            "id": int(b.id),
+            "node_id": b.node_id,
+            "slot": b.slot,
+            "com": b.com_name,
+            "endpoint": ep,
+        })
+    return out
+
+
+def _bulk_write_reach(mappings: list[dict]) -> None:
+    """短事务批量回写 reach_*（事务内无网络调用）。失败上抛。"""
+    if not mappings:
+        return
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        s.bulk_update_mappings(WireLogPortBinding, mappings)
+        s.commit()
+    except Exception:
+        s.rollback()
+        raise
+    finally:
+        s.close()
+
+
+def probe_reach(session: Session, node_id: str | None = None,
+                slot: int | None = None, timeout: float = 1.5) -> dict:
+    """TRES→endpoint TCP 可达性探测，写 wl_port_binding.reach_*。
+
+    1.2.4 流程：读快照 → 事务外探测 → 短事务 bulk 回写（事务内无网络）。
+
+    - 未限定 node_id/slot：只扫「有效 online」（心跳未超时）节点上有 endpoint 的端口
+    - 限定 node_id/slot：按条件扫，但心跳已超时的节点跳过（避免把端口当在线刷新）
+    返回 ``{checked, ok, failed:[{node_id,slot,com,endpoint,error}]}``。
+    """
+    snaps = _reach_targets_snapshot(session, node_id=node_id, slot=slot)
+    if not snaps:
+        return {"checked": 0, "ok": 0, "failed": []}
+
+    now = utcnow()
+    checked = 0
+    ok_n = 0
+    failed: list[dict] = []
+    mappings: list[dict] = []
+    for snap in snaps:
+        ep = snap["endpoint"]
         ok, err = _tcp_probe(ep, timeout)
-        b.reach_ok = bool(ok)
-        b.reach_error = None if ok else (err or "error")
-        b.reach_checked_at = now
+        reach_err = None if ok else (err or "error")
+        mappings.append({
+            "id": snap["id"],
+            "reach_ok": bool(ok),
+            "reach_error": reach_err,
+            "reach_checked_at": now,
+        })
         checked += 1
         if ok:
             ok_n += 1
         else:
             failed.append({
-                "node_id": b.node_id,
-                "slot": b.slot,
-                "com": b.com_name,
+                "node_id": snap["node_id"],
+                "slot": snap["slot"],
+                "com": snap["com"],
                 "endpoint": ep,
-                "error": b.reach_error,
+                "error": reach_err,
             })
-    if checked:
-        session.commit()
+
+    if mappings:
+        try:
+            _bulk_write_reach(mappings)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("probe_reach writeback failed: %s", exc)
+            return {"checked": 0, "ok": 0, "failed": []}
+        # 调用方会话 identity map 可能仍持旧值；过期后下次查询读库
+        try:
+            session.expire_all()
+        except Exception:  # noqa: BLE001
+            pass
+
     return {"checked": checked, "ok": ok_n, "failed": failed}
 
 

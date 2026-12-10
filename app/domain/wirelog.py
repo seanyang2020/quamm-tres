@@ -854,6 +854,17 @@ def public_caps(node) -> dict:
     return safe
 
 
+def node_display_client_version(node) -> str | None:
+    """节点展示用客户端版本：优先 ``client_app_version``，缺失回退 ``sw_version``。"""
+    app_ver = getattr(node, "client_app_version", None)
+    if app_ver is not None and str(app_ver).strip():
+        return str(app_ver).strip()
+    sw = getattr(node, "sw_version", None)
+    if sw is not None and str(sw).strip():
+        return str(sw).strip()
+    return None
+
+
 def _node_brief(session, node, auth_map=None, apply_rows=None):
     """节点摘要；auth_status/auth_source 统一口径（apply / token / none）。
 
@@ -889,6 +900,8 @@ def _node_brief(session, node, auth_map=None, apply_rows=None):
         "model_class": node.model_class, "status": status,
         "ip": node.ip, "sw_version": node.sw_version,
         "client_app_version": node.client_app_version,
+        # 1.2.4：列表/详情展示优先 client_app_version，缺失回退 sw_version
+        "display_client_version": node_display_client_version(node),
         "app_channel": node.client_app_channel,
         "app_build": node.client_app_build,
         "version_too_old": int(getattr(node, "version_too_old", 0) or 0),

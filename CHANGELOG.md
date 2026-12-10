@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.4 — 消除 heartbeat 写锁 500 + 版本列 + 电源陈旧告警
+
+- **P0 写事务与探测分离**：`comres.register` 先 `commit` 落库，再在事务外做 TCP 探测；`reach_*` 用独立短会话单条 `UPDATE` 写回；探测/写回失败不阻断 register。`probe_reach` 改为「读快照 → 事务外探测 → `bulk_update_mappings` 短事务回写」。`_mark_absent_ports_offline` 改为单条 `UPDATE ... WHERE node_id=? AND slot NOT IN (...)`（allocated 判断落 SQL）。
+- **可观测**：SQLAlchemy 写事务超过 `db_write_warn_s`（默认 5s）打 WARNING（含 endpoint 路径与调用栈）。
+- **P1 客户端版本列**：节点列表/详情优先 `client_app_version`，缺失回退 `sw_version`；表头「客户端版本」；API 增 `display_client_version`。`version_too_old` 本就读 `client_app_version`，未改口径。
+- **P1 node token 401**：`require_node` / `require_login_or_node` 非法 token 返回 `{"code":"NODE_TOKEN_INVALID","hint":"..."}`；按节点去重 WARNING 一次（不泄露库内 token）。
+- **P2 电源陈旧**：inventory / 设备聚合返回 `stale` / `stale_since`（阈值 `3 × powerres_sync_heartbeat_s`）；Web 卡片显示「状态陈旧 N 分钟（设备侧读取失败）」并带设备名/COM。
+
+### 测试
+`tests/test_comres_tx_isolation.py`；`tests/test_node_display_client_version.py`；`tests/test_require_node_token_hint.py`；`tests/test_powerres_stale.py`。
+
 ## 1.2.3 — register 即时可达性探测 + reach 加速 + 状态暴露
 
 - **register 即时探测**：`comres.register` 对新建或 `endpoint`/`tcp_port` 变化的端口，在 commit 前并发做 TRES→endpoint TCP 探测（超时 0.8s、最多 8 口、4 线程）；写 `reach_ok`/`reach_error`/`reach_checked_at`；探测异常不阻断 register。响应新增 `reach: {checked,ok,failed}`；`ports[]` 在有值时附带 `reach_ok`。

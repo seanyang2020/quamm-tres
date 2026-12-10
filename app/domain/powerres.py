@@ -174,6 +174,7 @@ def _inventory_row_dict(
     bound = bindings.get((row.power_dev, row.channel))
     lease = leases.get((row.power_dev, row.channel))
     reason = _channel_disabled_reason(session, row, bound)
+    stale, stale_since = _channel_stale_info(row)
     return {
         "node_id": row.node_id,
         "power_dev": row.power_dev,
@@ -203,6 +204,9 @@ def _inventory_row_dict(
         "state_src": row.state_src,
         "state_at": row.state_at,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        # 1.2.4：超过 3×heartbeat 未更新 → 前端「状态陈旧」告警
+        "stale": bool(stale),
+        "stale_since": stale_since,
     }
 
 
@@ -254,6 +258,24 @@ def _channel_offline_row(row) -> bool:
     stale_s = max(1, int(settings.powerres_sync_heartbeat_s)) * 2
     elapsed = (utcnow() - row.updated_at).total_seconds()
     return elapsed > stale_s
+
+
+def power_state_stale_ttl_s() -> int:
+    """1.2.4：电源状态陈旧阈值 = 3 × hub power sync 心跳间隔。"""
+    return max(1, int(settings.powerres_sync_heartbeat_s)) * 3
+
+
+def _channel_stale_info(row) -> tuple[bool, str | None]:
+    """超过 3×heartbeat 未更新 → (stale=True, stale_since ISO)。
+
+    无 updated_at 不判陈旧（与 offline 口径区分：手工通道可能长期不刷）。
+    """
+    if row is None or row.updated_at is None:
+        return False, None
+    elapsed = (utcnow() - row.updated_at).total_seconds()
+    if elapsed <= power_state_stale_ttl_s():
+        return False, None
+    return True, row.updated_at.isoformat()
 
 
 def _channel_disabled_reason(
@@ -338,6 +360,12 @@ def aggregate_devices(items: list[dict] | None) -> list[dict]:
             if c is not None and str(c).strip():
                 com = str(c).strip()
                 break
+        stale_n = sum(1 for r in rows if r.get("stale") is True)
+        stale_since = None
+        for r in rows:
+            if r.get("stale") and r.get("stale_since"):
+                if stale_since is None or str(r["stale_since"]) < str(stale_since):
+                    stale_since = r["stale_since"]
         out.append({
             "node_id": key[0],
             "power_dev": key[1],
@@ -350,6 +378,9 @@ def aggregate_devices(items: list[dict] | None) -> list[dict]:
             "failed_channels": fail_n,
             "bound_channels": bound_n,
             "status": status,
+            "stale": stale_n > 0,
+            "stale_channels": stale_n,
+            "stale_since": stale_since,
             "channel_rows": rows,
         })
     return out

@@ -5,12 +5,32 @@
 """
 from __future__ import annotations
 
+import logging
+import time
+import traceback
 from collections.abc import Iterator
+from contextvars import ContextVar
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
+
+_LOG = logging.getLogger("app.db")
+
+# 当前请求路径（中间件写入）；长写事务告警时附带
+_request_endpoint: ContextVar[str | None] = ContextVar(
+    "db_request_endpoint", default=None,
+)
+
+
+def set_request_endpoint(path: str | None) -> None:
+    """由 HTTP 中间件设置，供长写事务告警标注 endpoint。"""
+    _request_endpoint.set(path)
+
+
+def get_request_endpoint() -> str | None:
+    return _request_endpoint.get()
 
 
 class Base(DeclarativeBase):
@@ -36,6 +56,45 @@ def _make_engine(url: str):
     return engine
 
 
+_long_write_listeners_installed = False
+
+
+def _install_long_write_listeners() -> None:
+    """写事务超过 N 秒记 WARNING（含调用栈 / endpoint）；仅日志，不改事务语义。"""
+    global _long_write_listeners_installed
+    if _long_write_listeners_installed:
+        return
+    _long_write_listeners_installed = True
+
+    @event.listens_for(Session, "before_flush")
+    def _mark_write_start(session, _flush_context, _instances):  # noqa: ANN001
+        if session.new or session.dirty or session.deleted:
+            session.info.setdefault("_write_t0", time.monotonic())
+
+    def _maybe_warn(session: Session, op: str) -> None:
+        t0 = session.info.pop("_write_t0", None)
+        if t0 is None:
+            return
+        elapsed = time.monotonic() - t0
+        warn_s = float(getattr(settings, "db_write_warn_s", 5.0) or 5.0)
+        if elapsed < warn_s:
+            return
+        endpoint = get_request_endpoint() or "?"
+        stack = "".join(traceback.format_stack(limit=24))
+        _LOG.warning(
+            "long write transaction: %.2fs (threshold=%.1fs) op=%s endpoint=%s\n%s",
+            elapsed, warn_s, op, endpoint, stack,
+        )
+
+    @event.listens_for(Session, "after_commit")
+    def _after_commit(session):  # noqa: ANN001
+        _maybe_warn(session, "commit")
+
+    @event.listens_for(Session, "after_rollback")
+    def _after_rollback(session):  # noqa: ANN001
+        _maybe_warn(session, "rollback")
+
+
 _engine = None
 _session_local: sessionmaker | None = None
 
@@ -45,6 +104,7 @@ def configure(url: str | None = None):
     global _engine, _session_local
     _engine = _make_engine(url or settings.database_url)
     _session_local = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
+    _install_long_write_listeners()
     return _engine
 
 

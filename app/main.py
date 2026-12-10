@@ -84,13 +84,19 @@ async def add_static_cache_headers(request, call_next):
     - / 与 /index.html：no-store，禁止缓存入口 HTML
     - 其它路径（API / MCP / 健康检查等）不动
     """
-    response = await call_next(request)
+    from app.db import set_request_endpoint
+
     path = request.url.path
+    set_request_endpoint(path)
+    try:
+        response = await call_next(request)
+    finally:
+        set_request_endpoint(None)
     if path.startswith("/assets/"):
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     elif path == "/" or path == "/index.html":
         response.headers["Cache-Control"] = "no-store"
-    return response
+    return response  # noqa: RET504 — call_next 异常时向上抛，不改写 response
 
 
 if os.path.isdir(_WEB_DIST) and os.path.isfile(os.path.join(_WEB_DIST, "index.html")):

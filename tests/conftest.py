@@ -138,5 +138,5 @@ def skip_register_reach_probe_by_default(monkeypatch, request):
         return
     monkeypatch.setattr(
         "app.domain.comres._probe_bindings_for_register",
-        lambda *a, **k: {"checked": 0, "ok": 0, "failed": []},
+        lambda *a, **k: {"checked": 0, "ok": 0, "failed": [], "by_id": {}},
     )

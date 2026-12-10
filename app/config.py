@@ -20,6 +20,8 @@ class Settings(BaseSettings):
 
     # 数据库
     database_url: str = "sqlite:///./quamm_res.db"
+    # 1.2.4：写事务超过该秒数打 WARNING（含 endpoint/调用栈）；仅观测
+    db_write_warn_s: float = 5.0
 
     # 租约
     lease_ttl_minutes: int = 90          # 默认 TTL
