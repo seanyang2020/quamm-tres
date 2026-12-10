@@ -6,7 +6,7 @@ task_id: tres-1.2.3
 
 - 命令：`cd web && ./node_modules/.bin/vite build`
   - 退出码：`0`
-  - 关键结果：`dist/index.html` / `dist/assets/index-*.js|css` 已生成（~6.7s）
+  - 关键结果：`✓ 1594 modules transformed`，`✓ built in 4.89s`；`dist/index.html`（0.40 kB）/ `dist/assets/index-GiS3fng8.css` / `dist/assets/index-Bjyfh9rE.js` 已生成
 - 命令：`.venv/bin/python -m pytest -q tests/test_comres_register_reach.py tests/test_comres_reach.py tests/test_node_res.py`
   - 退出码：`0`
   - 关键结果：`34 passed`（约 12.7s）
@@ -33,9 +33,10 @@ task_id: tres-1.2.3
 ## c. 版本/提交证据
 
 - `VERSION`：`1.2.3`
-- `git log -1 --oneline`：`c5ae960 feat(comres): register 即时可达探测 + reach 60s + 1.2.3`
-- `git status --short`：空工作树
-- `git diff --stat`：空（相对 HEAD）
+- `git log -1 --oneline`：`dd69b9b docs(bridge): 补全 tres-1.2.3 提交号证据`
+- 本任务功能提交：`c5ae960 feat(comres): register 即时可达探测 + reach 60s + 1.2.3`（基于 `ba36ff8`，16 文件 +511/−93）
+- `git status --short`：仅 M `.AGENT_BRIDGE_EVIDENCE.md`（本轮补证据）
+- `git diff --stat`：`.AGENT_BRIDGE_EVIDENCE.md | 4 ++--`（仅证据文件）
 - Gerrit：无/不适用
 - 未 push / 未部署
 
@@ -65,11 +66,13 @@ task_id: tres-1.2.3
 
 ```
 .venv/bin/python -m pytest -q tests/test_comres_register_reach.py
-→ 7 passed, exit 0
+→ 7 passed in 1.63s, exit 0
 
 .venv/bin/python -m pytest -q
-→ 684 passed, exit 0
+→ 684 passed, 137 warnings in 201.00s, exit 0
 
 cd web && ./node_modules/.bin/vite build
-→ exit 0, dist 产物存在
+→ exit 0, built in 4.89s, dist 产物存在
+
+全部命令均以 timeout 包裹（120s / 600s / 300s），无挂起。
 ```
