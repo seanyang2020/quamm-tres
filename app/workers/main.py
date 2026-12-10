@@ -181,8 +181,35 @@ def _comres_prune_job() -> None:
         session.close()
 
 
+# 1.2.3：reach job 变更日志快照（ok/fail 数或 failed 集合变化才 info）
+_last_reach_log: tuple | None = None
+
+
+def _log_reach_job_if_changed(result: dict) -> None:
+    """有变化才 info，否则 debug，避免 60s 一轮刷屏。"""
+    global _last_reach_log
+    checked = int(result.get("checked") or 0)
+    if not checked:
+        logger.debug("comres reach: checked=0")
+        return
+    ok = int(result.get("ok") or 0)
+    failed = result.get("failed") or []
+    fail_n = len(failed)
+    failed_keys = frozenset(
+        (f.get("node_id"), f.get("slot"), f.get("error")) for f in failed
+    )
+    snap = (ok, fail_n, failed_keys)
+    msg = "comres reach: checked=%s ok=%s fail=%s"
+    args = (checked, ok, fail_n)
+    if _last_reach_log is None or snap != _last_reach_log:
+        logger.info(msg, *args)
+        _last_reach_log = snap
+    else:
+        logger.debug(msg + " (unchanged)", *args)
+
+
 def _comres_reach_job() -> None:
-    """t969：对 online 节点端口做 TRES→endpoint TCP 可达性探测（默认定时 300s；可关）。"""
+    """t969 / 1.2.3：对 online 节点端口做 TRES→endpoint TCP 可达性探测（默认 60s；可关）。"""
     if not getattr(settings, "comres_reach_enabled", True):
         return
     session = SessionLocal()
@@ -190,12 +217,7 @@ def _comres_reach_job() -> None:
         from app.domain import comres
 
         result = comres.probe_reach(session, timeout=1.5)
-        if result.get("checked"):
-            logger.info(
-                "comres reach: checked=%s ok=%s fail=%s",
-                result.get("checked"), result.get("ok"),
-                len(result.get("failed") or []),
-            )
+        _log_reach_job_if_changed(result)
     except Exception:  # noqa: BLE001
         logger.exception("comres reach probe failed")
         session.rollback()
@@ -235,9 +257,9 @@ def run_worker() -> None:
         scheduler.add_job(
             _comres_prune_job, "interval", seconds=interval_s, id="comres_prune",
         )
-    # t969：TRES→endpoint 可达性（默认 300s）
+    # t969 / 1.2.3：TRES→endpoint 可达性（默认 60s）
     if getattr(settings, "comres_reach_enabled", True):
-        reach_s = max(30, int(getattr(settings, "comres_reach_interval_s", 300) or 300))
+        reach_s = max(30, int(getattr(settings, "comres_reach_interval_s", 60) or 60))
         scheduler.add_job(
             _comres_reach_job, "interval", seconds=reach_s, id="comres_reach",
         )

@@ -144,10 +144,21 @@ def test_tcp_probe_classifies_errno(monkeypatch):
     assert ok is False and err == "timeout"
 
 
-def test_resources_reach_fields_and_summary_unchecked(session):
+def test_resources_reach_fields_and_summary_unchecked(session, monkeypatch):
     """老数据 reach_* 为空：字段透出为 null，汇总不把未测算失败。"""
+    # 跳过 register 即时探测，模拟存量未测行
+    monkeypatch.setattr(
+        comres, "_probe_bindings_for_register",
+        lambda *a, **k: {"checked": 0, "ok": 0, "failed": []},
+    )
     p = _prov_online(session, "sum-n")
     _register_port(session, p, com="COM27", endpoint="tcp://127.0.0.1:9213")
+    b = (session.query(WireLogPortBinding)
+         .filter_by(node_id=p["node_id"], com_name="COM27").one())
+    b.reach_ok = None
+    b.reach_error = None
+    b.reach_checked_at = None
+    session.commit()
     view = comres.list_resources(session)
     assert "reach_summary" in view
     rows = view["allocated"] + view["bound"] + view["pool"] + view["inactive"]

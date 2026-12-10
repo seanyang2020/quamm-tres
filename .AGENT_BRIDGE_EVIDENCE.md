@@ -1,54 +1,75 @@
 ---
-task_id: tres-1.2.2
+task_id: tres-1.2.3
 ---
 
 ## a. 编译/构建
 
-- 命令：`.venv/bin/python -m pytest -q tests/test_node_res.py`
+- 命令：`cd web && ./node_modules/.bin/vite build`
   - 退出码：`0`
-  - 关键结果：`17 passed`（约 6s；含新增 3 条）
+  - 关键结果：`dist/index.html` / `dist/assets/index-*.js|css` 已生成（~6.7s）
+- 命令：`.venv/bin/python -m pytest -q tests/test_comres_register_reach.py tests/test_comres_reach.py tests/test_node_res.py`
+  - 退出码：`0`
+  - 关键结果：`34 passed`（约 12.7s）
 - 命令：`.venv/bin/python -m pytest -q`
   - 退出码：`0`
-  - 关键结果：`677 passed`（约 198s；基线 674 + 新增 3）
-- 前端构建：无/不适用（本任务只改 node-res 读视图，未动 `web/`）
+  - 关键结果：`684 passed`（约 230s；基线 677 + 新增 7）
 
 ## b. 改动文件清单
 
-- `app/domain/node_res.py` — `_tcp_com_item` / `_powercom_*` 暴露 bound 设备与 owner；批量 PowerResBinding + Device
-- `tests/test_node_res.py` — 新增 3 条单测
-- `VERSION` → `1.2.2`
-- `CHANGELOG.md` — `## 1.2.2 — node-res 暴露绑定设备与 owner`
-- `docs/node-res-resource-status.md`（新增）— 字段表
+- `app/domain/comres.py` — register 即时探测 / `_upsert` 返回 needs_probe / `reach` 响应
+- `app/config.py` — `comres_reach_interval_s` 默认 60
+- `app/workers/main.py` — reach job 变更日志 helper
+- `app/domain/node_res.py` — `_tcp_com_item` 暴露 `reach_*`
+- `web/src/App.vue` — `reach_ok===false` 「不可达」徽标 + tooltip
+- `tests/test_comres_register_reach.py` — 新增 7 条
+- `tests/test_comres_reach.py` / `tests/conftest.py` / `pytest.ini` — 存量未测语义 + 默认跳过即时探测
+- `VERSION` → `1.2.3`
+- `CHANGELOG.md` — `## 1.2.3`
+- `docs/node-res-resource-status.md` — reach_* 字段表
 - `.AGENT_BRIDGE_EVIDENCE.md` / `.AGENT_BRIDGE_PROGRESS.md`（及兼容名）
 
-未改：鉴权、`comres.*`、`powerres_lease`、`web/dist`、数据库；未部署 / 未重启 / 未 push。
+未改：DB schema、部署 env、未 push / 未部署。
 
 ## c. 版本/提交证据
 
-- `VERSION`：`1.2.2`
-- 提交：`feat(node-res): 暴露绑定设备与 owner 信息 + 1.2.2`（以 `git log -1 --oneline` 为准）
-- `git status --short`：提交后空工作树
-- `git diff --stat`：空（提交后）
+- `VERSION`：`1.2.3`
+- 提交：以 `git log -1 --oneline` 为准（本任务本地 commit）
+- `git status --short`：提交后应空工作树（证据文件若纳入则一并提交）
+- `git diff --stat`：提交后空
 - Gerrit：无/不适用
 - 未 push / 未部署
 
-### 接口字段前后对比（`resources[]` 单条）
+### register 响应 `reach` 示例
 
-| 场景 | 旧 | 新（1.2.2） |
-|---|---|---|
-| tcp-com 未占用 | `device_id`/`display_name`=null；无 bound/owner | 旧字段仍 null；新增 `bound_device_id`/`bound_display_name`/`device_owner`/`device_register_agent`/`device_share_scope`/`device_allowed_agent_labels` |
-| tcp-com 占用 | `device_id`/`display_name`/holder/purpose/expires/lease_id | 旧字段保持；并新增同上 bound/owner 字段 |
-| powercom | 仅占用态 + holder/expires；无绑定设备 | 补 `bound_device_id`/`bound_display_name`/`device_owner`（有 PowerResBinding 时） |
+```json
+{
+  "ok": true,
+  "node_id": "wl…",
+  "heartbeat_interval_s": 3600,
+  "ports": [
+    {"com": "COM1", "slot": 1, "endpoint": "tcp://10.9.50.1:9001",
+     "allocated": false, "bound": false, "reach_ok": false}
+  ],
+  "reach": {
+    "checked": 1,
+    "ok": 0,
+    "failed": [
+      {"com": "COM1", "slot": 1,
+       "endpoint": "tcp://10.9.50.1:9001", "error": "timeout"}
+    ]
+  }
+}
+```
 
 ## d. 验证/自测
 
 ```
-.venv/bin/python -m pytest -q tests/test_node_res.py
-→ 17 passed, exit 0
-
-.venv/bin/python -m pytest -q tests/test_node_res.py tests/test_comres*.py tests/test_powerres*.py
-→ 215 passed, exit 0
+.venv/bin/python -m pytest -q tests/test_comres_register_reach.py
+→ 7 passed, exit 0
 
 .venv/bin/python -m pytest -q
-→ 677 passed, exit 0（约 198s）
+→ 684 passed, exit 0
+
+cd web && ./node_modules/.bin/vite build
+→ exit 0, dist 产物存在
 ```

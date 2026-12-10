@@ -288,6 +288,10 @@ def _tcp_com_item(
         "purpose": (lease.purpose if (occupied and lease is not None) else None),
         "expires_at": _iso(binding.allocated_expire) if occupied else None,
         "origin": (lease.origin if (occupied and lease is not None) else None),
+        # 1.2.3：TRES→endpoint 可达性（未测为 null）
+        "reach_ok": binding.reach_ok,
+        "reach_error": binding.reach_error,
+        "reach_checked_at": _iso(binding.reach_checked_at),
     }
     item.update(
         _bound_device_view(binding.bound_device_id, device, full=True)

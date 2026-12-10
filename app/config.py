@@ -140,9 +140,9 @@ class Settings(BaseSettings):
     comres_offline_dormant_s: int = 24 * 3600
     # enrolled 从未心跳超过此时长 → retired
     comres_enrolled_retire_s: int = 2 * 3600
-    # t969：TRES→endpoint TCP 可达性探测（默认定时 300s；可关）
+    # t969 / 1.2.3：TRES→endpoint TCP 可达性探测（默认定时 60s；可关）
     comres_reach_enabled: bool = True
-    comres_reach_interval_s: int = 300
+    comres_reach_interval_s: int = 60
     # t1203：连续探测失败（open_failed/no_response）达到该次数 → 自动解绑
     comres_probe_fail_unbind_streak: int = 3
     # 1.0.1：comres 自动占位陈旧回收 TTL（天）；env: COMRES_PLACEHOLDER_TTL_DAYS

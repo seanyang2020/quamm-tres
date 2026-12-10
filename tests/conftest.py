@@ -125,3 +125,18 @@ def mock_prober(monkeypatch):
     monkeypatch.setattr(settings, "probe_backend", "mock")
     monkeypatch.setattr(settings, "allow_mock_probe", True)
     yield
+
+
+@pytest.fixture(autouse=True)
+def skip_register_reach_probe_by_default(monkeypatch, request):
+    """默认跳过 register 即时 TCP 探测，避免非路由 IP 超时拖慢全量用例。
+
+    需要真实即时探测的用例加 ``@pytest.mark.register_reach``（见
+    ``tests/test_comres_register_reach.py``）。
+    """
+    if request.node.get_closest_marker("register_reach"):
+        return
+    monkeypatch.setattr(
+        "app.domain.comres._probe_bindings_for_register",
+        lambda *a, **k: {"checked": 0, "ok": 0, "failed": []},
+    )

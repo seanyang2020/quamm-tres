@@ -8545,6 +8545,10 @@ const legendRole = [
                         :type="fpVerdictMeta(row.fp_verdict).type">
                   指纹 {{ fpVerdictMeta(row.fp_verdict).text }}
                 </el-tag>
+                <el-tooltip v-if="row.reach_ok === false"
+                            :content="row.reach_error || 'unreachable'" placement="top">
+                  <el-tag size="small" type="danger" style="margin-left:4px">不可达</el-tag>
+                </el-tooltip>
                 <div class="wl-com-sub">
                   <el-tooltip :content="comresReachLabel(row).tip" placement="top">
                     <span :style="{ color: comresReachLabel(row).ok === true ? '#16a34a' : (comresReachLabel(row).ok === false ? '#dc2626' : undefined) }">
@@ -8704,6 +8708,10 @@ const legendRole = [
                         :type="fpVerdictMeta(row.fp_verdict).type">
                   指纹 {{ fpVerdictMeta(row.fp_verdict).text }}
                 </el-tag>
+                <el-tooltip v-if="row.reach_ok === false"
+                            :content="row.reach_error || 'unreachable'" placement="top">
+                  <el-tag size="small" type="danger" style="margin-left:4px">不可达</el-tag>
+                </el-tooltip>
                 <div class="wl-com-sub">
                   <el-tooltip :content="comresReachLabel(row).tip" placement="top">
                     <span :style="{ color: comresReachLabel(row).ok === true ? '#16a34a' : (comresReachLabel(row).ok === false ? '#dc2626' : undefined) }">

@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import socket
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -48,6 +49,10 @@ from app.utils import new_device_id, utcnow
 
 # 未分配资源：节点侧默认心跳间隔（契约 §2.7；无上报时兜底）
 HEARTBEAT_INTERVAL_S = 3600
+# register 即时可达性：单口超时 / 本轮上限 / 并发度（超出留给 worker）
+REGISTER_REACH_TIMEOUT_S = 0.8
+REGISTER_REACH_MAX = 8
+REGISTER_REACH_WORKERS = 4
 _HB_INTERVAL_MIN_S = 10
 _HB_INTERVAL_MAX_S = 3600
 # 已分配资源：占用方续约缺省 TTL（契约 §2.7；Q4 待拍板，先按 15 分钟）
@@ -1052,9 +1057,11 @@ def _resolve_endpoint_exclusivity(session: Session, node: WireLogNode,
 
 
 def _upsert_comres_binding(session, node: WireLogNode, port: dict,
-                           local_ip: str | None) -> WireLogPortBinding | dict:
-    """按 (node_id, com) upsert；端点冲突时返回 dict(reason=endpoint_conflict)。
+                           local_ip: str | None
+                           ) -> tuple[WireLogPortBinding | dict, bool]:
+    """按 (node_id, com) upsert；端点冲突时返回 (dict(reason=endpoint_conflict), False)。
 
+    第二返回值 needs_reach_probe：新建或 endpoint/tcp_port 相对上次变化时为 True。
     保留 slot / com_key 兼容旧唯一约束。
     """
     raw_ep = port.get("endpoint")
@@ -1082,7 +1089,7 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
                    "com": com_name, "com_key": com_key, "endpoint": ep_store,
                    "reason": conflict,
                })
-        return {
+        return ({
             "com": com_name,
             "slot": port.get("slot"),
             "endpoint": ep_store,
@@ -1093,7 +1100,7 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
             "health_state": None,
             "bound_device_id": None,
             "reason": conflict,
-        }
+        }, False)
 
     slot_raw = port.get("slot")
     binding = None
@@ -1113,6 +1120,9 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding = (session.query(WireLogPortBinding)
                    .filter_by(node_id=node.node_id, slot=int(slot_raw))
                    .one_or_none())
+    is_new = binding is None
+    old_endpoint = None if is_new else binding.endpoint
+    old_tcp_port = None if is_new else binding.tcp_port
     if binding is None:
         slot = int(slot_raw) if slot_raw is not None else _next_slot(session, node.node_id)
         binding = WireLogPortBinding(node_id=node.node_id, slot=slot)
@@ -1153,7 +1163,19 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
-    return binding
+
+    # 新建或 endpoint/tcp_port 变化 → 需要即时探测；变化时先清旧 reach_*，避免残留
+    endpoint_changed = (
+        is_new
+        or old_endpoint != binding.endpoint
+        or old_tcp_port != binding.tcp_port
+    )
+    needs_probe = bool(endpoint_changed and (binding.endpoint or "").strip())
+    if needs_probe and not is_new:
+        binding.reach_ok = None
+        binding.reach_error = None
+        binding.reach_checked_at = None
+    return binding, needs_probe
 
 
 def _port_identity(port: dict) -> tuple[str | None, str | None, str | None]:
@@ -1937,7 +1959,7 @@ def _ports_response(items: list) -> list[dict]:
             continue
         b = item
         view = _port_allocated_view(b, now)
-        out.append({
+        row = {
             "com": view["com"],
             "slot": view["slot"],
             "endpoint": view["endpoint"],
@@ -1949,8 +1971,86 @@ def _ports_response(items: list) -> list[dict]:
             "com_key": b.com_key,
             "health_state": b.health_state,
             "bound_device_id": view["bound_device_id"],
-        })
+        }
+        # 有值才带 reach_ok，避免污染老契约
+        if b.reach_ok is not None:
+            row["reach_ok"] = bool(b.reach_ok)
+        out.append(row)
     return out
+
+
+def _probe_bindings_for_register(
+    bindings: list[WireLogPortBinding],
+    *,
+    timeout: float = REGISTER_REACH_TIMEOUT_S,
+    max_probe: int = REGISTER_REACH_MAX,
+    max_workers: int = REGISTER_REACH_WORKERS,
+) -> dict:
+    """register 即时 TRES→endpoint 探测；写 reach_*；永不抛到调用方。
+
+    返回 ``{checked, ok, failed:[{com,slot,endpoint,error}]}``。
+    超出 ``max_probe`` 的留给 worker；并发写结果仅在主线程落库字段。
+    """
+    empty = {"checked": 0, "ok": 0, "failed": []}
+    if not bindings:
+        return empty
+    to_probe: list[WireLogPortBinding] = []
+    for b in bindings:
+        if (b.endpoint or "").strip():
+            to_probe.append(b)
+        if len(to_probe) >= max_probe:
+            break
+    if not to_probe:
+        return empty
+
+    budget = max(0.2, float(timeout))
+    workers = max(1, min(int(max_workers), len(to_probe)))
+    probe_results: list[tuple[WireLogPortBinding, bool, str | None, str]] = []
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(_tcp_probe, (b.endpoint or "").strip(), budget): b
+                for b in to_probe
+            }
+            for fut in as_completed(futs):
+                b = futs[fut]
+                ep = (b.endpoint or "").strip()
+                try:
+                    ok, err = fut.result()
+                except Exception as exc:  # noqa: BLE001 - 探测不得拖垮 register
+                    _LOG.debug(
+                        "register reach probe exception com=%s ep=%s: %s",
+                        b.com_name, ep, exc,
+                    )
+                    ok, err = False, "error"
+                probe_results.append((b, bool(ok), err, ep))
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("register reach pool failed: %s", exc)
+        return empty
+
+    now = utcnow()
+    checked = 0
+    ok_n = 0
+    failed: list[dict] = []
+    try:
+        for b, ok, err, ep in probe_results:
+            b.reach_ok = bool(ok)
+            b.reach_error = None if ok else (err or "error")
+            b.reach_checked_at = now
+            checked += 1
+            if ok:
+                ok_n += 1
+            else:
+                failed.append({
+                    "com": b.com_name,
+                    "slot": b.slot,
+                    "endpoint": ep,
+                    "error": b.reach_error,
+                })
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("register reach writeback failed: %s", exc)
+        return empty
+    return {"checked": checked, "ok": ok_n, "failed": failed}
 
 
 def _mark_absent_ports_offline(session: Session, node_id: str,
@@ -2021,10 +2121,11 @@ def register(session: Session, token: str, payload: dict) -> dict:
     ports_in = payload.get("ports") or []
     touched = []
     matches = []
+    probe_candidates: list[WireLogPortBinding] = []
     for port in ports_in:
         if port.get("slot") is not None and int(port["slot"]) <= 0:
             raise DomainError("COMRES_BAD_SLOT", "slot 必须为正整数")
-        binding = _upsert_comres_binding(session, node, port, node.ip)
+        binding, needs_probe = _upsert_comres_binding(session, node, port, node.ip)
         if isinstance(binding, dict):
             matches.append({"basis": "endpoint_conflict", "reason": binding.get("reason")})
             touched.append(binding)
@@ -2035,22 +2136,30 @@ def register(session: Session, token: str, payload: dict) -> dict:
         m = _apply_auto_match(session, binding, port, node.ip)
         matches.append(m)
         touched.append(binding)
+        if needs_probe:
+            probe_candidates.append(binding)
 
     # 全量语义：未上报且未分配 → offline；已分配保持 health_state（不清绑定）
     real_bindings = [b for b in touched if not isinstance(b, dict)]
     if ports_in:
         _mark_absent_ports_offline(session, node.node_id, real_bindings)
 
+    # 1.2.3：新建 / endpoint·tcp_port 变化 → 即时探测（失败不阻断 register）
+    reach = _probe_bindings_for_register(probe_candidates)
+
     version_policy = resolve_version_policy(session, node, payload)
     _audit(session, node.node_id, "comres_register", actor=node.ip,
            detail={"ports": len(real_bindings), "matches": matches,
-                   "heartbeat_interval_s": interval_s})
+                   "heartbeat_interval_s": interval_s,
+                   "reach_checked": reach.get("checked"),
+                   "reach_ok": reach.get("ok")})
     session.commit()
     resp = {
         "ok": True,
         "node_id": node.node_id,
         "heartbeat_interval_s": interval_s,
         "ports": _ports_response(touched),
+        "reach": reach,
     }
     if version_policy is not None:
         resp["version_policy"] = version_policy
@@ -2081,7 +2190,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     ports_in = payload.get("ports") or []
     touched = []
     for port in ports_in:
-        binding = _upsert_comres_binding(session, node, port, node.ip)
+        binding, _needs_probe = _upsert_comres_binding(session, node, port, node.ip)
         if isinstance(binding, dict):
             touched.append(binding)
             continue

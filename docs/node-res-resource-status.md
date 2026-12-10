@@ -37,4 +37,12 @@
 | `bound_display_name` | 绑定设备显示名 |
 | `device_owner` | 绑定设备 owner |
 
+## 1.2.3 新增：tcp-com 可达性
+
+| 字段 | 说明 |
+|---|---|
+| `reach_ok` | TRES→endpoint TCP 探测结果；未测为 `null` |
+| `reach_error` | 失败短码（`refused` / `timeout` / `no_route` / …）；成功为 `null` |
+| `reach_checked_at` | ISO 时间；未测为 `null` |
+
 节点侧可用 `bound_device_id` + 自身 TRES token 调 `POST /api/leases/apply`。

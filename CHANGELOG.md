@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.3 — register 即时可达性探测 + reach 加速 + 状态暴露
+
+- **register 即时探测**：`comres.register` 对新建或 `endpoint`/`tcp_port` 变化的端口，在 commit 前并发做 TRES→endpoint TCP 探测（超时 0.8s、最多 8 口、4 线程）；写 `reach_ok`/`reach_error`/`reach_checked_at`；探测异常不阻断 register。响应新增 `reach: {checked,ok,failed}`；`ports[]` 在有值时附带 `reach_ok`。
+- **reach 周期**：`settings.comres_reach_interval_s` 代码默认 `300 → 60`；worker 日志改为有变化才 info，否则 debug。
+- **node-res**：`_tcp_com_item` 暴露 `reach_ok` / `reach_error` / `reach_checked_at`。
+- **Web**：COMRes 端口行在 `reach_ok === false` 时显示「不可达」警示徽标（tooltip=`reach_error`）。
+
+### 测试
+`tests/test_comres_register_reach.py`；`tests/test_node_res.py` / comres reach 相关全绿。
+
 ## 1.2.2 — node-res 暴露绑定设备与 owner
 
 ### 变更：`GET /api/node-res/resource-status` 资源条目字段
