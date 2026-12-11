@@ -995,6 +995,14 @@ const ptEditRow = ref({
 
 // v0.16：版本/术语说明移入设置页「关于」；版本信息仍在挂载时加载
 const versionInfo = ref(null)
+// 版本号三态：loading 显示 v…，ok 显示实际版本，error 显示 v?（绝不渲染半截 v）
+const versionLoadState = ref('loading')
+const versionLabel = computed(() => {
+  if (versionLoadState.value === 'loading') return { text: 'v…', title: '' }
+  const v = versionInfo.value && String(versionInfo.value.version || '').trim()
+  if (versionLoadState.value === 'ok' && v) return { text: `v${v}`, title: '' }
+  return { text: 'v?', title: '版本号获取失败' }
+})
 const healthInfo = ref(null)
 const ptCreateDialog = ref(false)
 const ptCreateForm = ref(null)
@@ -6800,7 +6808,16 @@ function filterAudit(action) { auditAction.value = action || ''; loadAudit() }
 
 // ---- v0.16：版本信息在挂载时加载，供设置页「关于」展示 ----
 async function loadVersionInfo() {
-  try { versionInfo.value = await api('/api/version') } catch (e) { versionInfo.value = null }
+  versionLoadState.value = 'loading'
+  try {
+    const info = await api('/api/version')
+    const v = info && String(info.version || '').trim()
+    versionInfo.value = v ? info : null
+    versionLoadState.value = v ? 'ok' : 'error'
+  } catch (e) {
+    versionInfo.value = null
+    versionLoadState.value = 'error'
+  }
 }
 async function loadHealthInfo() {
   try { healthInfo.value = await api('/api/health') } catch (e) { healthInfo.value = null }
@@ -6996,7 +7013,7 @@ const legendRole = [
     <el-aside width="200px" style="border-right: 1px solid #eee; display: flex; flex-direction: column">
       <div style="padding: 16px; font-weight: 700">
         <span>Quamm TRES</span>
-        <span class="title-version">v{{ versionInfo ? versionInfo.version : '—' }}</span>
+        <span class="title-version" :title="versionLabel.title || undefined">{{ versionLabel.text }}</span>
       </div>
       <el-menu :default-active="active === 'device' ? 'devices' : active" @select="switchPage" style="flex: 1">
         <el-menu-item v-for="p in pages.filter(x => !x.admin || me.role === 'admin')" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
@@ -7007,7 +7024,7 @@ const legendRole = [
         <el-tag size="small" :type="me.role === 'admin' ? 'danger' : 'info'" style="margin-top: 6px">{{ me.role }}</el-tag>
         <el-button size="small" style="margin-top: 8px; width: 100%" @click="doLogout">退出登录</el-button>
       </div>
-      <div class="version-foot">v{{ versionInfo ? versionInfo.version : '—' }}</div>
+      <div class="version-foot" :title="versionLabel.title || undefined">{{ versionLabel.text }}</div>
     </el-aside>
 
     <el-main>
