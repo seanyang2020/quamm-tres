@@ -70,6 +70,21 @@ tests/           # 端到端测试（含模拟设备）
 | 凭据 | `rr_` 前缀 · 一人一条 · 90 天 · 续期不换 token |
 | MCP | `quamm-tres`，团队共享单实例，streamable HTTP |
 
+## DB 构建源工程解析（res_db_versions / res_db_upgrade）
+
+两个 MCP 工具共用 `app/db_source.py::resolve_db_project` / `select_db_project`，同一 `(source, project_path)` 入参解析出的 `resolved_project_url` 完全一致。优先级如下（自上而下，命中即停）：
+
+| 优先级 | 条件 | 解析方式 | origin |
+|---|---|---|---|
+| a | `project_path` 为绝对 `http(s)://` / UNC | 直接用它（显式覆盖） | `project_path` |
+| b | `source` 可识别（别名 / http(s) / 局域网）且 `project_path` 非空 | `normalize_source(source, project_path)`，调用方显式意图优先 | `source` |
+| c | 否则有机型 `db_project_name` | `normalize_project_spec(db_project_name)` | `db_project_name` |
+| d | 否则 | `normalize_source(source, project_path)`；仍无工程则 `MISSING_PROJECT` | `source` |
+
+- 主候选先做 HEAD 探测；不可达时自动切换到「机型派生 URL」与「source 派生 URL」中另一个可达者。响应带 `resolved_project_url`、`candidates: [{url, reachable, origin, status}]`、`fallback_from` / `fallback_to`（无回退为 `null`）。
+- 候选全部不可达返回 `SOURCE_UNREACHABLE`，message 列出每个 URL 与 HTTP 状态；失效项来自机型配置时 hint 指明「机型 xxx 的 db_project_name=<url> 不可达（HTTP 404），请到 TRES 机型配置修正」。显式 `source` 派生目录找不到版本时报 `SOURCE_UNSUPPORTED`（「该 source 升级未实现」），不再伪装成 versions 404。
+- 数据修正：`python scripts/fix_db_project_names.py --db /path/tres.db` 默认 dry-run；探测不可达项并按列表页同目录名启发式给建议，加 `--apply` 才写库并输出 diff；`--map TYPE_CODE=URL` 可人工指定（脚本不内置业务数据）。
+
 ## 版本管理
 
 - **`0.x` 为预发布**：每完成一批可验收的改动就升一位（0.10 → 0.11 → 0.12 ……）。
