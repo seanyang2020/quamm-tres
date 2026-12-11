@@ -12,6 +12,10 @@
 #   TRES_SUDO_PW=<sudo 密码>   不设则安装步骤会要求交互输入（ssh -t）
 #
 # 约束：只同步代码与 web/dist；DB、日志、venv、/etc 环境文件一律不动。
+#
+# 发版布局守卫：打包后 scripts/check_release_layout.py 校验 VERSION / app/_version.py /
+# web/dist/index.html 是否齐备。历史上半截发布让 /api/version 500、前端只剩一个「v」，
+# 故 sync/activate 路径必须先过这道本地检查，绝不上传半成品。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOST=${TRES_HOST:-dbtest@172.16.1.201}
@@ -36,6 +40,9 @@ if [ "$MODE" != dry ]; then
   echo "built: $(ls -1 web/dist/assets/index-*.js | tail -1)"
 fi
 [ "$MODE" = build ] && exit 0
+
+echo "== 发版布局守卫"
+python3 scripts/check_release_layout.py . || { echo "ERROR: release 布局缺件，终止发版" >&2; exit 1; }
 
 RSYNC=(rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'var/' --exclude '*.db' --exclude '*.db-*'
   --exclude '*.db.bak*' --exclude 'web/node_modules/' --exclude '__pycache__/' --exclude '.pytest_cache/'

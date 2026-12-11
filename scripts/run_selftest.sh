@@ -7,6 +7,8 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 PY=.venv/bin/python
 [ -x "$PY" ] || PY=python3
+echo "=== 硬编码地址守卫（app/ 内地址必须来自配置） ==="
+"$PY" scripts/check_no_hardcoded_hosts.py || exit 1
 echo "=== Quamm TRES self-test: $(date '+%F %T') ==="
 "$PY" -m pytest -q "$@"
 rc=$?

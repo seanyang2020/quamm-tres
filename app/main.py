@@ -37,6 +37,11 @@ _ERR_COUNTS: dict[str, int] = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 1.2.5 第三批：启动即校验 DB 源配置（非法 TOML/别名重复 → 报字段名并拒绝启动；
+    # 完全未配置允许启动，相关操作再报 DB_ROOT_NOT_CONFIGURED）。
+    from app import db_source
+
+    db_source.validate_sources_config()
     init_db()
     # 进程启动时按 settings.probe_backend 选定探测后端（默认 real）。
     # 注册（MCP）与巡检（worker）共用同一实现。

@@ -52,7 +52,7 @@ def active_networks() -> list[str]:
     if not nets:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
+            s.connect(("8.8.8.8", 80))  # config-literal: 公共 DNS 仅用于探测本机出口路由，非服务地址
             addr = s.getsockname()[0]
             s.close()
             nets.append(str(ipaddress.IPv4Network(f"{addr}/24", strict=False)))

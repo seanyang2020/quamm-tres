@@ -1,7 +1,10 @@
 """状态与枚举常量。"""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # /api/version 的 name：产品展示名统一为 Quamm TRES（网页 title / MCP server name / README / 邮件）。
 APP_NAME = "Quamm TRES"
@@ -18,19 +21,45 @@ AGENT_CONTRACT_VERSION = 2
 AGENT_REQUIRED_FIELDS = ("agent_info", "heartbeat")
 
 
+def _resolve_version() -> tuple[str, str]:
+    """三级降级解析版本号，返回 ``(version, source)``。
+
+    优先级：代码内兜底常量（code）→ 仓库根 VERSION（file）→ unknown。
+    文件缺失/为空不再抛错：发版目录偶尔只同步了一半，/api/version 必须保持 200。
+    """
+    try:
+        from app import _version as code_version
+
+        code_value = (getattr(code_version, "__version__", "") or "").strip()
+    except Exception:  # 模块缺失等极端情况也走降级
+        code_value = ""
+    if code_value:
+        return code_value, "code"
+
+    try:
+        file_value = _VERSION_FILE.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        file_value = ""
+    if file_value:
+        return file_value, "file"
+
+    logger.warning("版本号全部来源不可用（code/VERSION 均为空），降级为 unknown")
+    return "unknown", "unknown"
+
+
 def get_version() -> str:
-    """读取根目录 VERSION 文件（单一真源）。缺失/为空即抛错，不静默降级。"""
-    value = _VERSION_FILE.read_text(encoding="utf-8").strip()
-    if not value:
-        raise RuntimeError(f"VERSION 文件为空：{_VERSION_FILE}")
-    return value
+    """返回版本号字符串（兼容 seed/MCP 等只取字符串的既有调用方）。"""
+    return _resolve_version()[0]
 
 
 def version_info() -> dict:
-    """/api/version 的统一口径。stage 由版本前缀推导：0.x 为 pre-release。"""
-    v = get_version()
+    """/api/version 的统一口径。stage 由版本前缀推导：0.x 为 pre-release。
+
+    ``version_source`` 为新增字段：code | file | unknown，供前端/运维判断版本来源。
+    """
+    v, source = _resolve_version()
     stage = "pre-release" if v.startswith("0.") else "stable"
-    return {"version": v, "name": APP_NAME, "stage": stage}
+    return {"version": v, "name": APP_NAME, "stage": stage, "version_source": source}
 
 
 class DeviceStatus:
