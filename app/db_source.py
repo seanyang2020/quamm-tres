@@ -890,6 +890,8 @@ def _first_usable_version_line(text: str | None) -> str | None:
         low = s.lower()
         if low.startswith("cat:") or "no such file" in low or "permission denied" in low:
             continue
+        if s.startswith("---"):  # dump 分段头泄漏
+            continue
         return s
     return None
 

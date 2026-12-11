@@ -1,7 +1,6 @@
 """1.2.10：固件类型识别链（假 shell 输出）。"""
 from __future__ import annotations
 
-from app.db_source import _DBV_MARK
 from app.domain.os_probe import (
     detect_os,
     extract_version,
@@ -55,6 +54,8 @@ def test_detect_linux_without_xos_marker():
         "cat /proc/version": "Linux version 5.15.0-generic\n",
         "ls -1 /.DB_*": (1, ""),
         "cat /system/version": (1, ""),
+        "cat /etc/build-info": (1, ""),
+        "cat /etc/os-release": "NAME=Generic\n",
     })
     r = detect_os(sh)
     assert r["os_kind"] == "linux"
@@ -100,29 +101,34 @@ def test_extract_android_version():
     assert v["source"] == "android_getprop"
 
 
-def test_extract_linux_xos_db_marker():
-    body = f".DB_10xd_ld_198_20261207\n{_DBV_MARK}\n{_DBV_MARK}\n"
+def test_extract_linux_xos_system_then_build_info():
+    """版本顺序：/system/version → /etc/version → build-info；不再依赖 /.DB_*。"""
+    sh = _shell_map({
+        "cat /system/version": "DB_V1.0.0-default_4959b4e-unknown_unknown_20261211_013226\n",
+        "cat /etc/version": (1, ""),
+        "cat /etc/build-info": (1, ""),
+    })
+    v = extract_version("linux_xos", sh)
+    assert v["source"] == "system_version"
+    assert v["os_version"] and "4959b4e" in v["os_version"]
 
-    def shell(cmd: str):
-        # extract 用的是合并 _DBV_SHELL
-        if "ls -1 /.DB_*" in cmd:
-            return 0, body
-        return 1, ""
-
-    v = extract_version("linux_xos", shell)
-    assert v["source"] == "db_marker"
-    assert v["os_version"] == "198"
-    assert v["fw_build_id"] == ".DB_10xd_ld_198_20261207"
+    sh2 = _shell_map({
+        "cat /system/version": (1, ""),
+        "cat /etc/version": (1, ""),
+        "cat /etc/build-info": "project=framex\nproject_git=a649d61\nbuilt_at=2026-12-11T06:24:17Z\n",
+    })
+    v2 = extract_version("linux_xos", sh2)
+    assert v2["source"] == "build_info"
+    assert v2["fw_build_id"] == "a649d61"
+    assert v2["os_version"]
 
 
 def test_extract_nuttx_and_rt():
     sh_n = _shell_map({
         "version": "NuttX version 12.3.0\n",
-        "uname -v": "build-abc\n",
     })
     vn = extract_version("nuttx", sh_n)
     assert vn["os_version"] == "12.3.0"
-    assert vn["fw_build_id"] == "build-abc"
 
     sh_r = _shell_map({"version": "RT-Thread 5.0.2\n"})
     vr = extract_version("rtthread", sh_r)

@@ -121,6 +121,7 @@ const devices = ref([])
 // v0.17：设备按机型分组 + 关键字搜索 / 机型筛选
 const deviceSearch = ref('')
 const detailOsKindFilter = ref('all')  // 1.2.10：固件类型筛选
+const detailFwFamilyFilter = ref('all')  // 1.2.11：品类二级筛选
 const ALL_DEVICES = '__all__'       // 概况「全部设备」明细的特殊标识，不是真实机型
 const UNCLASSIFIED = '__unclassified__'  // model_class 为空的非 retired 设备伪分组
 const UNCLASSIFIED_LABEL = '未分类'
@@ -236,11 +237,16 @@ const detailFilteredDevices = computed(() => {
       return k === want
     })
   }
+  if (detailFwFamilyFilter.value && detailFwFamilyFilter.value !== 'all') {
+    const want = detailFwFamilyFilter.value
+    list = list.filter((d) => (d.fw_family_key || '') === want)
+  }
   const kw = deviceSearch.value.trim().toLowerCase()
   if (kw) {
     list = list.filter((d) =>
       [d.device_id, d.display_name, d.project_name, d.position_code, d.owner, d.adb_address,
-       d.status, d.health_level, d.mac, d.register_agent, d.os_kind, d.os_version, d.firmware_version]
+       d.status, d.health_level, d.mac, d.register_agent, d.os_kind, d.os_version, d.firmware_version,
+       d.fw_family_label, d.product_device]
         .filter((v) => v !== null && v !== undefined).join(' ').toLowerCase().includes(kw))
   }
   const order = deviceProbeSort.value
@@ -280,7 +286,8 @@ const detailRangeStart = computed(() => detailFilteredDevices.value.length === 0
 const detailRangeEnd = computed(() => Math.min(detailPage.value * detailPageSize.value, detailFilteredDevices.value.length))
 
 // 切换品类 / 状态 / 搜索 / 固件类型时回到第 1 页
-watch([selectedDeviceType, detailStatusTab, deviceSearch, detailOsKindFilter], () => { detailPage.value = 1 })
+watch([selectedDeviceType, detailStatusTab, deviceSearch, detailOsKindFilter, detailFwFamilyFilter], () => { detailPage.value = 1 })
+watch(detailOsKindFilter, () => { detailFwFamilyFilter.value = 'all' })
 // 每页条数变化时保留筛选，仅把页码收敛到有效范围
 watch([detailPageSize, () => detailFilteredDevices.value.length], () => {
   const maxPage = Math.max(1, Math.ceil(detailFilteredDevices.value.length / detailPageSize.value))
@@ -306,6 +313,7 @@ function showAllInDetail() {
   statsFilter.value = selectedDeviceType.value === ALL_DEVICES ? 'all' : null
   deviceSearch.value = ''
   detailOsKindFilter.value = 'all'
+  detailFwFamilyFilter.value = 'all'
   detailPage.value = 1
 }
 
@@ -330,11 +338,68 @@ function osKindLabel(kind) {
 }
 
 function firmwareCellText(row) {
+  if (row && row.firmware_display) return row.firmware_display
+  const fam = (row && row.fw_family_label) || ''
   const kind = (row && row.os_kind) || ''
-  const label = osKindLabel(kind)
-  if (!kind || kind === 'unknown') return `[${label}]`
+  const label = fam || osKindLabel(kind)
+  if ((!kind || kind === 'unknown') && !fam) return `[${label}]`
   const ver = (row.os_version || row.firmware_version || row.android_version || '').trim()
   return ver ? `[${label}] ${ver}` : `[${label}]`
+}
+
+/** 同 os_version（去时间戳前缀）跨 family → 黄标 */
+const sharedVersionDeviceIds = computed(() => {
+  const list = detailBaseDevices.value || []
+  const byVer = new Map()
+  const stripTs = (v) => {
+    const s = String(v || '').trim()
+    const m = s.match(/^(.+)_\d{8}_\d{6}$/)
+    return m ? m[1] : s
+  }
+  for (const d of list) {
+    const ver = (d.os_version || '').trim()
+    if (!ver) continue
+    const key = stripTs(ver)
+    if (!byVer.has(key)) byVer.set(key, [])
+    byVer.get(key).push(d)
+  }
+  const flagged = new Set()
+  for (const rows of byVer.values()) {
+    const fams = new Set(rows.map((d) => d.fw_family_key || '').filter(Boolean))
+    if (fams.size > 1) {
+      rows.forEach((d) => flagged.add(d.device_id))
+    }
+  }
+  return flagged
+})
+
+const fwFamilyFilterOptions = computed(() => {
+  let list = detailBaseDevices.value || []
+  if (detailOsKindFilter.value && detailOsKindFilter.value !== 'all') {
+    const want = detailOsKindFilter.value
+    list = list.filter((d) => ((d.os_kind || 'unknown').trim() || 'unknown') === want)
+  }
+  const map = new Map()
+  for (const d of list) {
+    const key = d.fw_family_key
+    if (!key) continue
+    if (!map.has(key)) {
+      map.set(key, { key, label: d.fw_family_label || key, count: 0 })
+    }
+    map.get(key).count += 1
+  }
+  return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+})
+
+function bindingVerdict(row) {
+  const ev = (row && row.probe_evidence) || []
+  const hit = ev.find((e) => e && e.rule === 'binding_verdict')
+  if (!hit || !hit.snippet) return null
+  try {
+    return typeof hit.snippet === 'string' ? JSON.parse(hit.snippet) : hit.snippet
+  } catch {
+    return { verdict: hit.snippet }
+  }
 }
 
 async function probeOsOne(row) {
@@ -360,6 +425,7 @@ function openDeviceDetail(type, status = 'all') {
   detailStatusTab.value = status
   deviceSearch.value = ''
   detailOsKindFilter.value = 'all'
+  detailFwFamilyFilter.value = 'all'
   detailPage.value = 1
   if (type === ALL_DEVICES) {
     statsFilter.value = status === 'all' ? 'all' : status
@@ -1549,6 +1615,7 @@ function goDevices() {
   selectedDeviceType.value = null
   deviceSearch.value = ''
   detailOsKindFilter.value = 'all'
+  detailFwFamilyFilter.value = 'all'
   detailStatusTab.value = 'all'
   detailPage.value = 1
   statsFilter.value = null
@@ -7319,6 +7386,15 @@ const legendRole = [
                 <el-option label="Linux(非XOS)" value="linux" />
                 <el-option label="待识别" value="unknown" />
               </el-select>
+              <el-select v-model="detailFwFamilyFilter" size="small" style="width: 180px" placeholder="品类">
+                <el-option label="全部品类" value="all" />
+                <el-option
+                  v-for="f in fwFamilyFilterOptions"
+                  :key="f.key"
+                  :label="`${f.label} (${f.count})`"
+                  :value="f.key"
+                />
+              </el-select>
               <el-input v-model="deviceSearch" placeholder="搜索 ID / 名称 / 位置 / 责任人 / ADB" clearable class="device-search" />
               <span v-if="deviceSearch.trim()" class="search-match">匹配 {{ detailFilteredDevices.length }} 台</span>
             </div>
@@ -7385,14 +7461,23 @@ const legendRole = [
                 <span v-else style="color: #c0c4cc">-</span>
               </template>
             </el-table-column>
-            <el-table-column label="固件" width="160" show-overflow-tooltip>
+            <el-table-column label="固件" min-width="200">
               <template #default="{ row }">
-                <el-tag
-                  size="small"
-                  :type="osKindTagType(row.os_kind)"
-                  :effect="(!row.os_kind || row.os_kind === 'unknown') ? 'plain' : 'light'"
-                  :style="(!row.os_kind || row.os_kind === 'unknown') ? 'color:#909399;border-color:#dcdfe6' : ''"
-                >{{ firmwareCellText(row) }}</el-tag>
+                <el-tooltip :content="row.fw_family_label || firmwareCellText(row)" placement="top">
+                  <el-tag
+                    size="small"
+                    :type="osKindTagType(row.os_kind)"
+                    :effect="(!row.os_kind || row.os_kind === 'unknown') ? 'plain' : 'light'"
+                    :style="(!row.os_kind || row.os_kind === 'unknown') ? 'color:#909399;border-color:#dcdfe6' : ''"
+                  >{{ firmwareCellText(row) }}</el-tag>
+                </el-tooltip>
+                <el-tooltip
+                  v-if="sharedVersionDeviceIds.has(row.device_id)"
+                  content="版本串相同但品类不同"
+                  placement="top"
+                >
+                  <el-tag size="small" type="warning" effect="plain" style="margin-left:4px">同版跨品类</el-tag>
+                </el-tooltip>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="110">
@@ -7685,11 +7770,57 @@ const legendRole = [
                   <span v-if="devicePage.os_kind_source" class="comres-muted" style="margin-left:8px;font-size:12px">
                     来源 {{ devicePage.os_kind_source }}
                   </span>
+                  <el-tag
+                    v-if="sharedVersionDeviceIds.has(devicePage.device_id)"
+                    size="small" type="warning" effect="plain" style="margin-left:8px"
+                  >同版跨品类</el-tag>
                 </el-descriptions-item>
                 <el-descriptions-item label="原始版本">{{ devicePage.os_version || '—' }}</el-descriptions-item>
                 <el-descriptions-item label="归一化版本">{{ devicePage.firmware_version || '—' }}</el-descriptions-item>
               </el-descriptions>
               <el-collapse style="margin-top:12px">
+                <el-collapse-item name="fw-identity">
+                  <template #title>
+                    <span>固件身份</span>
+                    <span class="comres-muted" style="margin-left:8px;font-size:12px">
+                      {{ devicePage.fw_family_label || '未识别品类' }}
+                    </span>
+                  </template>
+                  <el-descriptions :column="2" size="small" border>
+                    <el-descriptions-item label="family">{{ devicePage.fw_family_label || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="family_key">
+                      <span style="font-family:monospace;font-size:12px">{{ devicePage.fw_family_key || '—' }}</span>
+                    </el-descriptions-item>
+                    <el-descriptions-item label="build_key">
+                      <span style="font-family:monospace;font-size:12px">{{ devicePage.fw_build_key || '—' }}</span>
+                    </el-descriptions-item>
+                    <el-descriptions-item label="binding">
+                      <template v-if="bindingVerdict(devicePage)">
+                        <el-tag
+                          size="small"
+                          :type="bindingVerdict(devicePage).verdict === 'ok' ? 'success' : (bindingVerdict(devicePage).verdict === 'mismatch' ? 'danger' : 'info')"
+                        >{{ bindingVerdict(devicePage).verdict }}</el-tag>
+                        <span class="comres-muted" style="margin-left:6px;font-size:12px">{{ bindingVerdict(devicePage).reason }}</span>
+                      </template>
+                      <span v-else>—</span>
+                    </el-descriptions-item>
+                    <el-descriptions-item label="product.brand">{{ devicePage.product_brand || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="product.device">{{ devicePage.product_device || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="product.name">{{ devicePage.product_name || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="product.model">{{ devicePage.product_model || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="board.platform">{{ devicePage.board_platform || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="board_id">{{ devicePage.board_id || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="os_sdk">{{ devicePage.os_sdk || '—' }}</el-descriptions-item>
+                    <el-descriptions-item label="build_config" :span="2">
+                      <pre v-if="devicePage.build_config" style="margin:0;font-size:11px;white-space:pre-wrap">{{ typeof devicePage.build_config === 'string' ? devicePage.build_config : JSON.stringify(devicePage.build_config, null, 2) }}</pre>
+                      <span v-else>—</span>
+                    </el-descriptions-item>
+                    <el-descriptions-item label="build-info" :span="2">
+                      <pre v-if="devicePage.eng_config && devicePage.eng_config.build_info" style="margin:0;font-size:11px;white-space:pre-wrap">{{ JSON.stringify(devicePage.eng_config.build_info, null, 2) }}</pre>
+                      <span v-else class="comres-muted">无 build-info（见 eng_config / 探测）</span>
+                    </el-descriptions-item>
+                  </el-descriptions>
+                </el-collapse-item>
                 <el-collapse-item name="probe-evidence">
                   <template #title>
                     <span>识别依据</span>

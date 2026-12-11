@@ -114,6 +114,8 @@ METADATA_FIELDS = (
 CHIP_FIELDS = ("chip_model", "float_abi", "has_fpu")
 # v1.2.10：固件类型（机型级默认）
 OS_KIND_FIELDS = ("os_kind", "version_pattern", "probe_profile")
+# v1.2.11：固件品类（机型级）
+FW_FAMILY_FIELDS = ("fw_family_key", "fw_family_label", "build_config")
 _VALID_FLASH_METHODS = ("db", "image", "unsupported")
 
 
@@ -413,6 +415,19 @@ def _parse_probe_evidence(raw: str | None):
     return data if isinstance(data, list) else None
 
 
+def _parse_build_config(raw: str | None):
+    """device.build_config（JSON 文本）→ dict；已是 dict 则原样；坏数据 None。"""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _batch_active_leases(session: Session) -> dict[str, dict]:
     """一次查出所有活跃租约扁平字段：device_id → {holder_email, lease_id, ...}。"""
     from app.models import Principal
@@ -576,16 +591,37 @@ def _public_device(
                 "os_kind": d.os_kind,
                 "os_kind_source": d.os_kind_source,
                 "os_version": d.os_version,
+                "os_sdk": getattr(d, "os_sdk", None),
                 "fw_build_id": d.fw_build_id,
                 "fw_built_at": d.fw_built_at,
                 "probe_confidence": int(d.probe_confidence or 0),
                 "probe_evidence": _parse_probe_evidence(d.probe_evidence),
+                # v1.2.11 固件品类身份
+                "fw_family_key": getattr(d, "fw_family_key", None),
+                "fw_family_label": getattr(d, "fw_family_label", None),
+                "fw_build_key": getattr(d, "fw_build_key", None),
+                "product_brand": getattr(d, "product_brand", None),
+                "product_name": getattr(d, "product_name", None),
+                "product_device": getattr(d, "product_device", None),
+                "product_model": getattr(d, "product_model", None),
+                "board_platform": getattr(d, "board_platform", None),
+                "board_id": getattr(d, "board_id", None),
+                "build_config": _parse_build_config(getattr(d, "build_config", None)),
             }
         )
     # 列表视图也需要固件列（agent 脱敏视图给精简字段）
     data["os_kind"] = d.os_kind
     data["os_version"] = d.os_version
     data["firmware_version"] = d.firmware_version
+    data["fw_family_key"] = getattr(d, "fw_family_key", None)
+    data["fw_family_label"] = getattr(d, "fw_family_label", None)
+    from app.domain.firmware_family import format_firmware_display
+
+    data["firmware_display"] = format_firmware_display(
+        getattr(d, "fw_family_label", None),
+        d.os_version or d.firmware_version or d.android_version,
+        os_kind=d.os_kind,
+    )
     return data
 
 
@@ -818,7 +854,7 @@ def device_probe_registered(
 def device_probe_os(
     session: Session, device_id: str, *, actor_email: str, is_admin: bool = False,
 ) -> dict:
-    """识别设备固件类型（os_kind）并回写；权限与手动探测一致（已登录即可）。"""
+    """识别设备固件类型 + 品类身份并回写；权限与手动探测一致（已登录即可）。"""
     _ = is_admin
     d = session.get(Device, device_id)
     if d is None:
@@ -831,7 +867,43 @@ def device_probe_os(
     from app.domain.os_probe import apply_probe_to_device, probe_device_os
 
     pt = session.get(ProductType, d.model_class) if d.model_class else None
-    result = probe_device_os(d.ip, d.adb_port or 5555, product_type=pt)
+    # TRES 已有 config 指纹优先作为 family 权威源
+    db_config = None
+    try:
+        from app.domain import consistency as _consistency
+
+        cfg = _consistency.check_device(session, d)
+        if cfg.get("state") == "fingerprinted":
+            db_config = {
+                "defconfig_short": cfg.get("defconfig_short"),
+                "sha8": cfg.get("sha8"),
+                "config_sha256": cfg.get("sha8"),
+                "git": cfg.get("git"),
+                "built_at": cfg.get("built_at"),
+                "host": cfg.get("host"),
+                "defconfig": cfg.get("defconfig"),
+                "product_name": cfg.get("product_name") or d.project_name,
+                "project": cfg.get("product_name") or d.project_name,
+            }
+            # 补全 eng_config 里的 project/platform
+            eng = _eng_config_dict(d) or {}
+            bi = eng.get("build_info") or {}
+            if bi:
+                db_config["project"] = bi.get("project") or db_config.get("project")
+                db_config["platform"] = bi.get("platform")
+                db_config["config_sha256"] = bi.get("config_sha256") or db_config.get(
+                    "config_sha256"
+                )
+    except Exception:  # noqa: BLE001
+        db_config = None
+
+    result = probe_device_os(
+        d.ip,
+        d.adb_port or 5555,
+        product_type=pt,
+        db_config=db_config,
+        db_fallback_version=d.os_version or d.firmware_version,
+    )
     apply_probe_to_device(d, result)
     audit.record(
         session,
@@ -842,6 +914,8 @@ def device_probe_os(
             "os_kind": result.get("os_kind"),
             "confidence": result.get("confidence"),
             "source": result.get("source"),
+            "fw_family_key": result.get("fw_family_key"),
+            "binding": result.get("binding"),
         },
     )
     session.commit()
@@ -854,10 +928,62 @@ def device_probe_os(
         "fw_build_id": result.get("fw_build_id"),
         "fw_built_at": result.get("fw_built_at"),
         "firmware_version": result.get("firmware_version"),
+        "firmware_display": result.get("firmware_display"),
         "source": result.get("source"),
         "android_version": result.get("android_version"),
         "os_kind_source": "probe",
+        "identity": {
+            "fw_family_key": result.get("fw_family_key"),
+            "fw_family_label": result.get("fw_family_label"),
+            "fw_build_key": result.get("fw_build_key"),
+            "product_brand": result.get("product_brand"),
+            "product_name": result.get("product_name"),
+            "product_device": result.get("product_device"),
+            "product_model": result.get("product_model"),
+            "board_platform": result.get("board_platform"),
+            "board_id": result.get("board_id"),
+            "build_config": result.get("build_config"),
+            "build_info": result.get("build_info"),
+            "os_sdk": result.get("os_sdk"),
+        },
+        "binding": result.get("binding"),
     }
+
+
+def list_firmware_families(session: Session) -> dict:
+    """按 fw_family 聚合设备；附带跨 family 同版本黄标。"""
+    from app.domain.firmware_family import flag_shared_version, group_families
+
+    devices = (
+        session.query(Device)
+        .filter(Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
+        .all()
+    )
+    # 附带 config.verdict 供直方图
+    enriched = []
+    for d in devices:
+        try:
+            from app.domain import consistency as _consistency
+
+            cfg = _consistency.check_device(session, d)
+        except Exception:  # noqa: BLE001
+            cfg = None
+        enriched.append(
+            {
+                "device_id": d.device_id,
+                "fw_family_key": d.fw_family_key,
+                "fw_family_label": d.fw_family_label,
+                "os_kind": d.os_kind,
+                "os_version": d.os_version,
+                "firmware_version": d.firmware_version,
+                "last_seen_at": d.last_seen_at,
+                "last_probe_at": d.last_probe_at,
+                "config": cfg,
+            }
+        )
+    families = group_families(enriched)
+    shared = flag_shared_version(enriched)
+    return {"families": families, "shared_version_flags": shared, "total_devices": len(devices)}
 
 
 def device_probe_batch(

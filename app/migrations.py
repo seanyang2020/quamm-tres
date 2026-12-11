@@ -35,6 +35,10 @@ flash-unified：product_type 删 jenkins_url，补 flash_method / feature_filter
 1.2.10 引入：固件类型识别。product_type 补 os_kind / version_pattern / probe_profile；
 device 补 os_kind / os_kind_source / os_version / fw_build_id / fw_built_at /
 probe_confidence / probe_evidence。只用 ALTER TABLE ADD COLUMN，不重建表。
+
+1.2.11 引入：固件品类分区。product_type 补 fw_family_key / fw_family_label / build_config；
+device 补 os_sdk / product_* / board_* / build_config / fw_family_* / fw_build_key。
+只用 ALTER TABLE ADD COLUMN，不重建表。
 """
 from __future__ import annotations
 
@@ -67,11 +71,23 @@ _DEVICE_COLUMNS = {
     # v1.2.10 固件类型识别
     "os_kind": "VARCHAR(16)",
     "os_kind_source": "VARCHAR(16)",
-    "os_version": "VARCHAR(64)",
-    "fw_build_id": "VARCHAR(64)",
+    "os_version": "VARCHAR(256)",
+    "fw_build_id": "VARCHAR(128)",
     "fw_built_at": "VARCHAR(32)",
     "probe_confidence": "INTEGER NOT NULL DEFAULT 0",
     "probe_evidence": "TEXT",
+    # v1.2.11 固件品类身份
+    "os_sdk": "VARCHAR(16)",
+    "product_brand": "VARCHAR(64)",
+    "product_name": "VARCHAR(128)",
+    "product_device": "VARCHAR(128)",
+    "product_model": "VARCHAR(128)",
+    "board_platform": "VARCHAR(64)",
+    "board_id": "VARCHAR(64)",
+    "build_config": "TEXT",
+    "fw_family_key": "VARCHAR(40)",
+    "fw_family_label": "VARCHAR(128)",
+    "fw_build_key": "VARCHAR(40)",
 }
 
 # credential 表新增列（v0.11）-> DDL 片段
@@ -149,6 +165,13 @@ _PRODUCT_TYPE_OS_KIND_COLUMNS = {
     "os_kind": "VARCHAR(16) NOT NULL DEFAULT 'unknown'",
     "version_pattern": "VARCHAR(128)",
     "probe_profile": "TEXT",
+}
+
+# product_type 表新增列（v1.2.11 固件品类）-> DDL 片段
+_PRODUCT_TYPE_FW_FAMILY_COLUMNS = {
+    "fw_family_key": "VARCHAR(40)",
+    "fw_family_label": "VARCHAR(128)",
+    "build_config": "TEXT",
 }
 
 # wl_port_binding 表新增列（v0.32 TCP COM 资源接入）-> DDL 片段（inspect 判列后 ADD，幂等）
@@ -239,6 +262,7 @@ def migrate(session: Session) -> None:
     _ensure_screenshot_table(session)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_BUILD_COLUMNS)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_OS_KIND_COLUMNS)
+    _ensure_columns(session, "product_type", _PRODUCT_TYPE_FW_FAMILY_COLUMNS)
     _rebuild_build_server_for_principal(session)
     _ensure_device_position_index(session)
     _ensure_columns(session, "wl_port_binding", _WL_PORT_COLUMNS)

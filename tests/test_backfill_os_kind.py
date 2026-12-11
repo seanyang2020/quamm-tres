@@ -100,3 +100,57 @@ def test_backfill_skips_probe_source(db):
         assert d.os_kind_source == "probe"
     finally:
         s.close()
+
+
+def test_firmware_identity_backfill_dry_run_apply_and_manual(db):
+    """1.2.11：identity 回填 dry-run 不写库、apply 计数正确、manual 不被覆盖 os_kind。"""
+    import json
+
+    from scripts.backfill_firmware_identity import run_backfill as run_fw
+
+    s = db.session()
+    try:
+        _ensure_pt(s, "framex")
+        _ensure_pt(s, "nxf7e")
+        eng = json.dumps(
+            {
+                "build_info": {
+                    "project": "framex",
+                    "platform": "qm10xd",
+                    "gz_filename": "project_framex_defconfig",
+                    "config_sha256": "49dd3bc055cbea188cbecd06cff9017d2ee904eb22536089f3637f373e6830ec",
+                    "project_git": "a649d61",
+                    "built_at": "2026-12-11T06:24:17Z",
+                    "host": "web01",
+                }
+            },
+            ensure_ascii=False,
+        )
+        _add_device(s, "dev-fx-1", "framex", eng_config=eng, project_name="framex")
+        _add_device(
+            s, "dev-manual-fx", "framex",
+            eng_config=eng, project_name="framex",
+            os_kind="nuttx", os_kind_source="manual", probe_confidence=100,
+        )
+        _add_device(s, "dev-nx-1", "nxf7e", project_name="nxf7e")
+
+        plan = run_fw(s, apply=False)
+        assert s.get(Device, "dev-fx-1").fw_family_key is None
+        assert plan["would_write"] >= 1
+
+        plan2 = run_fw(s, apply=True)
+        s.expire_all()
+        fx = s.get(Device, "dev-fx-1")
+        assert fx.fw_family_key
+        assert fx.fw_family_label and "framex" in fx.fw_family_label
+        assert fx.os_kind == "linux_xos"
+
+        man = s.get(Device, "dev-manual-fx")
+        assert man.os_kind == "nuttx"
+        assert man.os_kind_source == "manual"
+        # family 仍可补
+        assert man.fw_family_key
+
+        assert plan2.get("family_counts_after")
+    finally:
+        s.close()

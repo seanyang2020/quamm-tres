@@ -93,6 +93,11 @@ class ProductType(Base):
     version_pattern: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # JSON：按 family 的探测命令序列（可空，P1 串口分流再用）
     probe_profile: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # v1.2.11：固件品类（机型级默认 / 展示）
+    fw_family_key: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    fw_family_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # JSON：编译侧配置摘要（defconfig_short / sha 等）
+    build_config: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime())
 
 
@@ -142,9 +147,23 @@ class Device(Base):
     os_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # probe | product_type | manual
     os_kind_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    # 原始版本串（不加工，保真）
-    os_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    fw_build_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 原始版本串（不加工，保真）；1.2.11 放宽长度以容纳长 DB_/display.id
+    os_version: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # Android API level（ro.build.version.sdk）
+    os_sdk: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # v1.2.11：运行时 product / board 身份
+    product_brand: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    product_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    product_device: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    product_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    board_platform: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    board_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # JSON：编译侧配置摘要或 android build.type 等
+    build_config: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fw_family_key: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    fw_family_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fw_build_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fw_build_key: Mapped[str | None] = mapped_column(String(40), nullable=True)
     fw_built_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
     probe_confidence: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False

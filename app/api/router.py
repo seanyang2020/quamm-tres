@@ -566,7 +566,7 @@ def web_device_probe_os(
     identity: web_auth.WebIdentity = Depends(web_auth.require_login),
     session: Session = Depends(get_session),
 ):
-    """v1.2.10：识别设备固件类型（os_kind），回写 os_* 字段并返回 evidence。"""
+    """v1.2.11：识别固件类型 + 品类身份，回写并返回 identity / evidence / binding。"""
     try:
         return catalog.device_probe_os(
             session, device_id=device_id,
@@ -574,6 +574,16 @@ def web_device_probe_os(
         )
     except catalog.DomainError as e:
         raise _domain_http(e)
+
+
+@router.get("/firmware/families")
+def web_firmware_families(
+    identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+    session: Session = Depends(get_session),
+):
+    """v1.2.11：按 fw_family 聚合（label / os_kind / 台数 / 版本直方图 / verdict）。"""
+    _ = identity
+    return catalog.list_firmware_families(session)
 
 
 @router.post("/devices/probe-batch")

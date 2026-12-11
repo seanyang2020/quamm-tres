@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.11 — 固件品类分区（按 build-info 身份）
+
+- **数据模型**：`product_type` 增 `fw_family_key` / `fw_family_label` / `build_config`；`device` 增 `os_sdk` / `product_*` / `board_*` / `build_config` / `fw_family_*` / `fw_build_key`；老库 `migrate()` 自动补列。
+- **身份键（实机校准 5.3）**：linux `sha1(linux|project|platform|defconfig_short|sha16)`；android `sha1(android|brand|device|platform|build.type)`。展示铁律 `[family_label] 版本`。
+- **探测** `os_probe`：`/proc/version`（不用 uname）；XOS marker=`DB_` 前缀或 build-info `project=`；版本顺序 system→etc→build-info→TRES DB；新增 `read_build_info` / `resolve_identity` / `verify_binding`。
+- **聚合** `firmware_family.group_families` + `flag_shared_version`（同版本跨 family 黄标）。
+- **API** `GET /api/firmware/families`；`POST .../probe-os` 返回 identity + binding。
+- **回填** `scripts/backfill_firmware_identity.py`（优先 fingerprinted config；默认 dry-run；不覆盖 probe/manual 的 os_kind）。
+- **UI**：固件列 `[family] 版本` + 两级筛选 + 详情「固件身份」；未动 1.2.8/1.2.9 侧栏与 chips。
+
+### 测试
+`tests/test_fw_identity.py`；扩展 `tests/test_backfill_os_kind.py` / `tests/test_os_probe.py`。
+
 ## 1.2.10 — 固件类型（os_kind）识别体系 P0
 
 - **数据模型**：`product_type` 增 `os_kind` / `version_pattern` / `probe_profile`；`device` 增 `os_kind` / `os_kind_source` / `os_version` / `fw_build_id` / `fw_built_at` / `probe_confidence` / `probe_evidence`；老库启动 `migrate()` 自动补列。`firmware_version` 语义改为「归一化版本」。
