@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.10 — 固件类型（os_kind）识别体系 P0
+
+- **数据模型**：`product_type` 增 `os_kind` / `version_pattern` / `probe_profile`；`device` 增 `os_kind` / `os_kind_source` / `os_version` / `fw_build_id` / `fw_built_at` / `probe_confidence` / `probe_evidence`；老库启动 `migrate()` 自动补列。`firmware_version` 语义改为「归一化版本」。
+- **识别链** `app/domain/os_probe.py`：可注入 shell；按 Android → linux_xos → linux → NuttX → RT-Thread 判定并写 evidence；linux_xos 版本抽取复用 `device_db_version()`（行为不变）。
+- **回填** `scripts/backfill_os_kind.py`：按机型写 `product_type`/`device`（`os_kind_source=product_type`，confidence=50）；不覆盖 `manual`/`probe`；默认 dry-run。
+- **API** `POST /api/devices/{id}/probe-os`：探测并回写，返回 evidence。
+- **UI**：设备列表「固件」列 + `os_kind` 筛选；详情「识别依据」折叠区（confidence + evidence）。
+
+### 测试
+`tests/test_os_probe.py`；`tests/test_backfill_os_kind.py`。
+
 ## 1.2.9 — 机型 chips 首行可见 7 个
 
 - `CHIP_VISIBLE_MAX` 5 -> 7（含「全部」共 7 个，其余进「更多类型」下拉）。

@@ -112,6 +112,8 @@ METADATA_FIELDS = (
 )
 # v0.23：芯片/浮点能力（不纳入「完整度」判定，允许信息不全，不阻塞注册）。
 CHIP_FIELDS = ("chip_model", "float_abi", "has_fpu")
+# v1.2.10：固件类型（机型级默认）
+OS_KIND_FIELDS = ("os_kind", "version_pattern", "probe_profile")
 _VALID_FLASH_METHODS = ("db", "image", "unsupported")
 
 
@@ -371,6 +373,8 @@ def list_products(session: Session, keyword: str | None = None, only_available: 
             row[f] = getattr(p, f, None)
         for f in CHIP_FIELDS:
             row[f] = getattr(p, f, None)
+        for f in OS_KIND_FIELDS:
+            row[f] = getattr(p, f, None)
         # 派生展示：feature_filter 解析为 list，flash_method 缺省 db
         row["flash_method"] = normalize_flash_method(getattr(p, "flash_method", None))
         try:
@@ -396,6 +400,17 @@ def _eng_config_dict(d: Device) -> dict | None:
         return _json.loads(raw)
     except (ValueError, TypeError):
         return None
+
+
+def _parse_probe_evidence(raw: str | None):
+    """device.probe_evidence（JSON 数组文本）→ list；空/坏数据返回 None。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, list) else None
 
 
 def _batch_active_leases(session: Session) -> dict[str, dict]:
@@ -544,6 +559,8 @@ def _public_device(
                 "register_channel": d.register_channel,
                 "register_agent": d.register_agent,
                 "android_version": d.android_version,
+                "build_fingerprint": d.build_fingerprint,
+                "firmware_version": d.firmware_version,
                 "board_dt": d.board_dt,
                 "storage_type": d.storage_type,
                 "has_wifi": d.has_wifi,
@@ -555,8 +572,20 @@ def _public_device(
                 "ip": d.ip,
                 "adb_port": d.adb_port,
                 "eng_config": _eng_config_dict(d),
+                # v1.2.10 固件类型识别
+                "os_kind": d.os_kind,
+                "os_kind_source": d.os_kind_source,
+                "os_version": d.os_version,
+                "fw_build_id": d.fw_build_id,
+                "fw_built_at": d.fw_built_at,
+                "probe_confidence": int(d.probe_confidence or 0),
+                "probe_evidence": _parse_probe_evidence(d.probe_evidence),
             }
         )
+    # 列表视图也需要固件列（agent 脱敏视图给精简字段）
+    data["os_kind"] = d.os_kind
+    data["os_version"] = d.os_version
+    data["firmware_version"] = d.firmware_version
     return data
 
 
@@ -783,6 +812,51 @@ def device_probe_registered(
         "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
         "last_probe_error": d.last_probe_error,
         "knock": knock_detail,
+    }
+
+
+def device_probe_os(
+    session: Session, device_id: str, *, actor_email: str, is_admin: bool = False,
+) -> dict:
+    """识别设备固件类型（os_kind）并回写；权限与手动探测一致（已登录即可）。"""
+    _ = is_admin
+    d = session.get(Device, device_id)
+    if d is None:
+        raise DomainError("NOT_FOUND", f"device {device_id} not found")
+    if d.status == DeviceStatus.RETIRED:
+        raise DomainError("FORBIDDEN", f"设备 {device_id} 已注销，无法探测")
+    if not d.ip:
+        raise DomainError("NO_IP", f"设备 {device_id} 没有登记 IP，无法探测固件类型")
+
+    from app.domain.os_probe import apply_probe_to_device, probe_device_os
+
+    pt = session.get(ProductType, d.model_class) if d.model_class else None
+    result = probe_device_os(d.ip, d.adb_port or 5555, product_type=pt)
+    apply_probe_to_device(d, result)
+    audit.record(
+        session,
+        actor=actor_email,
+        action="device_probe_os",
+        device_id=d.device_id,
+        detail={
+            "os_kind": result.get("os_kind"),
+            "confidence": result.get("confidence"),
+            "source": result.get("source"),
+        },
+    )
+    session.commit()
+    return {
+        "device_id": d.device_id,
+        "os_kind": result.get("os_kind"),
+        "confidence": result.get("confidence"),
+        "evidence": result.get("evidence") or [],
+        "os_version": result.get("os_version"),
+        "fw_build_id": result.get("fw_build_id"),
+        "fw_built_at": result.get("fw_built_at"),
+        "firmware_version": result.get("firmware_version"),
+        "source": result.get("source"),
+        "android_version": result.get("android_version"),
+        "os_kind_source": "probe",
     }
 
 

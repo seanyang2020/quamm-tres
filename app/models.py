@@ -84,6 +84,15 @@ class ProductType(Base):
     build_server_id: Mapped[str | None] = mapped_column(
         String(32), ForeignKey("build_server.server_id"), nullable=True
     )
+    # v1.2.10：固件类型识别（机型级默认）
+    # os_kind: linux_xos | android | nuttx | rtthread | linux | unknown
+    os_kind: Mapped[str] = mapped_column(
+        String(16), default="unknown", server_default="unknown", nullable=False
+    )
+    # 该 family 的版本正则（抽取数字段做可比版本）；空则用内置默认
+    version_pattern: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # JSON：按 family 的探测命令序列（可空，P1 串口分流再用）
+    probe_profile: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime())
 
 
@@ -127,8 +136,21 @@ class Device(Base):
     adb_port: Mapped[int] = mapped_column(Integer, default=5555, nullable=False)
     android_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     build_fingerprint: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    # v0.14：设备当前固件版本（semver 风格，探测/刷机成功后回填）
+    # v0.14 / v1.2.10：归一化版本（由 version_pattern 从 os_version 抽取），不再当原始串用
     firmware_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # v1.2.10：固件类型识别（设备级实测；优先于机型默认）
+    os_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # probe | product_type | manual
+    os_kind_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 原始版本串（不加工，保真）
+    os_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fw_build_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fw_built_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    probe_confidence: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    # JSON 数组：每条判定依据 {rule, cmd, snippet, hit}
+    probe_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 真实 XOS 设备指纹 / 工程配置名 / 数据来源（mock=模拟 HTTP，real=真实 adb）
     project_name: Mapped[str | None] = mapped_column(String(128), nullable=True)

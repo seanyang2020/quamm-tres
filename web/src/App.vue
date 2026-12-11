@@ -120,6 +120,7 @@ const dashboard = ref(null)
 const devices = ref([])
 // v0.17：设备按机型分组 + 关键字搜索 / 机型筛选
 const deviceSearch = ref('')
+const detailOsKindFilter = ref('all')  // 1.2.10：固件类型筛选
 const ALL_DEVICES = '__all__'       // 概况「全部设备」明细的特殊标识，不是真实机型
 const UNCLASSIFIED = '__unclassified__'  // model_class 为空的非 retired 设备伪分组
 const UNCLASSIFIED_LABEL = '未分类'
@@ -228,11 +229,18 @@ const detailFilteredDevices = computed(() => {
   } else if (statsFilter.value === 'online') {
     list = list.filter((d) => d.status === 'available' || d.status === 'occupied')
   }
+  if (detailOsKindFilter.value && detailOsKindFilter.value !== 'all') {
+    const want = detailOsKindFilter.value
+    list = list.filter((d) => {
+      const k = (d.os_kind || 'unknown').trim() || 'unknown'
+      return k === want
+    })
+  }
   const kw = deviceSearch.value.trim().toLowerCase()
   if (kw) {
     list = list.filter((d) =>
       [d.device_id, d.display_name, d.project_name, d.position_code, d.owner, d.adb_address,
-       d.status, d.health_level, d.mac, d.register_agent]
+       d.status, d.health_level, d.mac, d.register_agent, d.os_kind, d.os_version, d.firmware_version]
         .filter((v) => v !== null && v !== undefined).join(' ').toLowerCase().includes(kw))
   }
   const order = deviceProbeSort.value
@@ -271,8 +279,8 @@ const prefillType = computed(() => {
 const detailRangeStart = computed(() => detailFilteredDevices.value.length === 0 ? 0 : (detailPage.value - 1) * detailPageSize.value + 1)
 const detailRangeEnd = computed(() => Math.min(detailPage.value * detailPageSize.value, detailFilteredDevices.value.length))
 
-// 切换品类 / 状态 / 搜索时回到第 1 页
-watch([selectedDeviceType, detailStatusTab, deviceSearch], () => { detailPage.value = 1 })
+// 切换品类 / 状态 / 搜索 / 固件类型时回到第 1 页
+watch([selectedDeviceType, detailStatusTab, deviceSearch, detailOsKindFilter], () => { detailPage.value = 1 })
 // 每页条数变化时保留筛选，仅把页码收敛到有效范围
 watch([detailPageSize, () => detailFilteredDevices.value.length], () => {
   const maxPage = Math.max(1, Math.ceil(detailFilteredDevices.value.length / detailPageSize.value))
@@ -297,12 +305,61 @@ function showAllInDetail() {
   detailStatusTab.value = 'all'
   statsFilter.value = selectedDeviceType.value === ALL_DEVICES ? 'all' : null
   deviceSearch.value = ''
+  detailOsKindFilter.value = 'all'
   detailPage.value = 1
 }
+
+function osKindTagType(kind) {
+  const k = (kind || 'unknown').trim() || 'unknown'
+  if (k === 'linux_xos') return 'primary'
+  if (k === 'android') return 'success'
+  if (k === 'nuttx') return 'warning'
+  if (k === 'rtthread') return 'info'
+  if (k === 'linux') return ''
+  return 'info'
+}
+
+function osKindLabel(kind) {
+  const k = (kind || '').trim()
+  if (k === 'linux_xos') return 'XOS'
+  if (k === 'android') return 'Android'
+  if (k === 'nuttx') return 'NuttX'
+  if (k === 'rtthread') return 'RT'
+  if (k === 'linux') return 'Linux(非XOS)'
+  return '待识别'
+}
+
+function firmwareCellText(row) {
+  const kind = (row && row.os_kind) || ''
+  const label = osKindLabel(kind)
+  if (!kind || kind === 'unknown') return `[${label}]`
+  const ver = (row.os_version || row.firmware_version || row.android_version || '').trim()
+  return ver ? `[${label}] ${ver}` : `[${label}]`
+}
+
+async function probeOsOne(row) {
+  if (!row || !row.device_id) return
+  const id = row.device_id
+  probeOsBusy.value = id
+  try {
+    const r = await api(`/api/devices/${encodeURIComponent(id)}/probe-os`, { method: 'POST' })
+    ElMessage.success(`固件识别：${osKindLabel(r.os_kind)}（置信度 ${r.confidence ?? 0}）`)
+    await loadDevices()
+    if (devicePage.value && devicePage.value.device_id === id) {
+      await refreshDevicePage()
+    }
+  } catch (e) {
+    ElMessage.error(e.message || String(e))
+  } finally {
+    probeOsBusy.value = ''
+  }
+}
+
 function openDeviceDetail(type, status = 'all') {
   selectedDeviceType.value = type
   detailStatusTab.value = status
   deviceSearch.value = ''
+  detailOsKindFilter.value = 'all'
   detailPage.value = 1
   if (type === ALL_DEVICES) {
     statsFilter.value = status === 'all' ? 'all' : status
@@ -1401,6 +1458,7 @@ async function retakeScreenshot() {
 // 截图历史（设备表入口）
 // v0.28：手动探测（单体 / 批量待检·离线）
 const probeBusy = ref('')
+const probeOsBusy = ref('')
 const probeBatchBusy = ref('')
 async function probeOne(row) {
   if (probeBusy.value) return
@@ -1490,6 +1548,7 @@ function goDevices() {
   active.value = 'devices'
   selectedDeviceType.value = null
   deviceSearch.value = ''
+  detailOsKindFilter.value = 'all'
   detailStatusTab.value = 'all'
   detailPage.value = 1
   statsFilter.value = null
@@ -7251,6 +7310,15 @@ const legendRole = [
                 :disabled="!detailCounts.pending" @click="probeBatch('pending')">探测待检({{ detailCounts.pending }})</el-button>
               <el-button v-if="me.role === 'admin'" size="small" :loading="probeBatchBusy === 'offline'"
                 :disabled="!detailCounts.offline" @click="probeBatch('offline')">探测离线({{ detailCounts.offline }})</el-button>
+              <el-select v-model="detailOsKindFilter" size="small" style="width: 140px" placeholder="固件类型">
+                <el-option label="全部固件" value="all" />
+                <el-option label="XOS" value="linux_xos" />
+                <el-option label="Android" value="android" />
+                <el-option label="NuttX" value="nuttx" />
+                <el-option label="RT-Thread" value="rtthread" />
+                <el-option label="Linux(非XOS)" value="linux" />
+                <el-option label="待识别" value="unknown" />
+              </el-select>
               <el-input v-model="deviceSearch" placeholder="搜索 ID / 名称 / 位置 / 责任人 / ADB" clearable class="device-search" />
               <span v-if="deviceSearch.trim()" class="search-match">匹配 {{ detailFilteredDevices.length }} 台</span>
             </div>
@@ -7261,6 +7329,8 @@ const legendRole = [
               <template #default="{ row }">
                 <el-button v-if="canProbeDevice()" link type="primary" size="small"
                   :loading="probeBusy === row.device_id" @click="probeOne(row)">探测</el-button>
+                <el-button v-if="canProbeDevice()" link type="primary" size="small"
+                  :loading="probeOsBusy === row.device_id" @click="probeOsOne(row)">固件</el-button>
                 <el-button v-if="canEditDevice(row)" link type="primary" size="small" @click="openDeviceEdit(row)">编辑</el-button>
                 <el-tooltip
                   :disabled="!!row.serial_openable"
@@ -7313,6 +7383,16 @@ const legendRole = [
                   <el-tag size="small" type="info" effect="plain">老固件</el-tag>
                 </el-tooltip>
                 <span v-else style="color: #c0c4cc">-</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="固件" width="160" show-overflow-tooltip>
+              <template #default="{ row }">
+                <el-tag
+                  size="small"
+                  :type="osKindTagType(row.os_kind)"
+                  :effect="(!row.os_kind || row.os_kind === 'unknown') ? 'plain' : 'light'"
+                  :style="(!row.os_kind || row.os_kind === 'unknown') ? 'color:#909399;border-color:#dcdfe6' : ''"
+                >{{ firmwareCellText(row) }}</el-tag>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="110">
@@ -7527,6 +7607,8 @@ const legendRole = [
           <div v-if="devicePage" class="dev-head-actions">
             <el-button v-if="canProbeDevice()" size="small" type="primary"
               :loading="probeBusy === devicePage.device_id" @click="probeOne(devicePage)">探测</el-button>
+            <el-button v-if="canProbeDevice()" size="small"
+              :loading="probeOsBusy === devicePage.device_id" @click="probeOsOne(devicePage)">识别固件</el-button>
             <el-button v-if="me.role === 'admin'" size="small"
               :loading="screenshotBusy === devicePage.device_id" @click="takeScreenshot(devicePage)">截图</el-button>
             <el-button v-if="me.role === 'admin'" size="small"
@@ -7594,7 +7676,48 @@ const legendRole = [
                   </el-tooltip>
                   <span v-else style="color:#c0c4cc">—</span>
                 </el-descriptions-item>
+                <el-descriptions-item label="固件类型">
+                  <el-tag
+                    size="small"
+                    :type="osKindTagType(devicePage.os_kind)"
+                    :effect="(!devicePage.os_kind || devicePage.os_kind === 'unknown') ? 'plain' : 'light'"
+                  >{{ firmwareCellText(devicePage) }}</el-tag>
+                  <span v-if="devicePage.os_kind_source" class="comres-muted" style="margin-left:8px;font-size:12px">
+                    来源 {{ devicePage.os_kind_source }}
+                  </span>
+                </el-descriptions-item>
+                <el-descriptions-item label="原始版本">{{ devicePage.os_version || '—' }}</el-descriptions-item>
+                <el-descriptions-item label="归一化版本">{{ devicePage.firmware_version || '—' }}</el-descriptions-item>
               </el-descriptions>
+              <el-collapse style="margin-top:12px">
+                <el-collapse-item name="probe-evidence">
+                  <template #title>
+                    <span>识别依据</span>
+                    <span class="comres-muted" style="margin-left:8px;font-size:12px">
+                      置信度 {{ devicePage.probe_confidence ?? 0 }}
+                    </span>
+                  </template>
+                  <div v-if="!(devicePage.probe_evidence || []).length" class="comres-muted" style="font-size:12px">暂无识别证据</div>
+                  <el-table
+                    v-else
+                    :data="devicePage.probe_evidence"
+                    size="small"
+                    border
+                    style="width:100%"
+                  >
+                    <el-table-column prop="rule" label="规则" width="160" show-overflow-tooltip />
+                    <el-table-column prop="cmd" label="命令" width="200" show-overflow-tooltip />
+                    <el-table-column prop="snippet" label="片段" min-width="180" show-overflow-tooltip />
+                    <el-table-column label="命中" width="70">
+                      <template #default="{ row }">
+                        <el-tag size="small" :type="row.hit ? 'success' : 'info'" :effect="row.hit ? 'light' : 'plain'">
+                          {{ row.hit ? '是' : '否' }}
+                        </el-tag>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-collapse-item>
+              </el-collapse>
             </el-card>
 
             <el-card shadow="never" class="dev-section" v-loading="deviceCapsLoading">

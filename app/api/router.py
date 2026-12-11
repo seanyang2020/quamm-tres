@@ -560,6 +560,22 @@ def web_device_probe_registered(
         raise _domain_http(e)
 
 
+@router.post("/devices/{device_id}/probe-os")
+def web_device_probe_os(
+    device_id: str,
+    identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+    session: Session = Depends(get_session),
+):
+    """v1.2.10：识别设备固件类型（os_kind），回写 os_* 字段并返回 evidence。"""
+    try:
+        return catalog.device_probe_os(
+            session, device_id=device_id,
+            actor_email=identity.email, is_admin=(identity.role == "admin"),
+        )
+    except catalog.DomainError as e:
+        raise _domain_http(e)
+
+
 @router.post("/devices/probe-batch")
 def web_device_probe_batch(
     payload: dict | None = Body(None),

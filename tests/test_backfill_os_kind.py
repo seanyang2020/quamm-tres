@@ -1,0 +1,102 @@
+"""1.2.10：os_kind 机型回填脚本（dry-run / apply / 不覆盖 manual）。"""
+from __future__ import annotations
+
+from app.models import Device, ProductType
+from app.utils import utcnow
+from scripts.backfill_os_kind import run_backfill
+
+
+def _ensure_pt(session, code: str) -> None:
+    if session.get(ProductType, code) is None:
+        session.add(
+            ProductType(
+                type_code=code,
+                display_name=code,
+                has_screen=False,
+                has_led=False,
+                serial_count=0,
+                adb_port=5555,
+                enabled=True,
+                created_at=utcnow(),
+            )
+        )
+        session.commit()
+
+
+def _add_device(session, device_id: str, model_class: str, **kwargs) -> Device:
+    d = Device(
+        device_id=device_id,
+        display_name=device_id,
+        model_class=model_class,
+        owner="tester@corp.com",
+        status="available",
+        health_level="L3",
+        created_at=utcnow(),
+        **kwargs,
+    )
+    session.add(d)
+    session.commit()
+    return d
+
+
+def test_backfill_dry_run_and_apply(db):
+    s = db.session()
+    try:
+        for code in ("framex", "安卓平板_Q312", "Android-phone", "liteIPC", "mystery_board"):
+            _ensure_pt(s, code)
+
+        _add_device(s, "dev-xos-1", "framex")
+        _add_device(s, "dev-and-1", "安卓平板_Q312")
+        _add_device(s, "dev-and-2", "Android-phone")
+        _add_device(s, "dev-xos-2", "liteIPC")
+        _add_device(
+            s, "dev-manual-1", "framex",
+            os_kind="nuttx", os_kind_source="manual", probe_confidence=100,
+        )
+
+        plan = run_backfill(s, apply=False)
+        # dry-run 不改库
+        assert s.get(Device, "dev-xos-1").os_kind is None
+        assert s.get(Device, "dev-manual-1").os_kind == "nuttx"
+        assert plan["skipped_manual"] == 1
+
+        plan2 = run_backfill(s, apply=True)
+        s.expire_all()
+
+        assert s.get(Device, "dev-xos-1").os_kind == "linux_xos"
+        assert s.get(Device, "dev-xos-1").os_kind_source == "product_type"
+        assert s.get(Device, "dev-xos-1").probe_confidence == 50
+        assert s.get(Device, "dev-and-1").os_kind == "android"
+        assert s.get(Device, "dev-and-2").os_kind == "android"
+        assert s.get(Device, "dev-xos-2").os_kind == "linux_xos"
+        # manual 不被覆盖
+        assert s.get(Device, "dev-manual-1").os_kind == "nuttx"
+        assert s.get(Device, "dev-manual-1").os_kind_source == "manual"
+
+        # 机型表已写
+        assert s.get(ProductType, "framex").os_kind == "linux_xos"
+        assert s.get(ProductType, "安卓平板_Q312").os_kind == "android"
+
+        counts = plan2.get("family_counts_after") or {}
+        assert counts.get("linux_xos", 0) == 2
+        assert counts.get("android", 0) == 2
+        assert counts.get("nuttx", 0) == 1
+    finally:
+        s.close()
+
+
+def test_backfill_skips_probe_source(db):
+    s = db.session()
+    try:
+        _ensure_pt(s, "framex")
+        _add_device(
+            s, "dev-probe-1", "framex",
+            os_kind="android", os_kind_source="probe", probe_confidence=95,
+        )
+        run_backfill(s, apply=True)
+        s.expire_all()
+        d = s.get(Device, "dev-probe-1")
+        assert d.os_kind == "android"
+        assert d.os_kind_source == "probe"
+    finally:
+        s.close()

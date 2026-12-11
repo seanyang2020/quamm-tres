@@ -31,6 +31,10 @@ ALTER）。此处仅做幂等兜底：inspect 判表，缺表则补建；老库�
 
 flash-unified：product_type 删 jenkins_url，补 flash_method / feature_filter
 （ALTER ADD + DROP COLUMN，幂等；旧库 jenkins_url 列存在才 DROP）。
+
+1.2.10 引入：固件类型识别。product_type 补 os_kind / version_pattern / probe_profile；
+device 补 os_kind / os_kind_source / os_version / fw_build_id / fw_built_at /
+probe_confidence / probe_evidence。只用 ALTER TABLE ADD COLUMN，不重建表。
 """
 from __future__ import annotations
 
@@ -60,6 +64,14 @@ _DEVICE_COLUMNS = {
     "locked_reason": "VARCHAR(128)",
     # v0.54.28 最近一次探测失败原因（成功清空）
     "last_probe_error": "VARCHAR(512)",
+    # v1.2.10 固件类型识别
+    "os_kind": "VARCHAR(16)",
+    "os_kind_source": "VARCHAR(16)",
+    "os_version": "VARCHAR(64)",
+    "fw_build_id": "VARCHAR(64)",
+    "fw_built_at": "VARCHAR(32)",
+    "probe_confidence": "INTEGER NOT NULL DEFAULT 0",
+    "probe_evidence": "TEXT",
 }
 
 # credential 表新增列（v0.11）-> DDL 片段
@@ -130,6 +142,13 @@ _FLASH_JOB_SOURCE_COLUMNS = {
 # product_type 表新增列（v0.25 编译服务器引用，可空）-> DDL 片段
 _PRODUCT_TYPE_BUILD_COLUMNS = {
     "build_server_id": "VARCHAR(32)",
+}
+
+# product_type 表新增列（v1.2.10 固件类型识别）-> DDL 片段
+_PRODUCT_TYPE_OS_KIND_COLUMNS = {
+    "os_kind": "VARCHAR(16) NOT NULL DEFAULT 'unknown'",
+    "version_pattern": "VARCHAR(128)",
+    "probe_profile": "TEXT",
 }
 
 # wl_port_binding 表新增列（v0.32 TCP COM 资源接入）-> DDL 片段（inspect 判列后 ADD，幂等）
@@ -219,6 +238,7 @@ def migrate(session: Session) -> None:
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_CHIP_COLUMNS)
     _ensure_screenshot_table(session)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_BUILD_COLUMNS)
+    _ensure_columns(session, "product_type", _PRODUCT_TYPE_OS_KIND_COLUMNS)
     _rebuild_build_server_for_principal(session)
     _ensure_device_position_index(session)
     _ensure_columns(session, "wl_port_binding", _WL_PORT_COLUMNS)
