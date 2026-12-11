@@ -828,7 +828,7 @@ def res_db_versions(source: str = "daily", project_path: str = "",
         resolved = db_source.resolve_db_project(None, source, project_path)
         db_source.select_db_project(
             resolved,
-            source=source if source not in db_source.SOURCES else None,
+            source=source if not db_source.is_source_alias(source) else None,
         )
         fv = db_source.find_versions(resolved["project_url"], version)
         fv["packages"] = db_source.list_packages(fv["version_url"])
@@ -954,7 +954,7 @@ def res_db_upgrade(device_id: str | None = None, ip: str | None = None, port: in
         db_source.select_db_project(
             resolved,
             device_label=type_code or device_id,
-            source=source if source not in db_source.SOURCES else None,
+            source=source if not db_source.is_source_alias(source) else None,
         )
         project_short = resolved["leaf"] or _project_leaf_name(resolved["project_url"])
         before = db_source.device_db_version(addr, adb_port, project_short or None)
@@ -966,7 +966,7 @@ def res_db_upgrade(device_id: str | None = None, ip: str | None = None, port: in
             # 不伪装成 versions 404 / NO_VERSION（201 nxf7e 反馈）。
             if (e.code in ("NO_VERSION", "VERSION_NOT_FOUND")
                     and resolved["origin"] == db_source.ORIGIN_SOURCE
-                    and source and source not in db_source.SOURCES):
+                    and source and not db_source.is_source_alias(source)):
                 raise DomainError(
                     "SOURCE_UNSUPPORTED",
                     f"该 source 升级未实现：source={source} 派生的工程目录 "

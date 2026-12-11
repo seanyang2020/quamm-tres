@@ -83,11 +83,13 @@ def _stub_upgrade(monkeypatch, db_project_name: str | None):
         # c. project_path 空 → 机型 db_project_name
         (BROKEN, "daily", "", BROKEN, "db_project_name"),
         # d. 无机型配置 → normalize_source(source, project_path)
-        (None, "daily", "XOS_SDK_Daily/10xv_lv",
-         "http://172.16.1.201/Daily/XOS/XOS_SDK_Daily/10xv_lv/", "source"),
+        (None, "daily", "XOS_SDK_Daily/10xv_lv", None, "source"),
     ],
 )
 def test_resolve_priority_matrix(product, source, path, expected_url, origin):
+    if expected_url is None:
+        # 期望值按当前生效配置派生，测试里不再写死内网地址
+        expected_url = db_source.get_sources()["daily"].rstrip("/") + "/XOS_SDK_Daily/10xv_lv/"
     resolved = db_source.resolve_db_project(product, source, path)
     assert resolved["project_url"] == expected_url
     assert resolved["origin"] == origin

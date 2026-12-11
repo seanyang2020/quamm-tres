@@ -39,7 +39,7 @@ def parse_pairs(values: list[str]) -> dict[str, str]:
     return out
 
 
-def suggest_candidates(url: str, timeout: int = db_source.DEFAULT_TIMEOUT) -> list[str]:
+def suggest_candidates(url: str, timeout: int | None = None) -> list[str]:
     """列表页启发式：找各级祖先目录下与失效 URL 末段同名的可达子目录。"""
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -89,8 +89,8 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true", help="真正写库（缺省 dry-run 只打印）")
     ap.add_argument("--map", action="append", default=[], metavar="TYPE_CODE=URL",
                     help="人工指定建议 URL，可重复；优先于启发式")
-    ap.add_argument("--timeout", type=int, default=db_source.DEFAULT_TIMEOUT,
-                    help=f"HTTP 探测超时秒数（默认 {db_source.DEFAULT_TIMEOUT}）")
+    ap.add_argument("--timeout", type=int, default=None,
+                    help="HTTP 探测超时秒数（默认取 RES_DB_HTTP_TIMEOUT_S）")
     args = ap.parse_args()
 
     overrides = parse_pairs(args.map)

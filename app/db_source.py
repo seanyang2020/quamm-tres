@@ -213,6 +213,17 @@ def get_sources() -> dict[str, str]:
     return dict(_cached_sources()["sources"])
 
 
+def is_source_alias(name: str | None) -> bool:
+    """是否为已配置的源别名（配置缺失/损坏时返回 False，不抛异常）。"""
+    raw = (name or "").strip()
+    if not raw:
+        return False
+    try:
+        return raw in get_sources()
+    except DomainError:
+        return False
+
+
 def get_sources_info() -> dict:
     """/api/health 用：只回别名/是否配置/base；配置损坏也不让 health 500。"""
     try:
@@ -516,7 +527,7 @@ def _source_project_url(norm: dict | None, src: str, path: str) -> str | None:
         return None
     if norm.get("project_url"):
         return norm["project_url"]
-    if not path and src and src not in SOURCES:
+    if not path and src and not is_source_alias(src):
         return norm.get("base_url")
     return None
 

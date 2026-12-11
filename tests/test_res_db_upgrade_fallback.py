@@ -125,7 +125,8 @@ def test_relative_project_path_with_source_overrides_db_project_name(monkeypatch
     result = server.res_db_upgrade(
         device_id="dev1", project_path="qm10xd_full", source="daily")
 
-    expected = "http://172.16.1.201/Daily/XOS/qm10xd_full/"
+    # 期望值按生效配置派生（测试不写死内网地址）
+    expected = db_source.get_sources()["daily"].rstrip("/") + "/qm10xd_full/"
     assert result.get("error") is None
     assert calls["find_versions"][0]["project_url"] == expected
     assert result["resolved_project_url"] == expected
