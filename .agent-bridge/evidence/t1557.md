@@ -44,19 +44,19 @@ task_id: t1557
 ## c. 版本/提交证据
 
 - `VERSION`：`1.2.5`
-- `git log -1 --oneline`：`36cdcaa docs(tres): 1.2.5 版本/CHANGELOG/压测脚本与发版前压测说明`
-- `git log --oneline -5`：
+- 功能/测试/文档提交（按序）：`150013b` → `99259ee` → `36cdcaa`；证据提交：`61845e0`
+- `git log --oneline -5`（证据提交落盘时）：
 
 ```
+61845e0 docs(bridge): t1557/tres-1.2.5 验收证据与进度落盘
 36cdcaa docs(tres): 1.2.5 版本/CHANGELOG/压测脚本与发版前压测说明
 99259ee test(tres): 1.2.5 回归用例 - 护栏/并发/apply 适配
 150013b feat(tres): 1.2.5 压测护栏 - 校验/批量写/线程池隔离/apply 收紧
 63c119d docs(bridge): tres-1.2.4 证据指向最终 HEAD
-9fc61af docs(bridge): tres-1.2.4 会话重建后复验证据
 ```
 
 - `git status --short`：干净（无未提交改动）
-- `git diff --stat HEAD~3`：`15 files changed, 1429 insertions(+), 102 deletions(-)`
+- `git diff --stat HEAD~4`：`20 files changed, 1662 insertions(+), 192 deletions(-)`（含 bridge 证据；纯代码/测试/文档为 HEAD~3 的 15 files / 1429 insertions / 102 deletions）
 - Gerrit change：无 / 不适用（本轮不 push、不部署）
 
 ## d. 验证/自测
