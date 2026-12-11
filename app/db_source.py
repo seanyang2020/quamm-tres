@@ -409,6 +409,8 @@ def _unreachable_error(resolved: dict, *, device_label: str | None,
         {
             "candidates": resolved["candidates"],
             "resolved_project_url": resolved.get("project_url"),
+            "fallback_from": None,
+            "fallback_to": None,
             "hint": "；".join(hints) or "请检查 DB 服务器可达性或改用可用的 project_path",
         },
     )

@@ -16,6 +16,8 @@ def _stub_upgrade_pipeline(monkeypatch, calls: list[str]):
     monkeypatch.setattr(server, "SessionLocal", lambda: _FakeSession())
     monkeypatch.setattr(server, "_resolve_addr", lambda *a, **k: ("10.0.0.9", 5555))
 
+    # 工程候选探测不打真实网络
+    monkeypatch.setattr(db_source, "url_ok", lambda *a, **k: True)
     monkeypatch.setattr(db_source, "device_db_version",
                         lambda *a, **k: {"ip": "10.0.0.9", "version": 1337})
     monkeypatch.setattr(db_source, "find_versions",

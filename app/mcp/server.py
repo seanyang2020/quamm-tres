@@ -786,6 +786,16 @@ def _call(fn, *args, **kwargs):
         return _err(e)
 
 
+def resolution_fields(resolved: dict) -> dict:
+    """DB 工程解析结果字段：versions / upgrade 响应口径一致。"""
+    return {
+        "resolved_project_url": resolved["project_url"],
+        "candidates": resolved["candidates"],
+        "fallback_from": resolved.get("fallback_from"),
+        "fallback_to": resolved.get("fallback_to"),
+    }
+
+
 def _resolve_addr(session, device_id: str | None, ip: str | None, port: int | None) -> tuple[str, int]:
     if device_id:
         dev = session.get(Device, device_id)
@@ -809,13 +819,20 @@ def res_db_probe(source: str = "daily", project_path: str | None = None) -> dict
 @mcp.tool()
 def res_db_versions(source: str = "daily", project_path: str = "",
                     version: int | None = None) -> dict:
-    """发现工程可用 DB 版本：指定版本优先，其次 latest/，再 HTML 解析，二分兜底；并列出包。"""
+    """发现工程可用 DB 版本：指定版本优先，其次 latest/，再 HTML 解析，二分兜底；并列出包。
+
+    工程 URL 与 res_db_upgrade 共用 db_source.resolve_db_project / select_db_project，
+    同一 (source, project_path) 解析出的 resolved_project_url 完全一致。
+    """
     def run():
-        norm = db_source.normalize_source(source, project_path)
-        if not norm["project_url"]:
-            raise DomainError("MISSING_PROJECT", "需提供 project_path")
-        fv = db_source.find_versions(norm["project_url"], version)
+        resolved = db_source.resolve_db_project(None, source, project_path)
+        db_source.select_db_project(
+            resolved,
+            source=source if source not in db_source.SOURCES else None,
+        )
+        fv = db_source.find_versions(resolved["project_url"], version)
         fv["packages"] = db_source.list_packages(fv["version_url"])
+        fv.update(resolution_fields(resolved))
         return fv
     return _call(run)
 
@@ -880,42 +897,29 @@ def _safe_prune_for_upgrade() -> dict:
 
 def _is_absolute_project_path(path: str) -> bool:
     """project_path 是否为显式绝对规格（http(s):// 或 UNC）。"""
-    raw = (path or "").strip()
-    if not raw:
-        return False
-    if raw.startswith("http://") or raw.startswith("https://"):
-        return True
-    if raw.startswith("\\\\") or raw.startswith("//"):
-        return True
-    return False
+    return db_source.is_absolute_project_spec(path)
 
 
 def _project_leaf_name(spec: str | None) -> str:
     """从工程规格取叶名（basename），供 label / device_db_version 短名过滤。"""
-    raw = (spec or "").strip().rstrip("/\\")
-    if not raw:
-        return ""
-    raw = raw.replace("\\", "/")
-    leaf = raw.rsplit("/", 1)[-1]
-    leaf = leaf.split("?", 1)[0].split("#", 1)[0]
-    return leaf.strip()
+    return db_source.project_leaf_name(spec)
 
 
-def _lookup_device_db_project_name(session, device_id: str | None) -> str | None:
-    """读设备所属机型的 db_project_name；无则 None。"""
+def _lookup_device_db_project(session, device_id: str | None) -> tuple[str | None, str | None]:
+    """读设备所属机型的 (db_project_name, type_code)；无则 (None, None)。"""
     if not device_id:
-        return None
+        return None, None
     from app.models import ProductType
 
     dev = session.get(Device, device_id)
     if not dev:
-        return None
+        return None, None
     pt = getattr(dev, "product_type", None)
     if pt is None and getattr(dev, "model_class", None):
         pt = session.get(ProductType, dev.model_class)
     raw = getattr(pt, "db_project_name", None) if pt is not None else None
     text = (raw or "").strip()
-    return text or None
+    return (text or None), (getattr(pt, "type_code", None) if pt is not None else None)
 
 
 @mcp.tool()
@@ -928,46 +932,48 @@ def res_db_upgrade(device_id: str | None = None, ip: str | None = None, port: in
     需有效凭据；同步执行（数分钟），默认保留 data（-f -a -e data）。可指定 device_id 或 ip。
     v0.28.3：升级结束（无论成败）立即删掉本次下载的包与解压目录，不留在 var/db_source。
 
-    工程解析优先级：
-    1) project_path 为绝对 http(s)/UNC → normalize_project_spec（显式覆盖）
-    2) 有 device_id 且机型有 db_project_name，且 project_path 空或相对
-       → normalize_project_spec(db_project_name)
-    3) 否则 normalize_source(source, project_path)；无 project_url → MISSING_PROJECT
+    工程解析优先级（与 res_db_versions 共用 db_source.resolve_db_project）：
+    1) project_path 为绝对 http(s)/UNC → 显式覆盖；
+    2) source 可识别且 project_path 非空 → normalize_source(source, project_path)；
+    3) 有机型 db_project_name → normalize_project_spec(db_project_name)；
+    4) 否则 normalize_source(source, project_path)；无 project_url → MISSING_PROJECT。
+    主候选不可达时自动切到「机型配置 / 调用方 source」派生的另一个可达候选。
 
-    URL 定位用 project_url；label 与 device_db_version 的 project 只用叶名。
+    URL 定位用解析出的 project_url；label 与 device_db_version 的 project 只用叶名。
     """
     try:
         require_auth()
         session = SessionLocal()
         try:
             addr, adb_port = _resolve_addr(session, device_id, ip, port)
-            db_project_name = _lookup_device_db_project_name(session, device_id)
+            db_project_name, type_code = _lookup_device_db_project(session, device_id)
         finally:
             session.close()
 
-        path = (project_path or "").strip()
-        if _is_absolute_project_path(path):
-            norm = db_source.normalize_project_spec(path)
-            leaf_src = path
-        elif device_id and db_project_name and (
-            not path or not _is_absolute_project_path(path)
-        ):
-            # 空或相对：回退机型 db_project_name（显式绝对 URL 已在上一分支处理）
-            norm = db_source.normalize_project_spec(db_project_name)
-            leaf_src = db_project_name
-        else:
-            norm = db_source.normalize_source(source, path)
-            leaf_src = path
-
-        if not norm.get("project_url"):
-            raise DomainError("MISSING_PROJECT", "需提供 project_path")
-
-        project_short = _project_leaf_name(leaf_src) or _project_leaf_name(
-            norm.get("project_url")
+        resolved = db_source.resolve_db_project(db_project_name, source, project_path)
+        db_source.select_db_project(
+            resolved,
+            device_label=type_code or device_id,
+            source=source if source not in db_source.SOURCES else None,
         )
+        project_short = resolved["leaf"] or _project_leaf_name(resolved["project_url"])
         before = db_source.device_db_version(addr, adb_port, project_short or None)
         cleaned = _safe_prune_for_upgrade()
-        fv = db_source.find_versions(norm["project_url"], version)
+        try:
+            fv = db_source.find_versions(resolved["project_url"], version)
+        except DomainError as e:
+            # 用户显式 source 派生出的工程目录找不到版本：如实报 source 未实现，
+            # 不伪装成 versions 404 / NO_VERSION（201 nxf7e 反馈）。
+            if (e.code in ("NO_VERSION", "VERSION_NOT_FOUND")
+                    and resolved["origin"] == db_source.ORIGIN_SOURCE
+                    and source and source not in db_source.SOURCES):
+                raise DomainError(
+                    "SOURCE_UNSUPPORTED",
+                    f"该 source 升级未实现：source={source} 派生的工程目录 "
+                    f"{resolved['project_url']} 下未发现可升级版本（请传工程目录或 project_path）",
+                    resolution_fields(resolved),
+                ) from e
+            raise
         pkg = db_source.list_packages(fv["version_url"])[0]
         label = f"{project_short}_{fv['selected']}" if project_short else str(fv["selected"])
         dl = db_source.download_package(pkg["url"], label)
@@ -976,7 +982,8 @@ def res_db_upgrade(device_id: str | None = None, ip: str | None = None, port: in
             up = db_source.upgrade(addr, ex["script_ini"], update_args)
             after = db_source.device_db_version(addr, adb_port, project_short or None)
             return {"before": before, "target_version": fv["selected"], "package": dl["name"],
-                    "upgrade": up, "after": after, "cache_pruned": cleaned}
+                    "upgrade": up, "after": after, "cache_pruned": cleaned,
+                    **resolution_fields(resolved)}
         finally:
             # 刷完即清：包与解压目录都只服务一次升级，留着纯占空间
             discarded = db_source.discard_work(dl.get("package"), ex.get("extract_dir"))
