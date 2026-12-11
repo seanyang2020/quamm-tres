@@ -52,10 +52,11 @@ task_id: t1561
 
 - `VERSION`：`1.2.5`（本轮未修改）
 - `git log -1 --oneline`：
-  `be16bc3 feat(tres): 1.2.5 DB 源配置化 - env/TOML/旧变量分层+缓存+DB_ROOT_NOT_CONFIGURED+硬编码守卫`
-- `git log --oneline -8`（证据落盘时）：
+  `078c6b1 docs(bridge): t1561 1.2.5 第三批验收证据与进度落盘`
+- `git log --oneline -8`（证据修正时；最终 HEAD 为后续「证据修正」提交）：
 
 ```
+078c6b1 docs(bridge): t1561 1.2.5 第三批验收证据与进度落盘
 be16bc3 feat(tres): 1.2.5 DB 源配置化
 d1625f5 fix(tres): 1.2.5 版本号显示健壮化
 81da918 docs(bridge): t1557 证据修正为最终 HEAD 引用
@@ -63,14 +64,18 @@ d1625f5 fix(tres): 1.2.5 版本号显示健壮化
 36cdcaa docs(tres): 1.2.5 版本/CHANGELOG/压测脚本与发版前压测说明
 99259ee test(tres): 1.2.5 回归用例
 150013b feat(tres): 1.2.5 压测护栏
-63c119d docs(bridge): tres-1.2.4 证据指向最终 HEAD
 ```
 
 - `git status --short`：干净（无输出）
-- `git diff --stat main...HEAD`：
+- `git diff --stat main...HEAD`（代码/测试/证据全量）：
 
 ```
-17 files changed, 710 insertions(+), 74 deletions(-)
+22 files changed, 1112 insertions(+), 208 deletions(-)
+ .AGENT_BRIDGE_EVIDENCE.md | 143 ++++++++++++-----
+ .AGENT_BRIDGE_PROGRESS.md | 58 ++++---
+ .agent-bridge/evidence/t1561.md | 134 ++++++++++++++++
+ AGENT_BRIDGE_EVIDENCE.md | 143 ++++++++++++-----
+ AGENT_BRIDGE_PROGRESS.md | 58 ++++---
  app/_version.py | 1 +
  app/api/router.py | 4 +-
  app/config.py | 14 +-
@@ -89,6 +94,8 @@ d1625f5 fix(tres): 1.2.5 版本号显示健壮化
  tests/test_version_contract.py | 60 +++++++
  web/src/App.vue | 23 ++-
 ```
+
+- 纯代码/测试/脚本（不含桥接证据）：`git diff --stat main...be16bc3` → `17 files changed, 710 insertions(+), 74 deletions(-)`
 
 - Gerrit change：无 / 不适用（本轮不 push）
 
