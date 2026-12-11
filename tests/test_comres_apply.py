@@ -34,6 +34,12 @@ def admin_cookie(db):
 
 
 def test_auto_approve_returns_token_and_idempotent(client, db):
+    s = db.session()
+    try:
+        comres_apply.set_auto_approve(s, True)
+    finally:
+        s.close()
+
     body = {
         "client_id": "11111111-2222-3333-4444-555555555555",
         "display_name": "desk-A",
@@ -65,7 +71,8 @@ def test_auto_approve_returns_token_and_idempotent(client, db):
     try:
         row = s.query(WireLogClientApply).filter_by(client_id=body["client_id"]).one()
         assert row.token_cipher
-        assert "rr_" not in (row.token_cipher or "")  # 密文非明文
+        assert (row.token_cipher or "") != token1  # 密文非明文
+        assert token1 not in (row.token_cipher or "")
         assert row.request_count >= 2
     finally:
         s.close()
@@ -82,7 +89,7 @@ def test_manual_approve_then_poll_same_token(client, db, admin_cookie):
     r = client.post("/api/comres/apply", json={
         "client_id": cid, "display_name": "desk-B",
     })
-    assert r.status_code == 200
+    assert r.status_code == 202
     assert r.json()["status"] == "pending"
     rid = r.json()["request_id"]
 
@@ -114,6 +121,7 @@ def test_reject_then_apply_returns_rejected(client, db, admin_cookie):
 
     cid = "ffffffff-0000-1111-2222-333333333333"
     r = client.post("/api/comres/apply", json={"client_id": cid, "display_name": "x"})
+    assert r.status_code == 202
     rid = r.json()["request_id"]
 
     rr = client.post(
@@ -131,6 +139,11 @@ def test_reject_then_apply_returns_rejected(client, db, admin_cookie):
 
 
 def test_different_client_ids_independent_nodes(client, db):
+    s = db.session()
+    try:
+        comres_apply.set_auto_approve(s, True)
+    finally:
+        s.close()
     a = client.post("/api/comres/apply", json={
         "client_id": "c1-aaaa-bbbb-cccc-dddddddddddd", "display_name": "A",
     }).json()
@@ -142,6 +155,11 @@ def test_different_client_ids_independent_nodes(client, db):
 
 
 def test_revoke_retires_node_and_removes_pool(client, db, admin_cookie):
+    s = db.session()
+    try:
+        comres_apply.set_auto_approve(s, True)
+    finally:
+        s.close()
     body = {
         "client_id": "rev-aaaa-bbbb-cccc-dddddddddddd",
         "display_name": "desk-rev",
@@ -196,20 +214,21 @@ def test_apply_settings_roundtrip(client, db, admin_cookie):
     assert client.get("/api/comres/apply-settings").status_code == 401
     r = client.get("/api/comres/apply-settings", cookies=admin_cookie)
     assert r.status_code == 200
-    assert r.json()["auto_approve"] is True
+    # 1.2.5：默认 false（无 Setting 行时）
+    assert r.json()["auto_approve"] is False
 
     r2 = client.put(
         "/api/comres/apply-settings",
-        json={"auto_approve": False},
+        json={"auto_approve": True},
         cookies=admin_cookie,
     )
     assert r2.status_code == 200
-    assert r2.json()["auto_approve"] is False
-    assert client.get("/api/comres/apply-settings", cookies=admin_cookie).json()["auto_approve"] is False
+    assert r2.json()["auto_approve"] is True
+    assert client.get("/api/comres/apply-settings", cookies=admin_cookie).json()["auto_approve"] is True
 
     client.put(
         "/api/comres/apply-settings",
-        json={"auto_approve": True},
+        json={"auto_approve": False},
         cookies=admin_cookie,
     )
 

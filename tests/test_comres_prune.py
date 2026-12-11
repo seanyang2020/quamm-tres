@@ -104,7 +104,8 @@ def test_enrolled_2h_never_heartbeat_retired(session):
 
 
 def test_revoke_clears_bindings(session):
-    # 走 apply → register → revoke
+    # 走 apply → register → revoke（本用例需要即时签发，显式打开 auto_approve）
+    comres_apply.set_auto_approve(session, True)
     body = comres_apply.apply_client(session, {
         "client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
         "display_name": "revoke-desk",

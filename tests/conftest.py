@@ -140,3 +140,17 @@ def skip_register_reach_probe_by_default(monkeypatch, request):
         "app.domain.comres._probe_bindings_for_register",
         lambda *a, **k: {"checked": 0, "ok": 0, "failed": [], "by_id": {}},
     )
+
+
+@pytest.fixture(autouse=True)
+def relax_heartbeat_frequency_by_default(monkeypatch, request):
+    """默认关闭心跳频率下限，避免同用例内连续 heartbeat 被 429。
+
+    需要测频率限制的用例加 ``@pytest.mark.heartbeat_freq``。
+    """
+    from app.domain import comres as comres_mod
+
+    comres_mod.reset_heartbeat_frequency_state()
+    if request.node.get_closest_marker("heartbeat_freq"):
+        return
+    monkeypatch.setattr(comres_mod, "check_heartbeat_frequency", lambda *a, **k: None)
