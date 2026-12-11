@@ -51,6 +51,12 @@ def suggest_candidates(url: str, timeout: int = db_source.DEFAULT_TIMEOUT) -> li
     leaf = segments[-1]
 
     out: list[str] = []
+
+    def _add_if_reachable(candidate: str) -> None:
+        if (candidate != url and candidate not in out
+                and db_source.url_ok(candidate, timeout=timeout)):
+            out.append(candidate)
+
     for depth in range(len(segments)):
         prefix = segments[:depth]
         parent = root + "/" + "/".join(prefix) + "/" if prefix else root + "/"
@@ -62,8 +68,18 @@ def suggest_candidates(url: str, timeout: int = db_source.DEFAULT_TIMEOUT) -> li
             if not entry["is_dir"] or entry["name"] != leaf:
                 continue
             candidate = parent.rstrip("/") + "/" + leaf + "/"
-            if candidate != url and candidate not in out and db_source.url_ok(candidate, timeout=timeout):
-                out.append(candidate)
+            # 同名目录内再套一层同名目录时优先取内层（/versions/x/x/ → /x/x/）
+            nested = None
+            try:
+                inner = db_source._entries(candidate)
+                if any(e["is_dir"] and e["name"] == leaf for e in inner):
+                    nested = candidate.rstrip("/") + "/" + leaf + "/"
+            except DomainError:
+                pass
+            if nested and db_source.url_ok(nested, timeout=timeout):
+                _add_if_reachable(nested)
+            else:
+                _add_if_reachable(candidate)
     return out
 
 
