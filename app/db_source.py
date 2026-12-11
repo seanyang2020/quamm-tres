@@ -239,6 +239,18 @@ def _http(url: str, timeout: int = DEFAULT_TIMEOUT) -> str:
         raise DomainError("SOURCE_UNREACHABLE", f"无法访问 {url}：{e}")
 
 
+def url_status(url: str, timeout: int = DEFAULT_TIMEOUT) -> int | None:
+    """HEAD 探测返回 HTTP 状态码；网络异常/超时返回 None（404 等错误码原样返回）。"""
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return getattr(resp, "status", None)
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+
+
 def url_ok(url: str, timeout: int = DEFAULT_TIMEOUT) -> bool:
     try:
         req = urllib.request.Request(url, method="HEAD")
@@ -246,6 +258,184 @@ def url_ok(url: str, timeout: int = DEFAULT_TIMEOUT) -> bool:
             return resp.status == 200
     except Exception:
         return False
+
+
+# ---------------- 工程解析（res_db_versions / res_db_upgrade 共用） ----------------
+ORIGIN_PROJECT_PATH = "project_path"
+ORIGIN_SOURCE = "source"
+ORIGIN_PRODUCT = "db_project_name"
+
+
+def project_leaf_name(spec: str | None) -> str:
+    """从工程规格取叶名（basename），供 label / device_db_version 短名过滤。"""
+    raw = (spec or "").strip().rstrip("/\\").replace("\\", "/")
+    if not raw:
+        return ""
+    leaf = raw.rsplit("/", 1)[-1]
+    return leaf.split("?", 1)[0].split("#", 1)[0].strip()
+
+
+def is_absolute_project_spec(spec: str | None) -> bool:
+    """绝对规格：http(s):// 或 UNC（//host / \\host）。"""
+    raw = (spec or "").strip()
+    return raw.startswith(("http://", "https://", "\\\\", "//"))
+
+
+def _source_project_url(norm: dict | None, src: str, path: str) -> str | None:
+    """source 派生的工程 URL：有 project_path 时拼接；否则仅绝对 URL 本身可作工程候选。"""
+    if not norm or is_absolute_project_spec(path):
+        # 绝对 project_path 是显式覆盖，不能再拼到 source 根下生成伪候选
+        return None
+    if norm.get("project_url"):
+        return norm["project_url"]
+    if not path and src and src not in SOURCES:
+        return norm.get("base_url")
+    return None
+
+
+def resolve_db_project(
+    device_id_project_name: str | None = None,
+    source: str | None = None,
+    project_path: str | None = None,
+) -> dict:
+    """解析升级用的 DB 工程；res_db_versions / res_db_upgrade 共用同一份逻辑。
+
+    优先级：
+    a. project_path 为绝对 http(s)/UNC → 用它（显式覆盖）；
+    b. source 可识别（别名/http(s)/局域网）且 project_path 非空
+       → normalize_source(source, project_path)（调用方显式意图优先）；
+    c. 有机型 db_project_name → normalize_project_spec(db_project_name)；
+    d. 否则 normalize_source(source, project_path)；仍无 project_url → MISSING_PROJECT。
+
+    返回 {project_url, origin, leaf, base_url, candidates:[{url, origin, leaf, reachable, status}]}。
+    candidates 为主候选 + 一个不同 URL 的备选；reachable=None 表示尚未探测。
+    """
+    path = (project_path or "").strip()
+    src = (source or "").strip()
+    product = (device_id_project_name or "").strip()
+
+    source_norm = None
+    if src:
+        try:
+            source_norm = normalize_source(src, path)
+        except DomainError as e:
+            raise DomainError(
+                "SOURCE_UNSUPPORTED",
+                f"该 source 升级未实现：{src}（{e.message}）",
+                {"source": src, "candidates": []},
+            ) from e
+
+    product_norm = None
+    if product:
+        try:
+            product_norm = normalize_project_spec(product)
+        except DomainError:
+            product_norm = None
+
+    candidates: list[dict] = []
+
+    def _add(url: str | None, origin: str, leaf_spec: str) -> dict | None:
+        if not url:
+            return None
+        for existing in candidates:
+            if existing["url"] == url:
+                return existing
+        entry = {
+            "url": url,
+            "origin": origin,
+            "leaf": project_leaf_name(leaf_spec or url),
+            "reachable": None,
+            "status": None,
+        }
+        candidates.append(entry)
+        return entry
+
+    source_url = _source_project_url(source_norm, src, path)
+    product_url = (product_norm or {}).get("project_url")
+
+    if is_absolute_project_spec(path):
+        primary = _add(normalize_project_spec(path)["project_url"], ORIGIN_PROJECT_PATH, path)
+        leaf_spec = path
+    elif path and source_url:
+        primary = _add(source_url, ORIGIN_SOURCE, path)
+        leaf_spec = path
+    elif product_url:
+        primary = _add(product_url, ORIGIN_PRODUCT, product)
+        leaf_spec = product
+    elif source_url:
+        primary = _add(source_url, ORIGIN_SOURCE, source_url)
+        leaf_spec = source_url
+    else:
+        # source 只是别名（daily/release）且没有 project_path / 机型配置：仍是缺工程
+        raise DomainError("MISSING_PROJECT", "需提供 project_path")
+
+    # 备选：机型派生与 source 派生中另一个可用者（去重后最多 2 个候选）
+    _add(product_url, ORIGIN_PRODUCT, product)
+    _add(source_url, ORIGIN_SOURCE, path or source_url)
+    return {
+        "project_url": primary["url"],
+        "origin": primary["origin"],
+        "leaf": project_leaf_name(leaf_spec or primary["url"]),
+        "base_url": (source_norm or product_norm or {}).get("base_url"),
+        "candidates": candidates[:2],
+    }
+
+
+def probe_db_candidates(resolved: dict, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """就地探测候选可达性；返回同一 resolved（可直接进响应）。"""
+    for c in resolved.get("candidates", []):
+        c["reachable"] = url_ok(c["url"], timeout=timeout)
+        c["status"] = 200 if c["reachable"] else url_status(c["url"], timeout=timeout)
+    return resolved
+
+
+def _unreachable_error(resolved: dict, *, device_label: str | None,
+                       source: str | None) -> DomainError:
+    lines, hints = [], []
+    for c in resolved["candidates"]:
+        status = c.get("status")
+        shown = status if status is not None else "未知"
+        lines.append(f"{c['url']}（origin={c['origin']}, HTTP {shown}）")
+        if c["origin"] == ORIGIN_PRODUCT:
+            hints.append(
+                f"机型 {device_label or '当前设备'} 的 db_project_name={c['url']} 不可达"
+                f"（HTTP {shown}），请到 TRES 机型配置修正"
+            )
+        elif c["origin"] == ORIGIN_SOURCE and source:
+            hints.append(f"该 source 升级未实现：source={source} 派生的工程目录 {c['url']} 不可达")
+    return DomainError(
+        "SOURCE_UNREACHABLE",
+        "DB 工程候选均不可达：" + ", ".join(lines),
+        {
+            "candidates": resolved["candidates"],
+            "resolved_project_url": resolved.get("project_url"),
+            "hint": "；".join(hints) or "请检查 DB 服务器可达性或改用可用的 project_path",
+        },
+    )
+
+
+def select_db_project(
+    resolved: dict,
+    *,
+    device_label: str | None = None,
+    source: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> dict:
+    """探测候选并选出可用工程；全不可达抛 SOURCE_UNREACHABLE（带完整候选与 hint）。"""
+    probe_db_candidates(resolved, timeout=timeout)
+    candidates = resolved["candidates"]
+    chosen = next((c for c in candidates if c["reachable"]), None)
+    if chosen is None:
+        raise _unreachable_error(resolved, device_label=device_label, source=source)
+    resolved["fallback_from"] = None
+    resolved["fallback_to"] = None
+    if chosen["url"] != resolved["project_url"]:
+        resolved["fallback_from"] = resolved["project_url"]
+        resolved["fallback_to"] = chosen["url"]
+    resolved["project_url"] = chosen["url"]
+    resolved["leaf"] = chosen["leaf"]
+    resolved["selected"] = chosen
+    return resolved
 
 
 def _entries(url: str) -> list[dict]:
