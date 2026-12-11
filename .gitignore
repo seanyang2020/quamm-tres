@@ -24,3 +24,12 @@ web/node_modules
 devices_display_names_backup_*.json
 *.orig
 *.db.bak*
+
+# 1.2.7 代码/数据分离：运行时密钥与本地备份永不入库
+session_secret.key
+*.key
+*.pem
+*.db.bak
+*.db.bak.*
+.env.*
+!.env.example

@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -33,23 +34,29 @@ from app.migrations import migrate  # noqa: E402
 from app.models import Device, ProductType  # noqa: E402
 from app.utils import new_device_id, utcnow  # noqa: E402
 
-# (ip, adbscan 报的 product_name 提示，仅供对照；真实值以 RealXosProber 结果为准)
-FLEET: list[tuple[str, str | None]] = [
-    ("172.16.10.192", "moto_ld"),
-    ("172.16.10.20", None),
-    ("172.16.10.246", "qm10xv_full"),
-    ("172.16.20.206", "qm10xh_full"),
-    ("172.16.20.212", "esl2"),
-    ("172.16.20.71", "esl2"),
-    ("172.16.60.104", None),
-    ("172.16.60.16", None),
-    ("172.16.60.245", "framex"),
-    ("172.16.60.49", "framex"),
-    ("172.16.60.57", None),
-    ("172.16.60.85", None),
-    ("172.16.60.87", "qm10xh_full"),
-    ("172.16.60.92", None),
-]
+# 1.2.7：设备台账属运维数据，不写在代码里；默认读 data/fleet_inventory.json，
+# 可用 --fleet <path> 指定其它清单。hint 仅供对照，真实值以 RealXosProber 结果为准。
+FLEET_PATH = ROOT / "data" / "fleet_inventory.json"
+
+
+def load_fleet(path: Path = FLEET_PATH) -> list[tuple[str, str | None]]:
+    """从 JSON 清单读 [(ip, hint), ...]；文件缺失或格式不对时给出明确报错。"""
+    if not path.exists():
+        raise SystemExit(f"设备清单不存在：{path}（可用 --fleet 指定）")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    items = payload.get("devices", payload) if isinstance(payload, dict) else payload
+    out: list[tuple[str, str | None]] = []
+    for item in items:
+        if isinstance(item, str):
+            out.append((item, None))
+        elif isinstance(item, dict) and item.get("ip"):
+            out.append((str(item["ip"]), item.get("hint")))
+        else:
+            raise SystemExit(f"设备清单条目格式不对：{item!r}")
+    return out
+
+
+FLEET = load_fleet()
 
 PORT = 5555
 OWNER = "auto-import"
@@ -274,4 +281,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # 1.2.7：支持换一份资产清单，避免为换台账改代码
+    if "--fleet" in sys.argv:
+        idx = sys.argv.index("--fleet")
+        if idx + 1 >= len(sys.argv):
+            raise SystemExit("--fleet 需要跟一个 JSON 路径")
+        FLEET = load_fleet(Path(sys.argv[idx + 1]))
     raise SystemExit(main())
