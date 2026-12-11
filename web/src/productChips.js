@@ -3,7 +3,7 @@
  * 纯函数，供 App.vue 与 node --test 共用。
  */
 
-export const CHIP_VISIBLE_MAX = 5
+export const CHIP_VISIBLE_MAX = 7
 export const CHIP_USE_KEY = 'tres.chipUse'
 
 /** score = (leased + occupied) * 3 + total + 2 * clickCount */

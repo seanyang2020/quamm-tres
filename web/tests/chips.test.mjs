@@ -63,13 +63,13 @@ describe('chipScore / sort', () => {
 })
 
 describe('foldProductChips', () => {
-  it('CHIP_VISIBLE_MAX is 5 and first chip is 全部', () => {
-    assert.equal(CHIP_VISIBLE_MAX, 5)
+  it('CHIP_VISIBLE_MAX is 7 and first chip is 全部', () => {
+    assert.equal(CHIP_VISIBLE_MAX, 7)
     const { visible, overflow } = foldProductChips(sample, null, {})
-    assert.equal(visible.length, 5) // 全部 + 4 types
+    assert.equal(visible.length, 7) // 全部 + 6 types
     assert.equal(visible[0].type, null)
     assert.equal(visible[0].label, '全部')
-    assert.equal(overflow.length, sample.length - 4)
+    assert.equal(overflow.length, sample.length - 6)
   })
 
   it('promotes selected type from overflow into visible', () => {
@@ -81,7 +81,7 @@ describe('foldProductChips', () => {
     const { visible, overflow } = foldProductChips(sample, buried.type, {})
     assert.ok(visible.some((c) => c.type === buried.type), 'selected must be visible')
     assert.ok(!overflow.some((c) => c.type === buried.type), 'selected must leave overflow')
-    assert.equal(visible.length, 5)
+    assert.equal(visible.length, 7)
     assert.equal(visible[0].type, null)
   })
 })

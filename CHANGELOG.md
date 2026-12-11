@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.9 — 机型 chips 首行可见 7 个
+
+- `CHIP_VISIBLE_MAX` 5 -> 7（含「全部」共 7 个，其余进「更多类型」下拉）。
+
 ## 1.2.8 — 控制台侧栏账号/版本显示 + 顶部设备类型 chips 折叠排序
 
 - **侧栏账号去重**：`me.name` 为空或与 `me.email` 相同（忽略大小写/前后空格）时只显示一行邮箱；有独立 name 时两行（name 加粗 + 邮箱小字）。邮箱单行 ellipsis + `title` 全量；`.user-box` 加 `min-width: 0`，避免撑出横向滚动。
