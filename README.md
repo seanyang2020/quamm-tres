@@ -78,6 +78,24 @@ tests/           # 端到端测试（含模拟设备）
   `/api/version` 返回 `{"version": "<读 VERSION>", "name": "Quamm TRES", "stage": "pre-release"}`。
   产品展示名统一为 **Quamm TRES**。
 
+## 发版前压测（COMRes）
+
+发版前建议对运行中的 TRES 跑一轮 HTTP 压测（绕过 hub，直打 `/api/comres/*`）：
+
+```bash
+# 需目标实例已开启 apply 自动批准，或先管理面审批 / 配 COMRES_APPLY_AUTO_APPROVE=true
+python scripts/loadtest_comres.py \
+  --base-url http://127.0.0.1:9100 \
+  --nodes 15 --ports 4 --interval 2 --rounds 5 --mode scale
+
+# 洪水可用性（观察受害节点心跳与 /api/health）
+python scripts/loadtest_comres.py --mode flood --nodes 40 --duration 60
+```
+
+输出含 **p50 / p95 / max / 5xx**。默认尝试按 `request_id` 撤销本轮节点（需 `--admin-cookie`）；`--no-cleanup` 可跳过。
+
+验收参考（1.2.5）：30 节点×4 口 @2s 连续拍 0 个 5xx 且 p95&lt;300ms；洪水下 `/api/health` p95&lt;100ms；畸形用例（slot=0 / 重复 com_key / 1000 口）须全 4xx。
+
 ## Release 0.11.0
 
 Quamm TRES 0.11.0 预发布（`/api/version` 返回 `{"version":"0.11.0","name":"Quamm TRES","stage":"pre-release"}`，`git tag v0.11.0`）。变更明细见 `CHANGELOG.md`。

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.5 — 压测护栏：校验 / 批量写 / 线程池隔离 / apply 收紧
+
+- **P0 端口校验统一**：`heartbeat`/`register` 共用 `validate_comres_ports` —— `slot >= 1`、`com` 非空且 ≤64、单请求 ports ≤256、请求内 com/com_key/endpoint 去重 → 400 `COMRES_DUP_PORT`。
+- **P0 写库兜底**：捕获 `IntegrityError` → rollback → 409 `COMRES_PORT_CONFLICT`（附 com/com_key）。
+- **P0 写路径批量化**：每节点 SQLite `ON CONFLICT(node_id, com_key) DO UPDATE` 批量 upsert + `_mark_absent_ports_offline` 单语句；目标每节点心跳对 `wl_port_binding` 写 ≤2。
+- **P0 线程池隔离**：comres 写端点 `async` + `anyio.to_thread.run_sync(..., limiter=COMRES_WRITE_CONCURRENCY)`（默认 8）；读端点不受影响。
+- **P0 限流可信化**：仅当 peer ∈ `TRES_TRUSTED_PROXIES`（CIDR）时采信 XFF；限流键 `(peer_ip, client_id)`；`_rate_buckets` TTL + 上限 10000 LRU。
+- **P0 apply 准入**：`COMRES_ENROLL_TOKEN`（空=不校验）；`COMRES_APPLY_AUTO_APPROVE` 默认 **false**（pending → **202** + `request_id`，须管理面审批）；每 IP 每日签发上限默认 20。
+- **P1 心跳频率**：同节点 `max(interval_s/3, 1s)` 内重复 heartbeat → 429 `COMRES_HEARTBEAT_TOO_FREQUENT`。
+- **P1 全局 5xx**：未捕获异常返回 `{"detail":{"code":"TRES_INTERNAL","message":"内部错误"}}`，日志记 endpoint + 计数。
+- **P1 压测脚本**：`scripts/loadtest_comres.py`；README 增「发版前压测」一节。
+
+### 测试
+`tests/test_comres_guardrails.py`；`tests/test_comres_concurrency.py`；既有 apply 用例适配默认 `auto_approve=false` / 202。
+
+### 配置（env）
+`COMRES_WRITE_CONCURRENCY`、`COMRES_ENROLL_TOKEN`、`COMRES_APPLY_AUTO_APPROVE`、`COMRES_APPLY_DAILY_ISSUE_LIMIT`、`TRES_TRUSTED_PROXIES`（亦接受 `RES_` 前缀形式）。
+
 ## 1.2.4 — 消除 heartbeat 写锁 500 + 版本列 + 电源陈旧告警
 
 - **P0 写事务与探测分离**：`comres.register` 先 `commit` 落库，再在事务外做 TCP 探测；`reach_*` 用独立短会话单条 `UPDATE` 写回；探测/写回失败不阻断 register。`probe_reach` 改为「读快照 → 事务外探测 → `bulk_update_mappings` 短事务回写」。`_mark_absent_ports_offline` 改为单条 `UPDATE ... WHERE node_id=? AND slot NOT IN (...)`（allocated 判断落 SQL）。
