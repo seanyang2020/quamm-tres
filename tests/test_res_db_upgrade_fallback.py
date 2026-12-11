@@ -47,6 +47,8 @@ def _stub_pipeline(monkeypatch, calls: dict, *, device: _FakeDevice | None = Non
     """打桩升级链路；记录 find_versions / device_db_version / download_package 入参。"""
     monkeypatch.setattr(server, "require_auth", lambda: object())
     monkeypatch.setattr(server, "SessionLocal", lambda: _FakeSession(device))
+    # 候选探测不打真实网络；单测只关心解析优先级
+    monkeypatch.setattr(db_source, "url_ok", lambda *a, **k: True)
     # 不用 stub _resolve_addr：走真实现以验证 adb_port 解析
     if device is None:
         # 无 device 时靠 ip/port
@@ -113,8 +115,8 @@ def test_fallback_to_product_db_project_name_http(monkeypatch):
     assert calls["device_db_version"][1]["port"] == 5557
 
 
-def test_relative_project_path_still_falls_back_to_db_project_name(monkeypatch):
-    """相对 project_path（如 qm10xd_full）+ device_id → 仍回退机型 db_project_name。"""
+def test_relative_project_path_with_source_overrides_db_project_name(monkeypatch):
+    """相对 project_path + 调用方 source → 显式意图优先，不再被机型 db_project_name 覆盖。"""
     calls: dict = {}
     pt = _FakePT(DB_HTTP)
     dev = _FakeDevice(adb_port=5557, product_type=pt)
@@ -123,9 +125,12 @@ def test_relative_project_path_still_falls_back_to_db_project_name(monkeypatch):
     result = server.res_db_upgrade(
         device_id="dev1", project_path="qm10xd_full", source="daily")
 
+    expected = "http://172.16.1.201/Daily/XOS/qm10xd_full/"
     assert result.get("error") is None
-    assert calls["find_versions"][0]["project_url"] == DB_HTTP
-    assert calls["device_db_version"][0]["project"] == "10xd_ld"
+    assert calls["find_versions"][0]["project_url"] == expected
+    assert result["resolved_project_url"] == expected
+    assert result["fallback_from"] is None
+    assert calls["device_db_version"][0]["project"] == "qm10xd_full"
 
 
 def test_missing_db_project_name_and_empty_path(monkeypatch):

@@ -18,6 +18,13 @@
 ### 配置（env）
 `COMRES_WRITE_CONCURRENCY`、`COMRES_ENROLL_TOKEN`、`COMRES_APPLY_AUTO_APPROVE`、`COMRES_APPLY_DAILY_ISSUE_LIMIT`、`TRES_TRUSTED_PROXIES`（亦接受 `RES_` 前缀形式）。
 
+### 修复：DB 工程解析不一致（res_db_upgrade vs res_db_versions，201 上 nxf7e 反馈）
+
+- **统一解析**：新增 `app/db_source.py::resolve_db_project` / `select_db_project`，两个 MCP 工具共用；同一 `(source, project_path)` 解析出的 `resolved_project_url` 完全一致。优先级：绝对 `project_path` > `normalize_source(source, project_path)`（调用方显式意图优先，不再被机型 `db_project_name` 覆盖）> 机型 `db_project_name` > `normalize_source` 兜底。
+- **候选回退**：先 HEAD 探测主候选，不可达时自动切到机型/source 派生的另一可达 URL；响应新增 `resolved_project_url`、`candidates[{url, reachable, origin, status}]`、`fallback_from` / `fallback_to`（无回退为 `null`）。两候选都不可达才报 `SOURCE_UNREACHABLE`，message 列出全部 URL 与 HTTP 状态，hint 指向机型配置修正或「该 source 升级未实现」；显式 source 找不到版本不再伪装成 versions 404。
+- **数据修正脚本**：`scripts/fix_db_project_names.py` 默认 dry-run，`--apply` 才写库；列表页同名目录启发式给建议，支持 `--map TYPE_CODE=URL`，不硬编码业务数据。
+- **一致性回归**：`tests/test_db_project_resolve.py` 覆盖 4 个优先级分支、versions/upgrade 解析一致性、机型 404→source 200 自动回退、双 404 错误 hint。
+
 ## 1.2.4 — 消除 heartbeat 写锁 500 + 版本列 + 电源陈旧告警
 
 - **P0 写事务与探测分离**：`comres.register` 先 `commit` 落库，再在事务外做 TCP 探测；`reach_*` 用独立短会话单条 `UPDATE` 写回；探测/写回失败不阻断 register。`probe_reach` 改为「读快照 → 事务外探测 → `bulk_update_mappings` 短事务回写」。`_mark_absent_ports_offline` 改为单条 `UPDATE ... WHERE node_id=? AND slot NOT IN (...)`（allocated 判断落 SQL）。
