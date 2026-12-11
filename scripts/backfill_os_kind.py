@@ -3,8 +3,9 @@
 
 规则见方案 2.3 / app.domain.os_probe.PRODUCT_TYPE_OS_KIND：
 - 先写 product_type.os_kind；
-- 再按机型回填 device.os_kind，os_kind_source='product_type'，probe_confidence=50；
-- **不覆盖** os_kind_source 为 manual / probe 的设备行；
+- 再按机型回填 device.os_kind，默认 os_kind_source='product_type'，probe_confidence=50；
+- bmglass 等（PRODUCT_TYPE_OS_KIND_MANUAL_SOURCE）写 os_kind_source='manual'；
+- **不覆盖** 已有 os_kind_source 为 manual / probe 的设备行；
 - 未映射机型保持 unknown。
 
   .venv/bin/python scripts/backfill_os_kind.py --db quamm_res.db
@@ -23,8 +24,15 @@ from app.db import configure, get_session_factory, init_db  # noqa: E402
 from app.domain.os_probe import (  # noqa: E402
     OS_KIND_UNKNOWN,
     PRODUCT_TYPE_OS_KIND,
+    PRODUCT_TYPE_OS_KIND_MANUAL_SOURCE,
 )
 from app.models import Device, ProductType  # noqa: E402
+
+
+def _source_for_model(model_class: str | None) -> str:
+    if (model_class or "") in PRODUCT_TYPE_OS_KIND_MANUAL_SOURCE:
+        return "manual"
+    return "product_type"
 
 
 def plan_backfill(session) -> dict:
@@ -52,6 +60,7 @@ def plan_backfill(session) -> dict:
             continue
         mapped = PRODUCT_TYPE_OS_KIND.get(d.model_class or "")
         target = mapped or OS_KIND_UNKNOWN
+        want_src = _source_for_model(d.model_class)
         before = d.os_kind
         device_plan.append(
             {
@@ -59,7 +68,8 @@ def plan_backfill(session) -> dict:
                 "model_class": d.model_class,
                 "before": before,
                 "after": target,
-                "changed": before != target or src != "product_type",
+                "want_source": want_src,
+                "changed": before != target or src != want_src,
             }
         )
 
@@ -94,25 +104,19 @@ def apply_backfill(session, plan: dict) -> None:
         _ = pt_map.get(type_code)
 
     for row in plan["device_plan"]:
-        if not row["changed"]:
-            # 仍确保 source/confidence
-            d = session.get(Device, row["device_id"])
-            if d is None:
-                continue
-            if (d.os_kind_source or "") not in ("manual", "probe"):
-                d.os_kind = row["after"]
-                d.os_kind_source = "product_type"
-                if not d.probe_confidence:
-                    d.probe_confidence = 50
-            continue
+        want_src = row.get("want_source") or _source_for_model(row.get("model_class"))
         d = session.get(Device, row["device_id"])
         if d is None:
             continue
+        # plan 已跳过既有 manual/probe；此处再防一次
         if (d.os_kind_source or "") in ("manual", "probe"):
             continue
         d.os_kind = row["after"]
-        d.os_kind_source = "product_type"
-        d.probe_confidence = 50
+        d.os_kind_source = want_src
+        if row["changed"]:
+            d.probe_confidence = 50
+        elif not d.probe_confidence:
+            d.probe_confidence = 50
 
     session.commit()
 

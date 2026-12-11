@@ -35,7 +35,7 @@ DEFAULT_VERSION_PATTERN = r"[Vv]?(\d+(?:\.\d+){1,3})"
 
 _SNIPPET_MAX = 120
 
-# 机型 → os_kind 回填映射（方案 2.3 + 5.4 QMA1=linux）
+# 机型 → os_kind 回填映射（方案 2.3 + 5.4/5.5：QMA1=linux、bmglass=nuttx(manual)）
 PRODUCT_TYPE_OS_KIND: dict[str, str] = {
     "framex": OS_KIND_LINUX_XOS,
     "framex_106D": OS_KIND_LINUX_XOS,
@@ -55,7 +55,12 @@ PRODUCT_TYPE_OS_KIND: dict[str, str] = {
     "安卓平板_Q312": OS_KIND_ANDROID,
     "Android-phone": OS_KIND_ANDROID,
     "QMA1开发板": OS_KIND_LINUX,
+    # CM55 无 MMU，既定 RTOS=NuttX；回填 source=manual（见 backfill）
+    "bmglass": OS_KIND_NUTTX,
 }
+
+# 回填时 os_kind_source 写 manual（用户决策，非 product_type 自动归口）
+PRODUCT_TYPE_OS_KIND_MANUAL_SOURCE: frozenset[str] = frozenset({"bmglass"})
 
 
 def _snippet(text: str | None, limit: int = _SNIPPET_MAX) -> str:

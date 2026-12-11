@@ -102,6 +102,38 @@ def test_backfill_skips_probe_source(db):
         s.close()
 
 
+def test_backfill_bmglass_nuttx_manual(db):
+    """bmglass → nuttx，os_kind_source=manual；QMF1 开发板保持 unknown。"""
+    s = db.session()
+    try:
+        for code in ("bmglass", "QMF1开发板", "QMF1开发板8GB", "QMA1开发板"):
+            _ensure_pt(s, code)
+
+        _add_device(s, "dev-bmg-1", "bmglass")
+        _add_device(s, "dev-qmf1", "QMF1开发板")
+        _add_device(s, "dev-qmf1-8g", "QMF1开发板8GB")
+        _add_device(s, "dev-qma1", "QMA1开发板")
+
+        run_backfill(s, apply=True)
+        s.expire_all()
+
+        bmg = s.get(Device, "dev-bmg-1")
+        assert bmg.os_kind == "nuttx"
+        assert bmg.os_kind_source == "manual"
+        assert bmg.probe_confidence == 50
+
+        assert s.get(ProductType, "bmglass").os_kind == "nuttx"
+
+        assert s.get(Device, "dev-qmf1").os_kind == "unknown"
+        assert s.get(Device, "dev-qmf1-8g").os_kind == "unknown"
+
+        qma1 = s.get(Device, "dev-qma1")
+        assert qma1.os_kind == "linux"
+        assert qma1.os_kind_source == "product_type"
+    finally:
+        s.close()
+
+
 def test_firmware_identity_backfill_dry_run_apply_and_manual(db):
     """1.2.11：identity 回填 dry-run 不写库、apply 计数正确、manual 不被覆盖 os_kind。"""
     import json
