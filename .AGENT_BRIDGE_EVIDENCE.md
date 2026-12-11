@@ -35,11 +35,11 @@ task_id: tres-1.2.4
 ## c. 版本/提交证据
 
 - `VERSION`：`1.2.4`
-- `git log -1 --oneline`（写证据前）：`a2f719e docs(bridge): tres-1.2.4 证据指向最终 HEAD`
+- `git log -1 --oneline`：`9fc61af docs(bridge): tres-1.2.4 会话重建后复验证据`
 - 功能提交：`5ea8480 feat(tres): 1.2.4 写事务与探测分离 + 版本列 + token/电源告警`
-- `git status --short`：仅本轮 bridge 进度/证据刷新（见随后 commit）
-- `git diff --stat 2ccfb0f..a2f719e`：19 files, +883/−252
-- Gerrit change：无/不适用（不另 push）
+- `git status --short`：干净（无未提交改动）
+- `git diff --stat 2ccfb0f..9fc61af`：19 files（含 bridge 证据）
+- Gerrit change：无/不适用（本轮不 push；本地 ahead origin 1）
 
 ## d. 验证/自测
 
