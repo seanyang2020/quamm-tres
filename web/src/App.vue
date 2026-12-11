@@ -7024,7 +7024,6 @@ const legendRole = [
         <el-tag size="small" :type="me.role === 'admin' ? 'danger' : 'info'" style="margin-top: 6px">{{ me.role }}</el-tag>
         <el-button size="small" style="margin-top: 8px; width: 100%" @click="doLogout">退出登录</el-button>
       </div>
-      <div class="version-foot" :title="versionLabel.title || undefined">{{ versionLabel.text }}</div>
     </el-aside>
 
     <el-main>
@@ -7139,17 +7138,17 @@ const legendRole = [
               <el-tab-pane :label="'离线(' + detailCounts.offline + ')'" name="offline" />
               <el-tab-pane :label="'待检(' + detailCounts.pending + ')'" name="pending" />
             </el-tabs>
-            <div style="display: flex; align-items: center; gap: 8px">
+            <div class="detail-tools">
               <el-button v-if="me.role === 'admin'" size="small" :loading="probeBatchBusy === 'pending'"
                 :disabled="!detailCounts.pending" @click="probeBatch('pending')">探测待检({{ detailCounts.pending }})</el-button>
               <el-button v-if="me.role === 'admin'" size="small" :loading="probeBatchBusy === 'offline'"
                 :disabled="!detailCounts.offline" @click="probeBatch('offline')">探测离线({{ detailCounts.offline }})</el-button>
-              <el-input v-model="deviceSearch" placeholder="搜索 ID / 名称 / 位置 / 责任人 / ADB" clearable style="width: 280px" />
+              <el-input v-model="deviceSearch" placeholder="搜索 ID / 名称 / 位置 / 责任人 / ADB" clearable class="device-search" />
               <span v-if="deviceSearch.trim()" class="search-match">匹配 {{ detailFilteredDevices.length }} 台</span>
             </div>
           </div>
           <div class="device-table-wrap">
-          <el-table v-if="detailFilteredDevices.length" :data="detailDevices" border size="small" class="device-table" height="min(70vh, 640px)" style="min-width: 1600px" @sort-change="onDeviceSortChange">
+          <el-table v-if="detailFilteredDevices.length" :data="detailDevices" border size="small" class="device-table" height="min(70vh, 640px)" @sort-change="onDeviceSortChange">
             <el-table-column label="操作" :width="selectedDeviceType === UNCLASSIFIED ? 280 : 220">
               <template #default="{ row }">
                 <el-button v-if="canProbeDevice()" link type="primary" size="small"
@@ -10941,10 +10940,11 @@ const legendRole = [
 .auth-card { width: 420px; }
 .auth-card h2 { margin-top: 0; }
 .err { color: #f56c6c; font-size: 13px; }
+/* 主内容区允许收缩到视口宽度内，避免整页出现横向滚动条 */
+.el-main { min-width: 0; }
 .user-box { padding: 12px 16px; border-top: 1px solid #eee; }
 .mono { font-family: Consolas, Monaco, "Courier New", monospace; font-size: 12px; word-break: break-all; }
 .mail-preview { background: #f5f7fa; border: 1px solid #e4e7ed; border-radius: 4px; padding: 12px; max-height: 260px; overflow: auto; font-family: Consolas, Monaco, "Courier New", monospace; font-size: 12px; white-space: pre-wrap; }
-.version-foot { padding: 8px 16px; font-size: 11px; color: #b0b3b8; text-align: center; user-select: none; }
 .title-version { margin-left: 6px; font-size: 11px; font-weight: 400; color: #909399; }
 .device-status-bar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
@@ -11043,6 +11043,10 @@ const legendRole = [
 .cat-card:hover { box-shadow: 0 6px 18px rgba(64, 158, 255, .18); border-color: #409eff; transform: translateY(-2px); }
 .search-match { color: #409eff; font-size: 13px; white-space: nowrap; }
 .detail-pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+/* 窄窗口下工具行 / 搜索框 / 分页允许换行，避免主区出现横向滚动 */
+.detail-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.device-search { width: min(280px, 100%); }
+.detail-pager .el-pagination { flex-wrap: wrap; row-gap: 6px; }
 .detail-range { color: #909399; font-size: 13px; }
 .shot-download { display: inline-block; text-decoration: none; }
 .shot-preview { width: 100%; height: 52vh; display: block; }
@@ -11054,7 +11058,7 @@ const legendRole = [
   transform: none !important;
 }
 
-.device-table-wrap { width: 100%; overflow-x: auto; }
+.device-table-wrap { width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; }
 .device-table :deep(.el-table__cell) { padding: 3px 0; }
 .device-table :deep(.cell) { font-size: 12px; line-height: 1.4; padding-left: 6px; padding-right: 6px; }
 .device-table :deep(.el-table__header .cell) { font-size: 12px; font-weight: 600; }

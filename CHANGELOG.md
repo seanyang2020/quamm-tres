@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.6 — 控制台布局清理：单一版本号 + 消除整页横向滚动
+
+- **侧栏版本号去重**：顶部标题旁保留 `Quamm TRES vX.Y.Z`，删除侧栏底部的第二处重复显示（同一个 `versionLabel` 计算属性，失败态也一致）。
+- **整页横向滚动条**：`index.html` 增加全局样式 `html, body { margin: 0; height: 100%; overflow: hidden }` 去掉 body 默认 8px 边距；主区 `.el-main` 加 `min-width: 0` 允许在 `el-aside` 旁收缩；设备明细表原来的内联 `min-width: 1600px` 改为由 `.device-table-wrap` 内部横向滚动承担，页面本身不再出现横向滚动条。
+- **窄窗口收口**：设备明细页的工具行、搜索框（改为 `min(280px,100%)`）、分页条在窄窗口下换行，`el-pagination` 允许折行；531/900/1440 三档宽度下逐页（设备中心 / 资源调度 / 接入申请 / 凭据 / CtrlRes / 设置）实测主区横向溢出均为 0。
+
 ## 1.2.5 — 压测护栏：校验 / 批量写 / 线程池隔离 / apply 收紧
 
 - **P0 端口校验统一**：`heartbeat`/`register` 共用 `validate_comres_ports` —— `slot >= 1`、`com` 非空且 ≤64、单请求 ports ≤256、请求内 com/com_key/endpoint 去重 → 400 `COMRES_DUP_PORT`。
