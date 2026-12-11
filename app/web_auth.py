@@ -25,6 +25,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.session_key import get_session_secret
 from app.db import get_session
 from app.domain.catalog import DomainError
 from app.models import Contact, Credential, Principal, WireLogNode
@@ -66,7 +67,8 @@ class NodeIdentity:
 
 
 def _secret() -> bytes:
-    return settings.session_secret.encode("utf-8")
+    # 1.2.7：不再使用代码内默认密钥；未配置时由 app.session_key 生成并落盘
+    return get_session_secret().encode("utf-8")
 
 
 def _b64e(raw: bytes) -> str:

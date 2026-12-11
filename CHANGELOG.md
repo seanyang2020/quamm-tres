@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.7 — 配置与凭据去代码化：会话密钥 / SMTP / 守卫范围 / 窄屏收口
+
+- **P0 会话密钥不再有默认值**：`session_secret` 旧默认串等于公开签名密钥（可离线伪造 admin cookie）。改为三级解析（`app/session_key.py`）：`RES_SESSION_SECRET`（或 `WEB_SESSION_SECRET`/`SESSION_SECRET`）> `RES_SESSION_SECRET_FILE` > `<RES_DATA_DIR>/session_secret.key`（首次启动生成，0600，重启复用）。升级后旧 cookie 失效需重新登录一次。
+- **P0 SMTP 不再内置地址/账号/密码**：`SMTP_DEFAULTS` 全部清空（此前代码里带个人邮箱明文密码）。取值链改为 settings 表 `smtp.*` > 环境变量；缺失时发信抛 `SmtpNotConfigured` 并给出「去哪配」的提示，接口调用仍返回 token（`mail_error` 字段说明原因），不发信不阻塞发凭据。
+- **P1 硬编码守卫扩围**：扫描范围从 `app/` 扩到 `app/ scripts/ web/src/ deploy/ systemd/`，新增「凭据字面量」规则（password/secret/api_key/token 等被赋非占位值即报错）；豁免改为 `scripts/guard_allowlist.txt`（glob + 理由），避免理由散落成行内注释。
+- **P2 前端去版本耦合**：PowerRes「版本不支持」提示不再写死 `需 0.54+`，兼容性由接口探测决定。
+- **P2 窄屏收口**：≤520px 下表单转单列、label 置顶，品类 chips 换行，统计数字卡不溢出；此前 380/420 宽在设备中心与接入申请页主区仍溢出 14–84px。
+- **P2 信息一致性**：设备中心状态栏两处时间统一到分钟精度；「系统设置」新增版本行（版本 + stage + 来源）；修正过期注释。
+
+### 测试
+新增 `tests/test_session_key_127.py`、`tests/test_mailer_smtp_127.py`、`tests/test_guard_credentials_127.py`（含"旧 mailer 写法必被守卫拦下"的回归）。
+
 ## 1.2.6 — 控制台布局清理：单一版本号 + 消除整页横向滚动
 
 - **侧栏版本号去重**：顶部标题旁保留 `Quamm TRES vX.Y.Z`，删除侧栏底部的第二处重复显示（同一个 `versionLabel` 计算属性，失败态也一致）。

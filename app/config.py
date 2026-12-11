@@ -135,8 +135,20 @@ class Settings(BaseSettings):
     # 是否自动建表 / 是否加载 seed
     auto_create_tables: bool = True
 
-    # Web 会话 cookie（HttpOnly，8 小时）签名密钥；生产可用环境变量覆盖
-    session_secret: str = "quamm-tres-local-session-secret"
+    # Web 会话 cookie（HttpOnly，8 小时）签名密钥。
+    # 1.2.7：代码内不再保留默认密钥（旧默认串等于公开密钥，可离线伪造 admin 会话）。
+    # 解析顺序：env/配置文件 > <data_dir>/session_secret.key（首次启动自动生成，0600）
+    session_secret: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "RES_SESSION_SECRET", "WEB_SESSION_SECRET", "SESSION_SECRET", "session_secret",
+        ),
+    )
+    # 可显式指定密钥文件路径（多实例共享时用 env 统一更简单）
+    session_secret_file: str = Field(
+        default="",
+        validation_alias=AliasChoices("RES_SESSION_SECRET_FILE", "session_secret_file"),
+    )
     web_session_hours: int = 8
     # 发凭据邮件里 MCP 配置对外暴露的地址（无默认地址，由 RES_MCP_PUBLIC_URL 提供）
     mcp_public_url: str = ""

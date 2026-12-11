@@ -14,15 +14,19 @@ from app.config import settings
 from app.models import Setting
 from app.utils import utcnow
 
-SMTP_DEFAULTS: dict[str, str] = {
-    "server": "smtp.exmail.qq.com",
-    "port": "465",
-    "user": "yangxiongwei@quaming.com",
-    "password": "ap4GnmEokHb73s9j",
-    "use_ssl": "true",
-    "from": "yangxiongwei@quaming.com",
-}
+# 1.2.7：不再内置任何 SMTP 地址 / 账号 / 密码（旧版本曾把个人邮箱凭据写进代码）。
+# 取值链：settings 表 smtp.*（在线可改）> 环境变量；都为空即视为"未配置"。
 SMTP_KEYS = ("server", "port", "user", "password", "use_ssl", "from")
+SMTP_DEFAULTS: dict[str, str] = {key: "" for key in SMTP_KEYS}
+
+
+class SmtpNotConfigured(RuntimeError):
+    """SMTP 未配置：server / user 为空。"""
+
+
+def is_smtp_configured(cfg: dict[str, str]) -> bool:
+    """判断配置是否足够发信（server + user 必须有值）。"""
+    return bool((cfg.get("server") or "").strip() and (cfg.get("user") or "").strip())
 SMTP_TIMEOUT = 15  # 秒；所有 socket 操作限时
 
 CREDENTIAL_SUBJECT = "【Quamm TRES】你的设备申请凭据"
@@ -94,16 +98,21 @@ def send_mail(
     cfg: dict[str, str] | None = None,
 ) -> None:
     cfg = cfg or get_smtp_config(session)
+    if not is_smtp_configured(cfg):
+        raise SmtpNotConfigured(
+            "SMTP 未配置：请在设置页「SMTP 配置」填写 server / user / password，或设置 RES_SMTP_* 环境变量"
+        )
+
+    server = (cfg.get("server") or "").strip()
+    port = int(cfg.get("port") or 465)
+    user = (cfg.get("user") or "").strip()
+    password = (cfg.get("password") or "").strip()
+
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = cfg.get("from") or cfg.get("user") or SMTP_DEFAULTS["user"]
+    msg["From"] = (cfg.get("from") or "").strip() or user
     msg["To"] = to
     msg.set_content(body)
-
-    server = cfg.get("server") or SMTP_DEFAULTS["server"]
-    port = int(cfg.get("port") or SMTP_DEFAULTS["port"])
-    user = cfg.get("user") or ""
-    password = cfg.get("password") or ""
 
     if _as_bool(cfg.get("use_ssl", "true")):
         with smtplib.SMTP_SSL(server, port, timeout=SMTP_TIMEOUT) as smtp:

@@ -1,0 +1,9 @@
+# 1.2.7 硬编码守卫豁免清单
+# 格式：<相对仓库根的 glob> # <理由>
+# 只放"人工确认过、且确实需要留在代码里的运维资产/默认值"，新条目必须写清理由。
+
+scripts/register_real_fleet.py # 真实车队注册清单（一次性运维数据，等价于设备台账，不进 app 运行时配置）
+scripts/release-to-201.sh # 部署脚本默认目标 201，可用 TRES_HOST 覆盖；属运维默认值
+scripts/verify_screenshot.py # 截图验证脚本的设备默认 IP，可用 --ip 覆盖
+scripts/verify_screenshot_lifecycle.py # 同上；fallback IP 列表可用参数覆盖
+scripts/wl-agent.sh # 日志机 agent 的默认 TRES 地址，可用 WL_BASE_URL 覆盖

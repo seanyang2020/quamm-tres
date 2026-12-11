@@ -993,7 +993,7 @@ const ptEditRow = ref({
   flash_method: 'db', feature_filter: [], db_project_name: '', db_features: [], db_probing: false,
 })
 
-// v0.16：版本/术语说明移入设置页「关于」；版本信息仍在挂载时加载
+// 版本信息在挂载时加载；1.2.7 起侧栏标题旁与「系统设置」各展示一处（同一 versionLabel）
 const versionInfo = ref(null)
 // 版本号三态：loading 显示 v…，ok 显示实际版本，error 显示 v?（绝不渲染半截 v）
 const versionLoadState = ref('loading')
@@ -1140,7 +1140,8 @@ function formatLocal(iso) {
 function formatLocalHm(iso) {
   if (!iso) return '-'
   const d = parseUtcDate(iso)
-  return d ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : iso
+  // 1.2.7：统一 24 小时制（此前跟系统 locale 走，中文环境会显示 12:51 PM）
+  return d ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : iso
 }
 /** 相对时间：3 分钟前 / 1 小时前 / 从未 */
 function formatRelative(iso) {
@@ -2988,7 +2989,8 @@ const prPoolNodeFilter = ref('')
 const prLoading = ref(false)
 const prError = ref('')
 const prUnsupported = ref(false) // 旧 TRES 无路由：404/405 降级
-const PR_UNSUPPORTED_HINT = '当前 TRES 版本不支持 PowerRes（需 0.54+），请升级后再使用'
+// 1.2.7：不再写死最低版本号，兼容性由接口探测（404/405）决定
+const PR_UNSUPPORTED_HINT = '当前 TRES 后端未提供电源资源接口，请升级 TRES 后再使用'
 const PR_NO_NODES_HINT = '该 TRES 没有节点上报电源资源'
 const prBindDlg = reactive({
   visible: false,
@@ -7031,7 +7033,7 @@ const legendRole = [
       <div v-if="active === 'devices'">
         <div class="device-status-bar">
           <span>
-            上次全量巡检 {{ dashboard && dashboard.last_patrol ? formatLocal(dashboard.last_patrol.ended_at) : '—' }}
+            上次全量巡检 {{ dashboard && dashboard.last_patrol ? formatLocalHm(dashboard.last_patrol.ended_at) : '—' }}
             · 最近快轮询 {{ dashboard && dashboard.last_recover_patrol ? formatLocalHm(dashboard.last_recover_patrol.ended_at) : '—' }}
           </span>
           <el-button v-if="me.role === 'admin'" size="small" link type="primary" :loading="patrolBusy" @click="triggerPatrolNow">立即巡检</el-button>
@@ -7092,7 +7094,7 @@ const legendRole = [
               <h2 style="margin: 0">设备中心</h2>
               <span style="color: #909399; font-size: 12px">登记新设备：探测 → 确认注册（两步）</span>
             </div>
-            <div style="display: flex; gap: 8px">
+            <div style="display: flex; gap: 8px; flex-wrap: wrap">
               <el-button v-if="me.role === 'admin'" plain @click="openTombDialog">忽略名单</el-button>
               <el-button type="primary" @click="openDeviceAdd('')">＋ 添加设备</el-button>
             </div>
@@ -7103,7 +7105,7 @@ const legendRole = [
             <el-col v-for="g in deviceOverview" :key="g.type" :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
               <el-card shadow="hover" class="cat-card" @click="openDeviceType(g.type)">
                 <div style="display: flex; align-items: center; justify-content: space-between">
-                  <span style="font-weight: 700; font-size: 15px">{{ g.label || g.type }}</span>
+                  <span class="cat-name" style="font-weight: 700; font-size: 15px">{{ g.label || g.type }}</span>
                   <el-tag size="small" type="info">共 {{ g.count }}</el-tag>
                 </div>
                 <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap">
@@ -9866,6 +9868,12 @@ const legendRole = [
         <el-tabs v-model="settingsTab">
           <el-tab-pane label="系统设置" name="system">
             <el-form v-if="settings" :model="settingsForm" label-width="160px" class="settings-grid-form">
+              <el-form-item label="版本">
+                <span>{{ versionLabel.text }}</span>
+                <span style="margin-left: 8px; color: #909399">
+                  {{ versionInfo ? (versionInfo.stage || '—') + ' / 来源 ' + (versionInfo.version_source || '—') : versionLabel.title }}
+                </span>
+              </el-form-item>
               <el-form-item label="位置规则">
                 <span>{{ settings.location_rule.format }}（{{ settings.location_rule.description }}）</span>
               </el-form-item>
@@ -11047,6 +11055,29 @@ const legendRole = [
 .detail-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .device-search { width: min(280px, 100%); }
 .detail-pager .el-pagination { flex-wrap: wrap; row-gap: 6px; }
+/* 1.2.7：状态栏长文本换行；品类卡名称过长省略，避免撑破卡片 */
+.device-status-bar > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.cat-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 1.2.7：设置页两列网格在中等宽度改单列（2×165px 容不下 160px label） */
+@media (max-width: 900px) {
+  .settings-grid-form.settings-grid-form { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 1.2.7 窄窗口（≤520px）：表单单列 + label 置顶；chips 换行；数字卡不溢出 */
+@media (max-width: 520px) {
+  .settings-grid-form.settings-grid-form { grid-template-columns: minmax(0, 1fr); }
+  .el-form--label-right .el-form-item { display: block; }
+  .el-form--label-right .el-form-item__label {
+    width: auto !important; justify-content: flex-start; padding: 0 0 2px;
+  }
+  .el-form--label-right .el-form-item__content { margin-left: 0 !important; }
+  .product-chips { flex-wrap: wrap; overflow-x: visible; }
+  .ov-num { font-size: 22px; min-width: 0; overflow-wrap: anywhere; }
+  /* 2 列在 380 宽下只剩 64px，标签会被挤成竖排；窄屏改单列 */
+  .device-stats-grid > .ov-card { flex: 1 1 100%; max-width: 100%; }
+  .ov-label, .ov-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
 .detail-range { color: #909399; font-size: 13px; }
 .shot-download { display: inline-block; text-decoration: none; }
 .shot-preview { width: 100%; height: 52vh; display: block; }
