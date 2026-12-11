@@ -9,13 +9,15 @@
 2. **P1-11**：列表/详情「客户端版本」=`client_app_version` 优先、回退 `sw_version`；`version_too_old` 仍读 `client_app_version`。
 3. **P1-12**：`require_node` 401 带 `NODE_TOKEN_INVALID` + hint；按节点去重 WARNING。
 4. **P2-13**：inventory/聚合 `stale`/`stale_since`（3×heartbeat）；Web 显示陈旧分钟 + 设备名/COM。
-5. 提交：`5ea8480 feat(tres): 1.2.4 写事务与探测分离 + 版本列 + token/电源告警`。
+5. 功能提交：`5ea8480 feat(tres): 1.2.4 写事务与探测分离 + 版本列 + token/电源告警`。
 
-## 验证
+## 验证（会话重建后复跑）
 
 - pytest：`692 passed`（exit 0）
+- 定向+reach 回归：`18 passed`（exit 0）
 - vite build：exit 0，`web/dist` 产物存在
 
 ## 状态
 
-停住等审；未 push、未部署。
+停住等审；本轮不 push / 不部署。
+（注：复建时 `origin/main` 已指向既有 HEAD；本轮仅刷新证据，不另 push。）

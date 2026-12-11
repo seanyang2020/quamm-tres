@@ -10,7 +10,7 @@ task_id: tres-1.2.4
   - `web/dist/index.html`
   - `web/dist/assets/index-GiS3fng8.css`（378.12 kB）
   - `web/dist/assets/index-D2x2fOpw.js`（1,358.32 kB）
-  - 日志：`✓ built in 7.25s`
+  - 日志：`✓ built in 6.09s`
 
 ## b. 改动文件清单
 
@@ -29,20 +29,23 @@ task_id: tres-1.2.4
 - `tests/test_node_display_client_version.py`（新）
 - `tests/test_require_node_token_hint.py`（新）
 - `tests/test_powerres_stale.py`（新）
+- `.AGENT_BRIDGE_PROGRESS.md` / `AGENT_BRIDGE_PROGRESS.md`
+- `.AGENT_BRIDGE_EVIDENCE.md` / `AGENT_BRIDGE_EVIDENCE.md`
 
 ## c. 版本/提交证据
 
 - `VERSION`：`1.2.4`
-- `git log -1 --oneline`：`42a8083 docs(bridge): tres-1.2.4 构建/测试验收证据`
+- `git log -1 --oneline`（写证据前）：`a2f719e docs(bridge): tres-1.2.4 证据指向最终 HEAD`
 - 功能提交：`5ea8480 feat(tres): 1.2.4 写事务与探测分离 + 版本列 + token/电源告警`
-- `git status --short`：干净（无未提交改动）
-- `git diff --stat 2ccfb0f..HEAD`：19 files（含 bridge 证据）
-- Gerrit change：无/不适用（本地 commit，未 push）
+- `git status --short`：仅本轮 bridge 进度/证据刷新（见随后 commit）
+- `git diff --stat 2ccfb0f..a2f719e`：19 files, +883/−252
+- Gerrit change：无/不适用（不另 push）
 
 ## d. 验证/自测
 
 - 命令：`.venv/bin/python -m pytest tests/ -q --tb=line`
 - 退出码：`0`
-- 结果：`692 passed, 138 warnings in 260.91s`
-- 基线：684 passed → 本轮 692 passed（新增用例通过）
-- 定向：`tests/test_comres_tx_isolation.py` 等 25 passed（含 register_reach / reach 回归）
+- 结果：`692 passed, 138 warnings in 206.09s`
+- 定向：`tests/test_comres_tx_isolation.py` + version/token/stale → `8 passed`（exit 0）
+- 回归：含 `tests/test_comres_reach.py` → `18 passed`（exit 0）
+- 构建：`cd web && npm run build` → exit `0`，`web/dist` 产物存在
