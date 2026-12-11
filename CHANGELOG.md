@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.8 — 控制台侧栏账号/版本显示 + 顶部设备类型 chips 折叠排序
+
+- **侧栏账号去重**：`me.name` 为空或与 `me.email` 相同（忽略大小写/前后空格）时只显示一行邮箱；有独立 name 时两行（name 加粗 + 邮箱小字）。邮箱单行 ellipsis + `title` 全量；`.user-box` 加 `min-width: 0`，避免撑出横向滚动。
+- **版本号不再卡在 `v…`**：登录成功（`me` 非空）后主动重拉 `/api/version` 并允许 1 次重试；loading 超过 3s 自动降级为 `v?`（title「版本号获取失败」）；点击 `.title-version` 可重试。版本号 `flex-shrink: 0; white-space: nowrap`，不被挤压截断。
+- **整页横向滚动收口**：`el-aside` / `el-main` 及内部容器 `min-width: 0`；`body/#app` `overflow-x: hidden`；长文本 `overflow-wrap: anywhere`。
+- **顶部机型 chips 频度折叠**：按 `score = (leased+occupied)*3 + total + 2*本机点击次数` 排序（同分 total 降序、再 type_code 字典序）；首行最多 5 个（含固定「全部」），其余进「更多类型 ▾」下拉；选中项若在折叠区则临时上提保证可见。本机点击权重存 `localStorage["tres.chipUse"]`。`.product-chips` 改为 `flex-wrap: wrap`，不再横向滑动。
+
+### 测试
+新增 `web/tests/chips.test.mjs`（`node --test`）：排序分数、折叠数量=5、选中上提、点击计数累加。
+
 ## 1.2.7 — 配置与凭据去代码化：会话密钥 / SMTP / 守卫范围 / 窄屏收口
 
 - **P0 会话密钥不再有默认值**：`session_secret` 旧默认串等于公开签名密钥（可离线伪造 admin cookie）。改为三级解析（`app/session_key.py`）：`RES_SESSION_SECRET`（或 `WEB_SESSION_SECRET`/`SESSION_SECRET`）> `RES_SESSION_SECRET_FILE` > `<RES_DATA_DIR>/session_secret.key`（首次启动生成，0600，重启复用）。升级后旧 cookie 失效需重新登录一次。

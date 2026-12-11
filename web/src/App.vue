@@ -12,6 +12,12 @@ import {
   filterDeviceOverview as prFilterDeviceOverview,
 } from './powerresDevices.js'
 import { appBase, appUrl } from './appBase.js'
+import {
+  CHIP_VISIBLE_MAX,
+  foldProductChips,
+  loadChipUse,
+  bumpChipUse,
+} from './productChips.js'
 
 const pages = [
   { key: 'devices', label: '设备中心' },
@@ -163,16 +169,19 @@ const deviceTotals = computed(() => {
     online: available + occupied,
   }
 })
-// 机型余量 chips：沿用 /api/dashboard.products（可用/已租）
+// 机型余量 chips：频度排序 + 首行最多 CHIP_VISIBLE_MAX（含「全部」），其余进下拉（1.2.8）
+const chipUseCounts = ref(loadChipUse())
+const productChipFold = computed(() => {
+  const products = (dashboard.value && dashboard.value.products) || []
+  return foldProductChips(products, selectedDeviceType.value, chipUseCounts.value, CHIP_VISIBLE_MAX)
+})
+/** 有机型数据才渲染整块（含「全部」行） */
 const productChips = computed(() => {
   const products = (dashboard.value && dashboard.value.products) || []
-  return products
-    .filter((p) => p && (p.total > 0 || p.available > 0 || p.leased > 0 || p.occupied > 0))
-    .map((p) => ({
-      type: p.type_code,
-      label: `${p.type_code} ${p.available || 0}/${p.leased || 0}`,
-    }))
+  return products.filter((p) => p && (p.total > 0 || p.available > 0 || p.leased > 0 || p.occupied > 0))
 })
+const visibleProductChips = computed(() => productChipFold.value.visible)
+const overflowProductChips = computed(() => productChipFold.value.overflow)
 const patrolBusy = ref(false)
 const deviceOverview = computed(() => {
   const map = new Map()
@@ -993,15 +1002,25 @@ const ptEditRow = ref({
   flash_method: 'db', feature_filter: [], db_project_name: '', db_features: [], db_probing: false,
 })
 
-// 版本信息在挂载时加载；1.2.7 起侧栏标题旁与「系统设置」各展示一处（同一 versionLabel）
+// 版本信息在挂载/登录后加载；1.2.7 起侧栏标题旁与「系统设置」各展示一处（同一 versionLabel）
 const versionInfo = ref(null)
 // 版本号三态：loading 显示 v…，ok 显示实际版本，error 显示 v?（绝不渲染半截 v）
+// 1.2.8：loading 超过 3s 自动降级为 v?，禁止无限 v…
 const versionLoadState = ref('loading')
+const VERSION_LOADING_TIMEOUT_MS = 3000
+let versionLoadTimer = null
 const versionLabel = computed(() => {
-  if (versionLoadState.value === 'loading') return { text: 'v…', title: '' }
+  if (versionLoadState.value === 'loading') return { text: 'v…', title: '正在获取版本号' }
   const v = versionInfo.value && String(versionInfo.value.version || '').trim()
   if (versionLoadState.value === 'ok' && v) return { text: `v${v}`, title: '' }
   return { text: 'v?', title: '版本号获取失败' }
+})
+/** 侧栏账号：name 空或与 email 相同（忽略大小写/空白）时只显示一行邮箱 */
+const userDisplay = computed(() => {
+  const email = String((me.value && me.value.email) || '').trim()
+  const name = String((me.value && me.value.name) || '').trim()
+  const showName = !!(name && name.toLowerCase() !== email.toLowerCase())
+  return { email, name, showName }
 })
 const healthInfo = ref(null)
 const ptCreateDialog = ref(false)
@@ -1478,6 +1497,25 @@ function goDevices() {
 function applyProductChip(typeCode) {
   if (!typeCode) return
   openDeviceDetail(typeCode, 'all')
+}
+/** 顶部 chip 点击：「全部」回概况；机型计入本机频度后进入明细 */
+function onProductChipClick(chip) {
+  if (!chip || chip.type == null || chip.isAll) {
+    backToOverview()
+    return
+  }
+  chipUseCounts.value = bumpChipUse(chip.type)
+  applyProductChip(chip.type)
+}
+function onOverflowChipCommand(typeCode) {
+  if (!typeCode) return
+  chipUseCounts.value = bumpChipUse(typeCode)
+  applyProductChip(typeCode)
+}
+function isProductChipActive(chip) {
+  if (!chip) return false
+  if (chip.type == null || chip.isAll) return selectedDeviceType.value === null
+  return selectedDeviceType.value === chip.type
 }
 /** 立即巡检：沿用批量探测（pending+offline），再刷新看板数据与设备列表 */
 async function triggerPatrolNow() {
@@ -6457,10 +6495,18 @@ async function doLogin() {
     await offerBrowserSave(me.value.email, token)
     loginToken.value = ''
     active.value = 'devices'
+    // 1.2.8：登录成功后主动重拉版本（含 1 次重试），避免侧栏卡在 v…
+    loadVersionInfo({ allowRetry: true })
+    loadHealthInfo()
     loadDashboard()
     loadDevices()
   } catch (e) { loginError.value = e.message }
 }
+
+// me 从空变为有值时（含刷新后 cookie 恢复以外的路径）再拉一次版本
+watch(me, (cur, prev) => {
+  if (cur && !prev) loadVersionInfo({ allowRetry: true })
+})
 
 async function doLogout() {
   try { await api('/api/auth/logout', { method: 'POST' }) } catch (e) { /* ignore */ }
@@ -6808,18 +6854,52 @@ async function savePtEdit() {
 
 function filterAudit(action) { auditAction.value = action || ''; loadAudit() }
 
-// ---- v0.16：版本信息在挂载时加载，供设置页「关于」展示 ----
-async function loadVersionInfo() {
+// ---- v0.16 / 1.2.8：版本信息加载（登录后重拉、允许 1 次重试、3s 降级、点击重试）----
+function clearVersionLoadTimer() {
+  if (versionLoadTimer != null) {
+    clearTimeout(versionLoadTimer)
+    versionLoadTimer = null
+  }
+}
+function armVersionLoadTimeout() {
+  clearVersionLoadTimer()
+  versionLoadTimer = setTimeout(() => {
+    versionLoadTimer = null
+    if (versionLoadState.value === 'loading') {
+      versionLoadState.value = 'error'
+      if (!versionInfo.value) versionInfo.value = null
+    }
+  }, VERSION_LOADING_TIMEOUT_MS)
+}
+async function fetchVersionOnce() {
+  const info = await api('/api/version')
+  const v = info && String(info.version || '').trim()
+  if (!v) throw new Error('empty version')
+  return info
+}
+async function loadVersionInfo(opts = {}) {
+  const allowRetry = opts.allowRetry !== false
   versionLoadState.value = 'loading'
+  armVersionLoadTimeout()
   try {
-    const info = await api('/api/version')
-    const v = info && String(info.version || '').trim()
-    versionInfo.value = v ? info : null
-    versionLoadState.value = v ? 'ok' : 'error'
+    let info
+    try {
+      info = await fetchVersionOnce()
+    } catch (e1) {
+      if (!allowRetry) throw e1
+      info = await fetchVersionOnce()
+    }
+    versionInfo.value = info
+    versionLoadState.value = 'ok'
   } catch (e) {
     versionInfo.value = null
     versionLoadState.value = 'error'
+  } finally {
+    clearVersionLoadTimer()
   }
+}
+function retryVersionInfo() {
+  loadVersionInfo({ allowRetry: true })
 }
 async function loadHealthInfo() {
   try { healthInfo.value = await api('/api/health') } catch (e) { healthInfo.value = null }
@@ -7011,24 +7091,31 @@ const legendRole = [
   </div>
 
   <!-- 主界面 -->
-  <el-container v-else style="height: 100vh">
-    <el-aside width="200px" style="border-right: 1px solid #eee; display: flex; flex-direction: column">
-      <div style="padding: 16px; font-weight: 700">
-        <span>Quamm TRES</span>
-        <span class="title-version" :title="versionLabel.title || undefined">{{ versionLabel.text }}</span>
+  <el-container v-else class="app-shell" style="height: 100vh">
+    <el-aside width="200px" class="app-aside" style="border-right: 1px solid #eee; display: flex; flex-direction: column">
+      <div class="app-brand">
+        <span class="app-brand-name">Quamm TRES</span>
+        <span
+          class="title-version"
+          :title="versionLabel.title || (versionLoadState !== 'ok' ? '点击重试' : undefined)"
+          @click="retryVersionInfo"
+        >{{ versionLabel.text }}</span>
       </div>
-      <el-menu :default-active="active === 'device' ? 'devices' : active" @select="switchPage" style="flex: 1">
+      <el-menu :default-active="active === 'device' ? 'devices' : active" @select="switchPage" style="flex: 1; min-width: 0">
         <el-menu-item v-for="p in pages.filter(x => !x.admin || me.role === 'admin')" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
       </el-menu>
       <div class="user-box">
-        <div style="font-weight: 600">{{ me.name || me.email }}</div>
-        <div style="font-size: 12px; color: #909399; word-break: break-all">{{ me.email }}</div>
+        <template v-if="userDisplay.showName">
+          <div class="user-name">{{ userDisplay.name }}</div>
+          <div class="user-email" :title="userDisplay.email">{{ userDisplay.email }}</div>
+        </template>
+        <div v-else class="user-email user-email-only" :title="userDisplay.email">{{ userDisplay.email }}</div>
         <el-tag size="small" :type="me.role === 'admin' ? 'danger' : 'info'" style="margin-top: 6px">{{ me.role }}</el-tag>
         <el-button size="small" style="margin-top: 8px; width: 100%" @click="doLogout">退出登录</el-button>
       </div>
     </el-aside>
 
-    <el-main>
+    <el-main class="app-main">
       <!-- 设备中心（默认页；旧看板路由已重定向至此） -->
       <div v-if="active === 'devices'">
         <div class="device-status-bar">
@@ -7079,13 +7166,32 @@ const legendRole = [
         </div>
         <div v-if="productChips.length" class="product-chips">
           <button
-            v-for="c in productChips"
-            :key="c.type"
+            v-for="c in visibleProductChips"
+            :key="c.type == null ? '__all_chip__' : c.type"
             type="button"
             class="product-chip"
-            :class="{ 'is-active': selectedDeviceType === c.type }"
-            @click="applyProductChip(c.type)"
+            :class="{ 'is-active': isProductChipActive(c) }"
+            @click="onProductChipClick(c)"
           >{{ c.label }}</button>
+          <el-dropdown
+            v-if="overflowProductChips.length"
+            trigger="click"
+            @command="onOverflowChipCommand"
+          >
+            <button type="button" class="product-chip product-chip-more">
+              更多类型 ▾
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                  v-for="c in overflowProductChips"
+                  :key="c.type"
+                  :command="c.type"
+                  :class="{ 'is-active-item': selectedDeviceType === c.type }"
+                >{{ c.label }}</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
         <!-- 概况 -->
         <div v-if="!selectedDeviceType">
@@ -10948,12 +11054,35 @@ const legendRole = [
 .auth-card { width: 420px; }
 .auth-card h2 { margin-top: 0; }
 .err { color: #f56c6c; font-size: 13px; }
-/* 主内容区允许收缩到视口宽度内，避免整页出现横向滚动条 */
+/* 1.2.8：侧栏/主区允许收缩，禁止整页横向滚动；长文本 anywhere 换行 */
+.app-shell,
+.app-aside,
+.app-main,
+.el-aside,
 .el-main { min-width: 0; }
-.user-box { padding: 12px 16px; border-top: 1px solid #eee; }
-.mono { font-family: Consolas, Monaco, "Courier New", monospace; font-size: 12px; word-break: break-all; }
+.app-main,
+.el-main { overflow-x: hidden; }
+.app-brand {
+  display: flex; align-items: baseline; gap: 0; padding: 16px; font-weight: 700;
+  min-width: 0;
+}
+.app-brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-box {
+  padding: 12px 16px; border-top: 1px solid #eee;
+  min-width: 0; overflow: hidden;
+}
+.user-name { font-weight: 600; overflow-wrap: anywhere; }
+.user-email {
+  font-size: 12px; color: #909399;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.user-email-only { font-weight: 600; color: #303133; }
+.mono { font-family: Consolas, Monaco, "Courier New", monospace; font-size: 12px; word-break: break-all; overflow-wrap: anywhere; }
 .mail-preview { background: #f5f7fa; border: 1px solid #e4e7ed; border-radius: 4px; padding: 12px; max-height: 260px; overflow: auto; font-family: Consolas, Monaco, "Courier New", monospace; font-size: 12px; white-space: pre-wrap; }
-.title-version { margin-left: 6px; font-size: 11px; font-weight: 400; color: #909399; }
+.title-version {
+  margin-left: 6px; font-size: 11px; font-weight: 400; color: #909399;
+  flex-shrink: 0; white-space: nowrap; cursor: pointer; user-select: none;
+}
 .device-status-bar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
   background: #f5f7fa; border: 1px solid #ebeef5; border-radius: 6px;
@@ -11038,8 +11167,8 @@ const legendRole = [
 .ov-idle { color: #16a34a; }
 .ov-comres { color: #111827; }
 .product-chips {
-  display: flex; flex-wrap: nowrap; gap: 8px; overflow-x: auto; padding: 2px 0 8px;
-  -webkit-overflow-scrolling: touch;
+  display: flex; flex-wrap: wrap; gap: 8px; overflow-x: visible; padding: 2px 0 8px;
+  min-width: 0; max-width: 100%;
 }
 .product-chip {
   flex: 0 0 auto; border: 1px solid #dcdfe6; background: #fff; color: #606266;
@@ -11047,6 +11176,7 @@ const legendRole = [
 }
 .product-chip:hover { border-color: #409eff; color: #409eff; }
 .product-chip.is-active { border-color: #409eff; background: #ecf5ff; color: #409eff; }
+.product-chip-more { color: #909399; }
 .cat-card { cursor: pointer; transition: box-shadow .2s, border-color .2s, transform .2s; }
 .cat-card:hover { box-shadow: 0 6px 18px rgba(64, 158, 255, .18); border-color: #409eff; transform: translateY(-2px); }
 .search-match { color: #409eff; font-size: 13px; white-space: nowrap; }
