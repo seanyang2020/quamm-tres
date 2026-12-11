@@ -883,7 +883,7 @@ def _is_absolute_project_path(path: str) -> bool:
     raw = (path or "").strip()
     if not raw:
         return False
-    if raw.startswith("http://") or raw.startswith("https://"):
+    if db_source.is_http_url(raw):
         return True
     if raw.startswith("\\\\") or raw.startswith("//"):
         return True

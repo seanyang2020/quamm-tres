@@ -23,22 +23,20 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
+import tomllib
 import urllib.error
 import urllib.request
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from app.domain.catalog import DomainError
 from app.utils import utcnow
 
 logger = logging.getLogger(__name__)
 
-SOURCES = {
-    "daily": "http://172.16.1.201/Daily/XOS/",
-    "release": "http://172.16.1.201/release/XOS/",
-}
-DEFAULT_TIMEOUT = 8
 MAX_VERSION = 2000
-PACKAGE_RE = re.compile(r"CURRENT[^\s]*\.tar\.gz$", re.IGNORECASE)
 _HREF_RE = re.compile(r'href="([^"]+)"')
 _IPV4_RE = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})([/\\].*)?$")
 _DATE_TOKEN_RE = re.compile(r"^(?:\d{8}|\d{4}-\d{2}-\d{2})$")
@@ -48,6 +46,239 @@ _SIZE_RE = re.compile(
     r'href="([^"]+\.tar\.gz)"[^<]*</a>\s+\S+\s+\S+\s+(\d+)',
     re.IGNORECASE,
 )
+
+# ---------------- DB 源配置（地址只来自配置，代码层只有非地址默认值） ----------------
+
+_HTTP_SCHEME = "http://"  # config-literal: URL scheme 前缀，非固定地址
+_DB_SOURCES_HINT = (
+    "请设置 RES_DB_SOURCES（形如 daily=<地址>;release=<地址>），"
+    "或 RES_DB_SOURCES_FILE 指向 TOML（默认 /etc/quamm-tres/db_sources.toml），"
+    "或旧变量 RES_XOS_BASE_URL。"
+)
+# 进程内缓存：环境变量/启动参数变更须重启；配置文件按 TTL 重读。
+# 测试或显式 reload 时调用 clear_sources_cache() 立即失效。
+_sources_cache: dict = {"expires": 0.0, "sources": {}, "base": ""}
+
+
+def is_http_url(value: str) -> bool:
+    """是否为带主机的 http(s) URL（可安全拼接子路径）。"""
+    parsed = urlparse(str(value or ""))
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _env_or_setting(env_key: str, attr: str) -> str:
+    """环境变量优先于 Settings（Settings 在进程启动时载入）。"""
+    from app.config import settings
+
+    value = os.environ.get(env_key)
+    if value is None or not str(value).strip():
+        value = getattr(settings, attr, "")
+    return str(value or "").strip()
+
+
+def _ensure_trailing_slash(url: str) -> str:
+    return url if url.endswith("/") else url + "/"
+
+
+def _parse_env_sources(raw: str) -> dict[str, str]:
+    """解析 RES_DB_SOURCES：daily=<地址>;release=<地址>。"""
+    out: dict[str, str] = {}
+    for chunk in raw.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            raise DomainError(
+                "DB_SOURCES_CONFIG_INVALID",
+                "RES_DB_SOURCES 格式错误，应为 alias=<地址>;alias=<地址>",
+                {"field": "RES_DB_SOURCES"},
+            )
+        alias, url = (part.strip() for part in chunk.split("=", 1))
+        if not alias or not is_http_url(url):
+            raise DomainError(
+                "DB_SOURCES_CONFIG_INVALID",
+                f"RES_DB_SOURCES 别名/地址非法：{alias or chunk}",
+                {"field": "RES_DB_SOURCES", "alias": alias},
+            )
+        if alias in out:
+            raise DomainError(
+                "DB_SOURCES_CONFIG_INVALID",
+                f"RES_DB_SOURCES 别名重复：{alias}",
+                {"field": "RES_DB_SOURCES", "alias": alias},
+            )
+        out[alias] = _ensure_trailing_slash(url)
+    if not out:
+        raise DomainError(
+            "DB_SOURCES_CONFIG_INVALID",
+            "RES_DB_SOURCES 为空",
+            {"field": "RES_DB_SOURCES"},
+        )
+    return out
+
+
+def _load_toml_sources(path: Path) -> tuple[dict[str, str], str]:
+    """读取 TOML 配置，返回 (sources, base)；文件不存在视为未配置。"""
+    try:
+        with path.open("rb") as fp:
+            data = tomllib.load(fp)
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise DomainError(
+            "DB_SOURCES_CONFIG_INVALID",
+            f"RES_DB_SOURCES_FILE 解析失败（{path}）：{exc}",
+            {"field": "RES_DB_SOURCES_FILE", "path": str(path)},
+        )
+    if not isinstance(data, dict):
+        raise DomainError(
+            "DB_SOURCES_CONFIG_INVALID",
+            "RES_DB_SOURCES_FILE 顶层必须是 table",
+            {"field": "RES_DB_SOURCES_FILE"},
+        )
+    base = str(data.get("base") or "").strip()
+    raw_sources = data.get("sources") or {}
+    if not isinstance(raw_sources, dict):
+        raise DomainError(
+            "DB_SOURCES_CONFIG_INVALID",
+            "RES_DB_SOURCES_FILE 的 [sources] 必须是 table",
+            {"field": "RES_DB_SOURCES_FILE.sources"},
+        )
+    sources: dict[str, str] = {}
+    for alias, url in raw_sources.items():
+        name = str(alias).strip()
+        if not name or not is_http_url(str(url)):
+            raise DomainError(
+                "DB_SOURCES_CONFIG_INVALID",
+                f"RES_DB_SOURCES_FILE 别名/地址非法：{name}",
+                {"field": "RES_DB_SOURCES_FILE.sources", "alias": name},
+            )
+        sources[name] = _ensure_trailing_slash(str(url).strip())
+    return sources, base
+
+
+def _first_base(sources: dict[str, str]) -> str:
+    alias = "daily" if "daily" in sources else sorted(sources)[0]
+    return sources[alias].rstrip("/")
+
+
+def _resolve_sources() -> tuple[dict[str, str], str]:
+    """固定优先级：RES_DB_SOURCES > TOML > RES_XOS_BASE_URL > 无默认地址。"""
+    env_raw = _env_or_setting("RES_DB_SOURCES", "db_sources")
+    if env_raw:
+        sources = _parse_env_sources(env_raw)
+        return sources, _first_base(sources)
+
+    file_raw = _env_or_setting("RES_DB_SOURCES_FILE", "db_sources_file")
+    if file_raw:
+        sources, base = _load_toml_sources(Path(file_raw))
+        if sources:
+            return sources, base.rstrip("/") or _first_base(sources)
+
+    old = _env_or_setting("RES_XOS_BASE_URL", "xos_base_url")
+    if old:
+        if not is_http_url(old):
+            raise DomainError(
+                "DB_SOURCES_CONFIG_INVALID",
+                "RES_XOS_BASE_URL 必须是 http(s) 地址",
+                {"field": "RES_XOS_BASE_URL"},
+            )
+        return {"daily": _ensure_trailing_slash(old)}, old.rstrip("/")
+
+    return {}, ""
+
+
+def _cached_sources() -> dict:
+    ttl = 60
+    try:
+        from app.config import settings
+
+        ttl = max(0, int(settings.db_resolve_cache_ttl_s))
+    except Exception:
+        pass
+    now = time.monotonic()
+    if now < float(_sources_cache["expires"]):
+        return _sources_cache
+    sources, base = _resolve_sources()
+    _sources_cache.update(sources=sources, base=base, expires=now + ttl)
+    return _sources_cache
+
+
+def clear_sources_cache() -> None:
+    """配置变更后手动失效（进程重启也会自然重建）。"""
+    _sources_cache.update(expires=0.0, sources={}, base="")
+
+
+def get_sources() -> dict[str, str]:
+    """返回 {别名: 源根 URL}。进程内缓存；配置变更需重启（或 clear_sources_cache）。"""
+    return dict(_cached_sources()["sources"])
+
+
+def get_sources_info() -> dict:
+    """/api/health 用：只回别名/是否配置/base；配置损坏也不让 health 500。"""
+    try:
+        cached = _cached_sources()
+    except DomainError as exc:
+        return {"configured": False, "aliases": [], "base": "", "error": exc.code}
+    return {
+        "configured": bool(cached["sources"]),
+        "aliases": sorted(cached["sources"]),
+        "base": cached["base"],
+    }
+
+
+def validate_sources_config() -> dict:
+    """启动校验：配置非法直接报字段名；未配置不算错误（启动不崩）。"""
+    sources, base = _resolve_sources()
+    return {"configured": bool(sources), "aliases": sorted(sources), "base": base}
+
+
+def require_sources() -> dict[str, str]:
+    """所有 DB 源操作入口：未配置即 DB_ROOT_NOT_CONFIGURED（带配置提示）。"""
+    sources = get_sources()
+    if not sources:
+        raise DomainError(
+            "DB_ROOT_NOT_CONFIGURED",
+            "DB 源未配置。" + _DB_SOURCES_HINT,
+            {"hint": _DB_SOURCES_HINT, "configured": False},
+        )
+    return sources
+
+
+def _default_alias(sources: dict[str, str] | None = None) -> str:
+    sources = sources if sources is not None else get_sources()
+    return "daily" if "daily" in sources else sorted(sources)[0]
+
+
+def _http_timeout(timeout: int | float | None = None) -> float:
+    if timeout is not None:
+        return float(timeout)
+    from app.config import settings
+
+    return float(settings.db_http_timeout_s)
+
+
+def _max_candidates() -> int:
+    from app.config import settings
+
+    return max(1, int(settings.db_max_candidates))
+
+
+@lru_cache(maxsize=8)
+def _compiled_package_re(pattern: str):
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise DomainError(
+            "DB_PACKAGE_PATTERN_INVALID",
+            f"db_package_pattern 非法：{exc}",
+            {"field": "RES_DB_PACKAGE_PATTERN"},
+        )
+
+
+def _package_re():
+    from app.config import settings
+
+    return _compiled_package_re(settings.db_package_pattern)
 def _default_work_root() -> Path:
     """运行时目录：优先 ``settings.data_dir``（部署到 /opt 后 release 目录只读）。
 
@@ -74,53 +305,46 @@ XOSADB2UPDATE_PATH = "/usr/local/bin/xosadb2update"
 # ---------------- 路径智能适配 ----------------
 
 def _xos_base_url() -> str:
-    try:
-        from app.config import settings
-
-        base = (settings.xos_base_url or SOURCES["daily"]).rstrip("/") + "/"
-        return base
-    except Exception:
-        return SOURCES["daily"]
-
-
-def _ensure_trailing_slash(url: str) -> str:
-    return url if url.endswith("/") else url + "/"
+    """默认源根（相对工程名拼到这里）；来自配置，未配置即报错。"""
+    sources = require_sources()
+    return _ensure_trailing_slash(sources[_default_alias(sources)])
 
 
 def _lan_to_http(spec: str) -> str | None:
-    """把局域网路径归一为 http://host/path/；无法识别返回 None。"""
+    """把局域网路径归一为 http scheme 的地址；无法识别返回 None。"""
     raw = (spec or "").strip()
     if not raw:
         return None
     # smb://host/path
     if raw.lower().startswith("smb://"):
         rest = raw[6:].lstrip("/")
-        return _ensure_trailing_slash("http://" + rest.replace("\\", "/"))
+        return _ensure_trailing_slash(_HTTP_SCHEME + rest.replace("\\", "/"))
     # \\host\path 或 //host/path
     if raw.startswith("\\\\") or raw.startswith("//"):
         rest = raw.lstrip("\\/").replace("\\", "/")
-        return _ensure_trailing_slash("http://" + rest)
+        return _ensure_trailing_slash(_HTTP_SCHEME + rest)
     # host\path（含反斜杠）
     if "\\" in raw:
-        return _ensure_trailing_slash("http://" + raw.replace("\\", "/"))
-    # 172.16.1.201/Daily/... 或 172.16.1.201
+        return _ensure_trailing_slash(_HTTP_SCHEME + raw.replace("\\", "/"))
+    # <主机>/Daily/... 或裸 IPv4
     m = _IPV4_RE.match(raw)
     if m:
         host, path = m.group(1), (m.group(2) or "").replace("\\", "/")
-        return _ensure_trailing_slash("http://" + host + path)
+        return _ensure_trailing_slash(_HTTP_SCHEME + host + path)
     return None
 
 
 def normalize_source(spec: str | None = None, project_path: str | None = None) -> dict:
     """把用户给的 DB 目录规格归一为 {base_url, project_url}。
 
-    接受：源别名 daily/release；完整 http(s) URL；缺省回退 daily。
+    接受：配置中的源别名；完整 http(s) URL；局域网地址；缺省回退首个别名（优先 daily）。
     project_path 可为多级（如 XOS_SDK_Daily/10xv_lv），拼到 base 下。
     """
-    spec = (spec or "daily").strip()
-    if spec in SOURCES:
-        base = SOURCES[spec]
-    elif spec.startswith("http://") or spec.startswith("https://"):
+    sources = require_sources()
+    spec = (spec or _default_alias(sources)).strip()
+    if spec in sources:
+        base = sources[spec]
+    elif is_http_url(spec):
         base = _ensure_trailing_slash(spec)
     else:
         lan = _lan_to_http(spec)
@@ -129,7 +353,7 @@ def normalize_source(spec: str | None = None, project_path: str | None = None) -
         else:
             raise DomainError(
                 "INVALID_SOURCE",
-                f"无法识别的 DB 源：{spec}（用 daily/release 或完整 URL）",
+                f"无法识别的 DB 源：{spec}（用 {'/'.join(sorted(sources))} 或完整 URL）",
             )
 
     project_url = None
@@ -147,12 +371,13 @@ def normalize_project_spec(spec: str | None) -> dict:
     - 完整 http(s) / 局域网地址：归一为 http URL（末尾 /）
     - 相对工程名（含多级）：拼到 xos_base_url 下
     """
+    sources = require_sources()
     raw = (spec or "").strip()
     if not raw:
         raise DomainError("PRODUCT_NO_DB_PROJECT", "db_project_name 为空，无法定位 DB 工程")
 
-    if raw in SOURCES:
-        base = SOURCES[raw]
+    if raw in sources:
+        base = sources[raw]
         return {
             "source": raw,
             "base_url": base,
@@ -160,7 +385,7 @@ def normalize_project_spec(spec: str | None) -> dict:
             "normalized": raw,
         }
 
-    if raw.startswith("http://") or raw.startswith("https://"):
+    if is_http_url(raw):
         url = _ensure_trailing_slash(raw)
         return {
             "source": url,
@@ -183,7 +408,7 @@ def normalize_project_spec(spec: str | None) -> dict:
     rel = raw.strip("/")
     project_url = base + rel + "/"
     return {
-        "source": "daily",
+        "source": _default_alias(sources),
         "base_url": base,
         "project_url": project_url,
         "normalized": rel,
@@ -231,7 +456,8 @@ def _tokenize_name(name: str) -> list[str]:
 
 # ---------------- HTTP 基础 ----------------
 
-def _http(url: str, timeout: int = DEFAULT_TIMEOUT) -> str:
+def _http(url: str, timeout: int | float | None = None) -> str:
+    timeout = _http_timeout(timeout)
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="ignore")
@@ -239,7 +465,8 @@ def _http(url: str, timeout: int = DEFAULT_TIMEOUT) -> str:
         raise DomainError("SOURCE_UNREACHABLE", f"无法访问 {url}：{e}")
 
 
-def url_ok(url: str, timeout: int = DEFAULT_TIMEOUT) -> bool:
+def url_ok(url: str, timeout: int | float | None = None) -> bool:
+    timeout = _http_timeout(timeout)
     try:
         req = urllib.request.Request(url, method="HEAD")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -267,7 +494,7 @@ def list_projects(base_url: str) -> list[str]:
 def _analyze(target: str) -> dict:
     entries = _entries(target)
     subdirs = [e["name"] for e in entries if e["is_dir"]]
-    packages = [e["name"] for e in entries if not e["is_dir"] and PACKAGE_RE.search(e["name"])]
+    packages = [e["name"] for e in entries if not e["is_dir"] and _package_re().search(e["name"])]
     numeric = sorted({int(s) for s in subdirs if s.isdigit()}, reverse=True)
     return {
         "subdirs": subdirs, "numeric_versions": numeric,
@@ -324,7 +551,8 @@ def find_versions(project_url: str, version: int | None = None) -> dict:
     if probe["numeric_versions"]:
         top = probe["numeric_versions"][0]
         return {"selected": top, "version_url": project_url + f"{top}/",
-                "all_versions": probe["numeric_versions"], "strategy": "listing"}
+                "all_versions": probe["numeric_versions"][:_max_candidates()],
+                "strategy": "listing"}
 
     top = _binary_search_highest(project_url)
     if top is None:
@@ -405,7 +633,7 @@ def list_packages(
         if href in ("../", "./", "/") or href.startswith("?") or href.endswith("/"):
             continue
         name = href.rstrip("/")
-        if not PACKAGE_RE.search(name):
+        if not _package_re().search(name):
             continue
         if not matches_features(name, features):
             continue
@@ -418,7 +646,7 @@ def list_packages(
     if select_best:
         best = select_best_package(out)
         return [best] if best else out
-    return out
+    return out[:_max_candidates()]
 
 
 # ---------------- 设备当前 DB 版本 ----------------

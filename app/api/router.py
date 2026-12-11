@@ -1276,10 +1276,12 @@ def patrol_runs(session: Session = Depends(get_session)):
 @router.get("/health")
 def health(session: Session = Depends(get_session)):
     last = session.query(PatrolRun).order_by(PatrolRun.ended_at.desc()).first()
-    from app import runtime
+    from app import db_source, runtime
     return {
         "status": "ok",
         "version": get_version(),
+        # 1.2.5 第三批：只暴露别名/是否配置/base；未配置时前端可提示管理员补配置
+        "db_sources": db_source.get_sources_info(),
         "last_patrol_at": _iso(last.ended_at) if last else None,
         "started_at": _iso(runtime.STARTED_AT),
         "uptime_seconds": round(runtime.uptime_seconds(), 1),

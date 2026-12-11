@@ -154,3 +154,27 @@ def relax_heartbeat_frequency_by_default(monkeypatch, request):
     if request.node.get_closest_marker("heartbeat_freq"):
         return
     monkeypatch.setattr(comres_mod, "check_heartbeat_frequency", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def db_sources_configured_for_tests(monkeypatch):
+    """1.2.5 第三批：测试统一注入中性 DB 源，不依赖内网 IP / 部署配置。
+
+    tests/test_db_sources_config.py 的同名场景 fixture 会在本 fixture 之后覆盖为
+    「全缺 / 仅文件 / 仅旧变量」等隔离场景。
+    """
+    from app import db_source
+    from app.config import settings
+
+    for key in ("RES_DB_SOURCES", "RES_DB_SOURCES_FILE", "RES_XOS_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        settings,
+        "db_sources",
+        "daily=http://db.example.test/Daily/XOS/;release=http://db.example.test/release/XOS/",
+    )
+    monkeypatch.setattr(settings, "db_sources_file", "/nonexistent/db_sources.toml")
+    monkeypatch.setattr(settings, "xos_base_url", "")
+    db_source.clear_sources_cache()
+    yield
+    db_source.clear_sources_cache()

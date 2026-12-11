@@ -4,45 +4,40 @@ from __future__ import annotations
 from app import db_source
 
 
-def test_normalize_project_spec_relative(monkeypatch):
-    monkeypatch.setattr(
-        "app.config.settings.xos_base_url", "http://172.16.1.201/Daily/XOS"
-    )
+def test_normalize_project_spec_relative():
+    """相对工程名拼到配置的 daily 源根（测试源由 conftest 注入，不依赖内网 IP）。"""
     r = db_source.normalize_project_spec("esl2")
     assert r["normalized"] == "esl2"
-    assert r["project_url"] == "http://172.16.1.201/Daily/XOS/esl2/"
+    assert r["project_url"] == "http://db.example.test/Daily/XOS/esl2/"
     assert r["source"] == "daily"
 
 
-def test_normalize_project_spec_nested_relative(monkeypatch):
-    monkeypatch.setattr(
-        "app.config.settings.xos_base_url", "http://172.16.1.201/Daily/XOS"
-    )
+def test_normalize_project_spec_nested_relative():
     r = db_source.normalize_project_spec("XOS_SDK_Daily/10xv_lv")
     assert r["normalized"] == "XOS_SDK_Daily/10xv_lv"
     assert r["project_url"].endswith("/XOS_SDK_Daily/10xv_lv/")
 
 
 def test_normalize_project_spec_http_url():
-    r = db_source.normalize_project_spec("http://172.16.1.201/Daily/XOS/esl2")
-    assert r["project_url"] == "http://172.16.1.201/Daily/XOS/esl2/"
-    assert r["normalized"] == "http://172.16.1.201/Daily/XOS/esl2/"
+    r = db_source.normalize_project_spec("http://db.example.test/Daily/XOS/esl2")
+    assert r["project_url"] == "http://db.example.test/Daily/XOS/esl2/"
+    assert r["normalized"] == "http://db.example.test/Daily/XOS/esl2/"
 
 
 def test_normalize_project_spec_lan_unc():
-    r = db_source.normalize_project_spec(r"\\172.16.1.201\Daily\XOS\esl2")
-    assert r["project_url"] == "http://172.16.1.201/Daily/XOS/esl2/"
+    r = db_source.normalize_project_spec(r"\\192.0.2.10\Daily\XOS\esl2")
+    assert r["project_url"] == "http://192.0.2.10/Daily/XOS/esl2/"
     assert r["normalized"].startswith("http://")
 
 
 def test_normalize_project_spec_lan_ipv4_path():
-    r = db_source.normalize_project_spec("172.16.1.201/Daily/XOS/moto_ld_102d")
-    assert r["project_url"] == "http://172.16.1.201/Daily/XOS/moto_ld_102d/"
+    r = db_source.normalize_project_spec("192.0.2.10/Daily/XOS/moto_ld_102d")
+    assert r["project_url"] == "http://192.0.2.10/Daily/XOS/moto_ld_102d/"
 
 
 def test_normalize_project_spec_smb():
-    r = db_source.normalize_project_spec("smb://172.16.1.201/Daily/XOS/esl2")
-    assert r["project_url"] == "http://172.16.1.201/Daily/XOS/esl2/"
+    r = db_source.normalize_project_spec("smb://192.0.2.10/Daily/XOS/esl2")
+    assert r["project_url"] == "http://192.0.2.10/Daily/XOS/esl2/"
 
 
 def test_normalize_project_spec_alias():

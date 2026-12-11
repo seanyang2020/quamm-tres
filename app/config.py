@@ -84,7 +84,15 @@ class Settings(BaseSettings):
     knock_projects: list = []                   # knock 名单（type/project/any，settings KV JSON）
 
     # 固件下载 / 刷机（v0.14，复用现成工具，不重新实现）
-    xos_base_url: str = "http://172.16.1.201/Daily/XOS"  # DB 目录根（末尾无 /）
+    # 1.2.5 第三批：地址不再写在代码里。旧变量 RES_XOS_BASE_URL 继续支持，但无默认地址。
+    xos_base_url: str = ""
+    # DB 源配置（地址只能来自 RES_DB_SOURCES / RES_DB_SOURCES_FILE / RES_XOS_BASE_URL）
+    db_sources: str = ""                              # RES_DB_SOURCES: alias=<地址>;alias=<地址>
+    db_sources_file: str = "/etc/quamm-tres/db_sources.toml"
+    db_resolve_cache_ttl_s: int = 60                  # 源配置缓存 TTL；环境变量变更须重启进程
+    db_max_candidates: int = 5                        # 版本/包候选上限（非地址）
+    db_http_timeout_s: float = 8.0                    # DB 目录 HTTP 超时（非地址）
+    db_package_pattern: str = r"CURRENT.*\.(tar\.gz|tgz)$"  # 兼容 .tgz（非地址）
     # v0.28.3：默认取当前用户 ~/bin/dbxostest.py，换机器部署不用改代码（env 可覆盖）
     dbxostest_path: str = str(Path.home() / "bin" / "dbxostest.py")  # 下载 + 刷写编排器
     python_bin: str = "python3"
@@ -130,8 +138,8 @@ class Settings(BaseSettings):
     # Web 会话 cookie（HttpOnly，8 小时）签名密钥；生产可用环境变量覆盖
     session_secret: str = "quamm-tres-local-session-secret"
     web_session_hours: int = 8
-    # 发凭据邮件里 MCP 配置对外暴露的地址
-    mcp_public_url: str = "http://172.16.10.25:9100/mcp/"
+    # 发凭据邮件里 MCP 配置对外暴露的地址（无默认地址，由 RES_MCP_PUBLIC_URL 提供）
+    mcp_public_url: str = ""
 
     # COMRes 无效资源清理（t942）：worker 定时 prune；默认 60s（60s 心跳节点约 3min 落 offline）
     comres_prune_enabled: bool = True
