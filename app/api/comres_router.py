@@ -4,19 +4,37 @@
 占用方 allocated-heartbeat、资源视图 resources：Web 登录（管理面）。
 客户端自助申请 apply / 轮询：无需登录（限流）；审批与设置：登录 cookie。
 旧 /api/wirelog/* 保持不变。
+
+1.2.5：写端点 async + 独立 to_thread 限流器；XFF 仅可信代理采信；
+pending apply → 202。
 """
 from __future__ import annotations
 
+import ipaddress
+from functools import lru_cache, partial
+
+import anyio
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.db import get_session
 from app.domain import comres, comres_apply, comres_prune, node_res
 from app.domain.catalog import DomainError
 from app import web_auth
 
 router = APIRouter(prefix="/comres")
+
+_write_limiter: anyio.CapacityLimiter | None = None
+
+
+def _get_write_limiter() -> anyio.CapacityLimiter:
+    global _write_limiter
+    if _write_limiter is None:
+        n = int(getattr(settings, "comres_write_concurrency", 8) or 8)
+        _write_limiter = anyio.CapacityLimiter(max(1, n))
+    return _write_limiter
 
 
 def _bearer(authorization: str | None) -> str:
@@ -34,8 +52,14 @@ def _domain_http(fn, *args, **kwargs):
                 status_code=409,
                 content=node_res.resource_detached_http_body(e),
             )
-        if e.code == "COMRES_RATE_LIMITED":
+        if e.code in ("COMRES_RATE_LIMITED", "COMRES_HEARTBEAT_TOO_FREQUENT"):
             raise HTTPException(status_code=429, detail={
+                "code": e.code, "message": e.message, "detail": e.detail})
+        if "CONFLICT" in e.code or e.code == "COMRES_PORT_CONFLICT":
+            raise HTTPException(status_code=409, detail={
+                "code": e.code, "message": e.message, "detail": e.detail})
+        if e.code == "COMRES_ENROLL_UNAUTHORIZED":
+            raise HTTPException(status_code=401, detail={
                 "code": e.code, "message": e.message, "detail": e.detail})
         status = 401 if "UNAUTHORIZED" in e.code or "RETIRED" in e.code else (
             404 if "NOT_FOUND" in e.code else 400)
@@ -43,37 +67,81 @@ def _domain_http(fn, *args, **kwargs):
             "code": e.code, "message": e.message, "detail": e.detail})
 
 
-def _client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or None
+@lru_cache(maxsize=8)
+def _parse_trusted_proxies(raw: str) -> tuple[ipaddress._BaseNetwork, ...]:
+    if not raw:
+        return ()
+    nets: list[ipaddress._BaseNetwork] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _trusted_proxy_networks() -> tuple[ipaddress._BaseNetwork, ...]:
+    raw = (getattr(settings, "tres_trusted_proxies", None) or "").strip()
+    return _parse_trusted_proxies(raw)
+
+
+def _peer_ip(request: Request) -> str | None:
     if request.client:
         return request.client.host
     return None
 
 
+def _client_ip(request: Request) -> str | None:
+    """仅当 peer 落在 TRES_TRUSTED_PROXIES 时采信 X-Forwarded-For；否则用 peer。"""
+    peer = _peer_ip(request)
+    forwarded = request.headers.get("x-forwarded-for")
+    if not forwarded or not peer:
+        return peer
+    trusted = _trusted_proxy_networks()
+    if not trusted:
+        return peer
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_addr in net for net in trusted):
+        return peer
+    return forwarded.split(",")[0].strip() or peer
+
+
+async def _run_write(fn, *args, **kwargs):
+    """comres 写路径：独立 CapacityLimiter，避免占满默认 anyio 线程池。"""
+    return await anyio.to_thread.run_sync(
+        partial(_domain_http, fn, *args, **kwargs),
+        limiter=_get_write_limiter(),
+    )
+
+
 @router.post("/register")
-def register(authorization: str | None = Header(default=None),
-             payload: dict = Body(...),
-             session: Session = Depends(get_session)):
+async def register(authorization: str | None = Header(default=None),
+                   payload: dict = Body(...),
+                   session: Session = Depends(get_session)):
     token = _bearer(authorization)
-    return _domain_http(comres.register, session, token, payload)
+    return await _run_write(comres.register, session, token, payload)
 
 
 @router.post("/unregister")
-def unregister(authorization: str | None = Header(default=None),
-               payload: dict = Body(...),
-               session: Session = Depends(get_session)):
+async def unregister(authorization: str | None = Header(default=None),
+                     payload: dict = Body(...),
+                     session: Session = Depends(get_session)):
     token = _bearer(authorization)
-    return _domain_http(comres.unregister, session, token, payload)
+    return await _run_write(comres.unregister, session, token, payload)
 
 
 @router.post("/heartbeat")
-def heartbeat(authorization: str | None = Header(default=None),
-              payload: dict = Body(...),
-              session: Session = Depends(get_session)):
+async def heartbeat(authorization: str | None = Header(default=None),
+                    payload: dict = Body(...),
+                    session: Session = Depends(get_session)):
     token = _bearer(authorization)
-    return _domain_http(comres.heartbeat, session, token, payload)
+    return await _run_write(comres.heartbeat, session, token, payload)
 
 
 @router.post("/allocated-heartbeat")
@@ -187,20 +255,38 @@ def post_reachability(payload: dict = Body(default={}),
 # ---------------- 客户端自助申请（无需登录，限流） ----------------
 
 @router.post("/apply")
-def post_apply(request: Request,
-               payload: dict = Body(...),
-               session: Session = Depends(get_session)):
-    ip = _client_ip(request)
-    _domain_http(comres_apply.check_rate_limit, f"apply:{ip or 'unknown'}")
-    return _domain_http(comres_apply.apply_client, session, payload, source_ip=ip)
+async def post_apply(request: Request,
+                     payload: dict = Body(...),
+                     session: Session = Depends(get_session),
+                     x_tres_enroll_token: str | None = Header(
+                         default=None, alias="X-TRES-Enroll-Token"),
+                     ):
+    peer = _peer_ip(request)
+    client = _client_ip(request)
+    cid = str((payload or {}).get("client_id") or "").strip()
+    _domain_http(comres_apply.check_enroll_token, x_tres_enroll_token)
+    _domain_http(
+        comres_apply.check_rate_limit,
+        f"apply:{peer or 'unknown'}:{cid or '-'}",
+    )
+    result = await _run_write(
+        comres_apply.apply_client, session, payload,
+        source_ip=client, peer_ip=peer,
+    )
+    if isinstance(result, dict) and result.get("status") == "pending":
+        return JSONResponse(status_code=202, content=result)
+    return result
 
 
 @router.get("/apply/{client_id}")
 def get_apply(client_id: str,
               request: Request,
               session: Session = Depends(get_session)):
-    ip = _client_ip(request)
-    _domain_http(comres_apply.check_rate_limit, f"apply-get:{ip or 'unknown'}")
+    peer = _peer_ip(request)
+    _domain_http(
+        comres_apply.check_rate_limit,
+        f"apply-get:{peer or 'unknown'}:{client_id or '-'}",
+    )
     return _domain_http(comres_apply.get_apply_status, session, client_id)
 
 
@@ -276,7 +362,7 @@ def put_apply_settings(payload: dict = Body(...),
 @router.get("/version-policy")
 def get_version_policy(session: Session = Depends(get_session),
                        _id=Depends(web_auth.require_login)):
-    """当前策略 + 生效后的默认阈值（未命中 nodes/platforms 覆盖时）。"""
+    """当前策略 + 生效后的默认区块（未命中 nodes/platforms 覆盖时）。"""
     policy = comres.get_version_policy(session)
     default = policy.get("default") if isinstance(policy, dict) else None
     return {
@@ -337,9 +423,9 @@ def post_placeholders_purge_stale(
 
 
 @router.post("/feedback")
-def node_feedback(authorization: str | None = Header(default=None),
-                  payload: dict = Body(...),
-                  session: Session = Depends(get_session)):
+async def node_feedback(authorization: str | None = Header(default=None),
+                        payload: dict = Body(...),
+                        session: Session = Depends(get_session)):
     """节点侧提交问题反馈（Bearer node_token），直接进 TRES 反馈列表。
 
     body: {"category": "bug|improvement|question|praise", "content": "..."}
@@ -348,7 +434,7 @@ def node_feedback(authorization: str | None = Header(default=None),
 
     token = _bearer(authorization)
     node = wirelog._auth_node(session, token)
-    return _domain_http(
+    return await _run_write(
         fb.submit_feedback, session,
         credential=None,
         category=payload.get("category"),

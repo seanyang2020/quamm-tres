@@ -1,18 +1,23 @@
-"""COMRes 客户端自助申请：默认自动批准、人工审批、离线幂等取 token。
+"""COMRes 客户端自助申请：自动批准、人工审批、离线幂等取 token。
 
 token 明文仅出现在 API 响应；库内存 Fernet 密文（token_cipher）+ 节点侧哈希，
 同一 client_id 重复申请返回字节一致的同一 token。
+
+1.2.5：默认 auto_approve=false；可选 COMRES_ENROLL_TOKEN；限流键 (peer, client_id)；
+bucket TTL+LRU；每 IP 每日签发上限。
 """
 from __future__ import annotations
 
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
+from datetime import date
 
 from sqlalchemy import case
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.domain.catalog import DomainError
 from app.domain import wirelog
 from app.models import Setting, WireLogClientApply, WireLogNode, WireLogPortBinding
@@ -23,33 +28,109 @@ SETTING_AUTO_APPROVE = "comres_auto_approve"
 # 与 COMRes 节点心跳缺省一致（契约 §2.7）
 HEARTBEAT_INTERVAL_S = 60
 
-# 简易内存限流：每 IP 每分钟最多 N 次 apply / 轮询
+# 简易内存限流：每 key 每分钟最多 N 次 apply / 轮询
 _RATE_LIMIT = 60
 _RATE_WINDOW_S = 60.0
+_RATE_BUCKET_MAX = 10000
+_RATE_BUCKET_TTL_S = 120.0  # 空闲超过 2×window 回收
 _rate_lock = threading.Lock()
-_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+# key → (deque[timestamps], last_touch_mono)
+_rate_buckets: OrderedDict[str, tuple[deque[float], float]] = OrderedDict()
+
+# 每 IP 每日签发计数（进程内；重启清空）
+_daily_lock = threading.Lock()
+_daily_issues: dict[tuple[str, str], int] = {}  # (iso_date, peer_ip) → count
 
 
-def check_rate_limit(key: str, *, limit: int = _RATE_LIMIT,
+def check_rate_limit(key: str, *, limit: int | None = None,
                      window_s: float = _RATE_WINDOW_S) -> None:
-    """超限抛 DomainError COMRES_RATE_LIMITED。"""
+    """超限抛 DomainError COMRES_RATE_LIMITED。TTL + 上限 LRU 淘汰。
+
+    ``limit=None`` 时按调用时的模块级 ``_RATE_LIMIT`` 取值（便于测试调整）。
+    """
+    if limit is None:
+        limit = _RATE_LIMIT
     now = time.monotonic()
     with _rate_lock:
-        q = _rate_buckets[key]
+        # 回收过期桶
+        stale = [
+            k for k, (_, touched) in _rate_buckets.items()
+            if now - touched > _RATE_BUCKET_TTL_S
+        ]
+        for k in stale:
+            _rate_buckets.pop(k, None)
+
+        entry = _rate_buckets.get(key)
+        if entry is None:
+            q: deque[float] = deque()
+        else:
+            q, _ = entry
+            # LRU：移到末尾
+            _rate_buckets.move_to_end(key)
+
         while q and now - q[0] > window_s:
             q.popleft()
         if len(q) >= limit:
+            _rate_buckets[key] = (q, now)
             raise DomainError(
                 "COMRES_RATE_LIMITED",
                 f"请求过于频繁，请稍后再试（{limit}/{int(window_s)}s）",
             )
         q.append(now)
+        _rate_buckets[key] = (q, now)
+
+        while len(_rate_buckets) > _RATE_BUCKET_MAX:
+            _rate_buckets.popitem(last=False)
+
+
+def check_enroll_token(provided: str | None) -> None:
+    """COMRES_ENROLL_TOKEN 非空时校验 X-TRES-Enroll-Token；空=不校验。"""
+    expected = (getattr(settings, "comres_enroll_token", None) or "").strip()
+    if not expected:
+        return
+    got = (provided or "").strip()
+    if got != expected:
+        raise DomainError(
+            "COMRES_ENROLL_UNAUTHORIZED",
+            "缺少或错误的准入凭据",
+        )
+
+
+def _daily_issue_key(peer_ip: str | None) -> tuple[str, str]:
+    return (date.today().isoformat(), (peer_ip or "unknown").strip() or "unknown")
+
+
+def check_daily_issue_limit(peer_ip: str | None) -> None:
+    """每 IP 每日新签发上限；超限 → 429 COMRES_RATE_LIMITED。"""
+    limit = int(getattr(settings, "comres_apply_daily_issue_limit", 20) or 20)
+    if limit <= 0:
+        return
+    key = _daily_issue_key(peer_ip)
+    with _daily_lock:
+        # 顺带清非今日键
+        today = key[0]
+        stale = [k for k in _daily_issues if k[0] != today]
+        for k in stale:
+            _daily_issues.pop(k, None)
+        if _daily_issues.get(key, 0) >= limit:
+            raise DomainError(
+                "COMRES_RATE_LIMITED",
+                f"今日签发次数已达上限（{limit}/日）",
+                {"peer_ip": key[1], "limit": limit},
+            )
+
+
+def _bump_daily_issue(peer_ip: str | None) -> None:
+    key = _daily_issue_key(peer_ip)
+    with _daily_lock:
+        _daily_issues[key] = int(_daily_issues.get(key, 0)) + 1
 
 
 def get_auto_approve(session: Session) -> bool:
+    """库内 Setting 优先；缺失时用 settings.comres_apply_auto_approve（默认 false）。"""
     row = session.get(Setting, SETTING_AUTO_APPROVE)
     if row is None or row.value is None or row.value == "":
-        return True  # 默认开启
+        return bool(getattr(settings, "comres_apply_auto_approve", False))
     return str(row.value).strip().lower() in ("1", "true", "yes", "on")
 
 
@@ -160,7 +241,11 @@ def _issue_node_and_token(session: Session, row: WireLogClientApply,
 
 def _approve_row(session: Session, row: WireLogClientApply,
                  actor: str | None, note: str | None = None,
-                 app_version=None, app_channel=None, app_build=None) -> str:
+                 app_version=None, app_channel=None, app_build=None,
+                 *, peer_ip: str | None = None,
+                 count_daily: bool = False) -> str:
+    if count_daily:
+        check_daily_issue_limit(peer_ip)
     plain = _issue_node_and_token(
         session, row, actor, app_version, app_channel, app_build)
     now = utcnow()
@@ -175,6 +260,8 @@ def _approve_row(session: Session, row: WireLogClientApply,
         session, row.issued_node_id, "comres_apply_approve",
         actor=actor, detail={"client_id": row.client_id, "request_id": row.id},
     )
+    if count_daily:
+        _bump_daily_issue(peer_ip)
     return plain
 
 
@@ -205,8 +292,12 @@ def _touch(row: WireLogClientApply, *, source_ip=None, display_name=None,
         row.client_version = client_version
 
 
-def apply_client(session: Session, payload: dict, *, source_ip: str | None = None) -> dict:
-    """客户端申请。auto_approve 时直接签发；已批准幂等返回同一 token。"""
+def apply_client(session: Session, payload: dict, *, source_ip: str | None = None,
+                 peer_ip: str | None = None) -> dict:
+    """客户端申请。auto_approve 时直接签发；已批准幂等返回同一 token。
+
+    peer_ip：socket peer（限流/日签发用）；source_ip：可信 XFF 或 peer（落库）。
+    """
     client_id = (payload.get("client_id") or "").strip()
     if not client_id:
         raise DomainError("COMRES_NO_CLIENT_ID", "client_id 必填")
@@ -221,6 +312,7 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
     app_build = (payload.get("app_build") or "").strip() or None
     auto = get_auto_approve(session)
     now = utcnow()
+    issue_peer = peer_ip or source_ip
 
     row = (session.query(WireLogClientApply)
            .filter_by(client_id=client_id).one_or_none())
@@ -254,6 +346,7 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
             plain = _approve_row(
                 session, row, actor="system-reissue",
                 app_version=app_version, app_channel=app_channel, app_build=app_build,
+                peer_ip=issue_peer, count_daily=True,
             )
         session.commit()
         return _approved_payload(row, plain)
@@ -271,6 +364,7 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
             plain = _approve_row(
                 session, row, actor="system-auto",
                 app_version=app_version, app_channel=app_channel, app_build=app_build,
+                peer_ip=issue_peer, count_daily=True,
             )
             session.commit()
             return _approved_payload(row, plain)
@@ -285,6 +379,7 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
             plain = _approve_row(
                 session, row, actor="system-auto",
                 app_version=app_version, app_channel=app_channel, app_build=app_build,
+                peer_ip=issue_peer, count_daily=True,
             )
             session.commit()
             return _approved_payload(row, plain)
@@ -309,6 +404,7 @@ def apply_client(session: Session, payload: dict, *, source_ip: str | None = Non
         plain = _approve_row(
             session, row, actor="system-auto",
             app_version=app_version, app_channel=app_channel, app_build=app_build,
+            peer_ip=issue_peer, count_daily=True,
         )
         session.commit()
         return _approved_payload(row, plain)

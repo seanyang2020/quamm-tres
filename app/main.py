@@ -6,11 +6,13 @@
 """
 from __future__ import annotations
 
+import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.router import router as api_router
@@ -28,6 +30,9 @@ from app.migrations import migrate
 from app.seed import seed_admin, seed_contacts, seed_product_types
 
 mcp_app = build_mcp_app()
+_LOG = logging.getLogger("app.main")
+_ERR_LOCK = threading.Lock()
+_ERR_COUNTS: dict[str, int] = {}
 
 
 @asynccontextmanager
@@ -57,6 +62,31 @@ app.include_router(update_router, prefix="/api")  # P1 客户端自更新 manife
 app.include_router(powerres_router, prefix="/api")  # PowerRes 电源资源域
 app.include_router(node_res_router, prefix="/api")  # 1.2.0 节点资源占用/detach
 app.mount("/mcp", mcp_app)
+
+
+@app.exception_handler(Exception)
+async def tres_unhandled_exception(request: Request, exc: Exception):
+    """1.2.5：未捕获异常 → 统一 JSON；不泄露堆栈；按 endpoint 计数。
+
+    HTTPException / ValidationError 由 FastAPI 更具体的 handler 处理，不会落入此处。
+    """
+    endpoint = request.url.path
+    with _ERR_LOCK:
+        _ERR_COUNTS[endpoint] = int(_ERR_COUNTS.get(endpoint, 0)) + 1
+        count = _ERR_COUNTS[endpoint]
+    _LOG.exception(
+        "TRES_INTERNAL endpoint=%s count=%s exc=%s",
+        endpoint, count, type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": {
+                "code": "TRES_INTERNAL",
+                "message": "内部错误",
+            }
+        },
+    )
 
 # 静态看板：优先 web/dist（Vue 构建产物），否则退化为内联看板
 _WEB_DIST = os.path.join(os.path.dirname(__file__), "..", "web", "dist")

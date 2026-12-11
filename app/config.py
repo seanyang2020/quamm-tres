@@ -7,6 +7,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -149,6 +150,42 @@ class Settings(BaseSettings):
     comres_probe_fail_unbind_streak: int = 3
     # 1.0.1：comres 自动占位陈旧回收 TTL（天）；env: COMRES_PLACEHOLDER_TTL_DAYS
     comres_placeholder_ttl_days: int = 7
+
+    # 1.2.5：comres 写端点 anyio 线程池并发上限（与读隔离）
+    comres_write_concurrency: int = Field(
+        default=8,
+        validation_alias=AliasChoices(
+            "COMRES_WRITE_CONCURRENCY", "comres_write_concurrency",
+        ),
+    )
+    # 1.2.5：apply 准入共享密钥（空=不校验）；裸名 COMRES_ENROLL_TOKEN 亦可
+    comres_enroll_token: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "COMRES_ENROLL_TOKEN", "comres_enroll_token",
+        ),
+    )
+    # 1.2.5：apply 默认不自动签发；显式 true 才即时签发（库内 Setting 优先）
+    comres_apply_auto_approve: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "COMRES_APPLY_AUTO_APPROVE", "comres_apply_auto_approve",
+        ),
+    )
+    # 1.2.5：每 peer IP 每日签发 token 上限
+    comres_apply_daily_issue_limit: int = Field(
+        default=20,
+        validation_alias=AliasChoices(
+            "COMRES_APPLY_DAILY_ISSUE_LIMIT", "comres_apply_daily_issue_limit",
+        ),
+    )
+    # 1.2.5：可信反向代理 CIDR（逗号分隔）；空=不信任 X-Forwarded-For
+    tres_trusted_proxies: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "TRES_TRUSTED_PROXIES", "tres_trusted_proxies",
+        ),
+    )
 
     # 客户端安装包分发（t976）：standalone / ELSB zip|exe|msi
     data_dir: str = "./var"                       # packages/ 子目录落此

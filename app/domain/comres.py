@@ -16,11 +16,14 @@ import json
 import logging
 import re
 import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import and_, not_, or_, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -75,6 +78,10 @@ _AUTO_PLACEHOLDER_ACTOR_RE = re.compile(
 _INACTIVE_HEALTH = frozenset({"offline", "stale", "superseded"})
 
 _ENDPOINT_RE = re.compile(r"^tcp://.+", re.IGNORECASE)
+
+# 1.2.5：register/heartbeat 共用 ports[] 校验上限
+COMRES_MAX_PORTS_PER_REQUEST = 256
+COMRES_MAX_COM_LEN = 64
 
 _LOG = logging.getLogger("app.domain.comres")
 
@@ -524,6 +531,155 @@ def make_com_key(ip: str | None, tcp_port: int | None) -> str | None:
     if not ip or tcp_port is None:
         return None
     return f"{ip}:{int(tcp_port)}"
+
+
+def _port_com_name(port: dict) -> str:
+    """从 port 提取 com 名（com / port_name / com_name / tty）。"""
+    com = port.get("com") or port.get("port_name") or port.get("com_name") or port.get("tty")
+    return str(com).strip() if com else ""
+
+
+def validate_comres_ports(ports_in, *, local_ip: str | None = None) -> list:
+    """register / heartbeat 共用 ports[] 校验。
+
+    - 单请求数量 ≤ 256
+    - 每口 com 非空且 ≤ 64 字符；若带 slot 则 slot ≥ 1
+    - 请求内按 com / com_key / endpoint 去重，重复 → COMRES_DUP_PORT
+    """
+    if ports_in is None:
+        return []
+    if not isinstance(ports_in, list):
+        raise DomainError("COMRES_BAD_PORTS", "ports 必须为数组")
+    if len(ports_in) > COMRES_MAX_PORTS_PER_REQUEST:
+        raise DomainError(
+            "COMRES_TOO_MANY_PORTS",
+            f"单请求 ports 不得超过 {COMRES_MAX_PORTS_PER_REQUEST}",
+            {"count": len(ports_in), "max": COMRES_MAX_PORTS_PER_REQUEST},
+        )
+
+    seen_com: set[str] = set()
+    seen_com_key: set[str] = set()
+    seen_endpoint: set[str] = set()
+
+    for i, port in enumerate(ports_in):
+        if not isinstance(port, dict):
+            raise DomainError("COMRES_BAD_PORT", f"ports[{i}] 必须为对象")
+
+        if port.get("slot") is not None:
+            try:
+                slot = int(port["slot"])
+            except (TypeError, ValueError) as e:
+                raise DomainError("COMRES_BAD_SLOT", "slot 必须为正整数") from e
+            if slot < 1:
+                raise DomainError("COMRES_BAD_SLOT", "slot 必须 >= 1")
+
+        com_name = _port_com_name(port)
+        if not com_name:
+            raise DomainError("COMRES_BAD_COM", "com 不能为空")
+        if len(com_name) > COMRES_MAX_COM_LEN:
+            raise DomainError(
+                "COMRES_BAD_COM",
+                f"com 长度不得超过 {COMRES_MAX_COM_LEN}",
+                {"com": com_name[:80], "max": COMRES_MAX_COM_LEN},
+            )
+        com_l = com_name.lower()
+        if com_l in seen_com:
+            raise DomainError(
+                "COMRES_DUP_PORT",
+                f"请求内重复 com: {com_name}",
+                {"com": com_name, "field": "com"},
+            )
+        seen_com.add(com_l)
+
+        raw_ep = port.get("endpoint")
+        ep_norm = None
+        if raw_ep is not None and str(raw_ep).strip():
+            ep_norm = _validate_endpoint(raw_ep)
+            ep_key = (ep_norm or "").strip().lower()
+            if ep_key:
+                if ep_key in seen_endpoint:
+                    raise DomainError(
+                        "COMRES_DUP_PORT",
+                        f"请求内重复 endpoint: {ep_norm}",
+                        {"endpoint": ep_norm, "field": "endpoint"},
+                    )
+                seen_endpoint.add(ep_key)
+
+        # com_key：显式字段优先，否则由 endpoint / local_ip 推导
+        com_key = (str(port.get("com_key") or "").strip() or None)
+        if not com_key and ep_norm:
+            host, tcp_port = _parse_ip_port(ep_norm, local_ip)
+            if "endpoint" in port and ep_norm:
+                try:
+                    host, tcp_port = parse_endpoint(ep_norm)
+                except SerialConfigError:
+                    pass
+            com_key = make_com_key(host, tcp_port)
+        if com_key:
+            ck = com_key.lower()
+            if ck in seen_com_key:
+                raise DomainError(
+                    "COMRES_DUP_PORT",
+                    f"请求内重复 com_key: {com_key}",
+                    {"com_key": com_key, "com": com_name, "field": "com_key"},
+                )
+            seen_com_key.add(ck)
+
+    return ports_in
+
+
+def _integrity_port_conflict(exc: IntegrityError, ports_in: list | None = None) -> DomainError:
+    """IntegrityError → 409 COMRES_PORT_CONFLICT（附冲突 com/com_key）。"""
+    msg = str(getattr(exc, "orig", None) or exc)
+    com = None
+    com_key = None
+    if ports_in:
+        # 尽力从本请求 ports 回填；多口冲突时取首个带 com_key 的
+        for p in ports_in:
+            if not isinstance(p, dict):
+                continue
+            com = _port_com_name(p) or com
+            com_key = (str(p.get("com_key") or "").strip() or com_key)
+            if com and com_key:
+                break
+    return DomainError(
+        "COMRES_PORT_CONFLICT",
+        "端口绑定冲突（唯一约束）",
+        {"com": com, "com_key": com_key, "db_error": msg[:240]},
+    )
+
+
+# 1.2.5 P1：仅统计 heartbeat() 调用（register 不占额度）
+_HB_FREQ_LOCK = threading.Lock()
+_HB_LAST_MONO: dict[str, float] = {}
+_HB_FREQ_MAX_TRACKED = 10000
+
+
+def reset_heartbeat_frequency_state() -> None:
+    """测试用：清空心跳频率桶。"""
+    with _HB_FREQ_LOCK:
+        _HB_LAST_MONO.clear()
+
+
+def check_heartbeat_frequency(node_id: str, interval_s: int) -> None:
+    """同节点 max(interval_s/3, 1s) 内重复心跳 → COMRES_HEARTBEAT_TOO_FREQUENT。"""
+    if not node_id:
+        return
+    min_gap = max(float(interval_s) / 3.0, 1.0)
+    now = time.monotonic()
+    with _HB_FREQ_LOCK:
+        last = _HB_LAST_MONO.get(node_id)
+        if last is not None and (now - last) < min_gap:
+            raise DomainError(
+                "COMRES_HEARTBEAT_TOO_FREQUENT",
+                f"心跳过于频繁（最小间隔 {min_gap:.1f}s）",
+                {"node_id": node_id, "min_interval_s": min_gap},
+            )
+        _HB_LAST_MONO[node_id] = now
+        if len(_HB_LAST_MONO) > _HB_FREQ_MAX_TRACKED:
+            items = sorted(_HB_LAST_MONO.items(), key=lambda kv: kv[1])
+            for k, _ in items[: len(items) // 2]:
+                _HB_LAST_MONO.pop(k, None)
 
 
 def _allocation_marker_active(binding: WireLogPortBinding, now=None) -> bool:
@@ -1177,6 +1333,319 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding.reach_error = None
         binding.reach_checked_at = None
     return binding, needs_probe
+
+
+def _bulk_upsert_comres_bindings(
+    session: Session,
+    node: WireLogNode,
+    ports_in: list,
+    local_ip: str | None,
+) -> tuple[list, list[WireLogPortBinding]]:
+    """每节点批量 upsert（SQLite ON CONFLICT(node_id, com_key) DO UPDATE）。
+
+    返回 ``(touched, probe_candidates)``；touched 与 ports_in 同序（可含
+    endpoint_conflict dict）。已有行 com_key 空/变更、或无 com_key 时回退 ORM。
+    """
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    if not ports_in:
+        return [], []
+
+    existing = (
+        session.query(WireLogPortBinding)
+        .filter_by(node_id=node.node_id)
+        .all()
+    )
+    by_com: dict[str, WireLogPortBinding] = {}
+    by_key: dict[str, WireLogPortBinding] = {}
+    by_slot: dict[int, WireLogPortBinding] = {}
+    used_slots: set[int] = set()
+    for b in existing:
+        if b.com_name:
+            by_com[str(b.com_name).lower()] = b
+        if b.com_key:
+            by_key[str(b.com_key).lower()] = b
+        if b.slot is not None:
+            by_slot[int(b.slot)] = b
+            used_slots.add(int(b.slot))
+
+    def _alloc_slot(prefer: int | None) -> int:
+        if prefer is not None and prefer not in used_slots:
+            used_slots.add(prefer)
+            return prefer
+        slot = 1
+        while slot in used_slots:
+            slot += 1
+        used_slots.add(slot)
+        return slot
+
+    now = utcnow()
+    # 与 ports_in 对齐的占位；批量写后再填 binding
+    placeholders: list = [None] * len(ports_in)
+    probe_flags: list[bool] = [False] * len(ports_in)
+    upsert_rows: list[dict] = []
+    upsert_indexes: list[int] = []  # ports_in 下标
+    orm_indexes: list[int] = []
+
+    for idx, port in enumerate(ports_in):
+        raw_ep = port.get("endpoint")
+        if "endpoint" in port:
+            ep = _validate_endpoint(raw_ep)
+            ep_store = ep if ep else None
+        else:
+            ep_store = None
+
+        host, tcp_port = _parse_ip_port(ep_store, local_ip or node.ip)
+        if "endpoint" in port and ep_store:
+            try:
+                host, tcp_port = parse_endpoint(ep_store)
+            except SerialConfigError:
+                pass
+        com_key = make_com_key(host, tcp_port)
+        if not com_key and port.get("com_key"):
+            com_key = str(port.get("com_key")).strip() or None
+
+        com_name = _port_com_name(port) or None
+
+        conflict = _resolve_endpoint_exclusivity(
+            session, node, host, tcp_port, com_key,
+        )
+        if conflict:
+            _audit(session, node.node_id, "comres_endpoint_conflict",
+                   result="conflict", detail={
+                       "com": com_name, "com_key": com_key, "endpoint": ep_store,
+                       "reason": conflict,
+                   })
+            placeholders[idx] = {
+                "com": com_name,
+                "slot": port.get("slot"),
+                "endpoint": ep_store,
+                "allocated": False,
+                "allocated_by": None,
+                "tcp_port": int(tcp_port) if tcp_port is not None else None,
+                "com_key": com_key,
+                "health_state": None,
+                "bound_device_id": None,
+                "reason": conflict,
+            }
+            continue
+
+        slot_raw = port.get("slot")
+        prefer_slot = int(slot_raw) if slot_raw is not None else None
+        binding = None
+        if com_name and com_name.lower() in by_com:
+            binding = by_com[com_name.lower()]
+        elif com_key and com_key.lower() in by_key:
+            binding = by_key[com_key.lower()]
+        elif prefer_slot is not None and prefer_slot in by_slot:
+            binding = by_slot[prefer_slot]
+
+        # 无 com_key，或已有行 com_key 空/变更 → ORM（保 slot/com 身份）
+        if not com_key or (
+            binding is not None
+            and (
+                not binding.com_key
+                or str(binding.com_key).lower() != com_key.lower()
+            )
+        ):
+            orm_indexes.append(idx)
+            continue
+
+        is_new = binding is None
+        old_endpoint = None if is_new else binding.endpoint
+        old_tcp_port = None if is_new else binding.tcp_port
+        slot = _alloc_slot(prefer_slot) if is_new else int(binding.slot)
+
+        baud = 115200 if is_new else (binding.baud or 115200)
+        if port.get("baud") is not None:
+            baud = int(port["baud"])
+            if baud <= 0:
+                raise DomainError("COMRES_BAD_BAUD", f"baud 必须 > 0: {baud}")
+
+        health_state = (
+            str(port["health_state"]) if port.get("health_state") else "online"
+        )
+
+        if port.get("tty"):
+            tty_name = str(port["tty"]).strip()
+        elif com_name and (is_new or not (binding.tty_name or "")):
+            tty_name = com_name
+        else:
+            tty_name = None if is_new else binding.tty_name
+
+        if port.get("shell_mac") or port.get("mac"):
+            shell_mac = str(port.get("shell_mac") or port.get("mac")).strip().lower()
+        else:
+            shell_mac = None if is_new else binding.shell_mac
+
+        if port.get("shell_ip") or port.get("ip"):
+            shell_ip = str(port.get("shell_ip") or port.get("ip")).strip()
+        else:
+            shell_ip = None if is_new else binding.shell_ip
+
+        if "shell_reachable" in port:
+            shell_reachable = bool(port["shell_reachable"])
+        else:
+            shell_reachable = False if is_new else bool(binding.shell_reachable)
+
+        if port.get("probe") is not None:
+            probe_json = json.dumps(port["probe"], ensure_ascii=False)[:8000]
+        else:
+            probe_json = None if is_new else binding.probe_json
+
+        fingerprint_json = None if is_new else binding.fingerprint_json
+        fp = port.get("fingerprint")
+        fp_new_json = None
+        if isinstance(fp, dict) and _fingerprint_has_content(fp):
+            fp_new_json = json.dumps(fp, ensure_ascii=False)[:64000]
+        if fp_new_json is not None and fp_new_json != fingerprint_json:
+            # 与 ORM 路径 _persist_fingerprint 对齐：内容变化时写审计。
+            # wl_audit 不属 wl_port_binding 写语句，不影响 ≤2 目标。
+            old_fp = _parse_fingerprint_json(fingerprint_json)
+            _audit(session, node.node_id, "comres_fingerprint_update",
+                   result="ok", detail={
+                       "com": com_name,
+                       "com_key": com_key,
+                       "slot": slot,
+                       "first": is_new or binding is None,
+                       "cleared_fields": _fp_cleared_fields(old_fp, fp),
+                       "verdict": fp.get("verdict"),
+                       "schema": fp.get("schema"),
+                   })
+            fingerprint_json = fp_new_json
+        elif fp_new_json is not None:
+            fingerprint_json = fp_new_json
+        if fp_new_json is not None:
+            # identity 回填 shell_*（仅当前值为空），与 _backfill_shell_from_identity 对齐
+            ident = fp.get("identity") if isinstance(fp.get("identity"), dict) else {}
+            id_mac = (ident.get("mac") or "").strip().lower()
+            id_ip = (ident.get("ip") or "").strip()
+            if id_mac and not shell_mac:
+                shell_mac = id_mac
+            if id_ip and not shell_ip:
+                shell_ip = id_ip
+
+        endpoint_for_row = (
+            ep_store if "endpoint" in port else (None if is_new else binding.endpoint)
+        )
+        tcp_for_row = (
+            int(tcp_port) if tcp_port is not None
+            else (None if is_new else binding.tcp_port)
+        )
+        endpoint_changed = (
+            is_new
+            or old_endpoint != endpoint_for_row
+            or old_tcp_port != tcp_for_row
+        )
+        needs_probe = bool(endpoint_changed and (endpoint_for_row or "").strip())
+        probe_flags[idx] = needs_probe
+
+        upsert_rows.append({
+            "node_id": node.node_id,
+            "slot": slot,
+            "endpoint": endpoint_for_row,
+            "tcp_port": tcp_for_row,
+            "com_key": com_key,
+            "com_name": com_name,
+            "tty_name": tty_name,
+            "baud": baud,
+            "health_state": health_state,
+            "probe_json": probe_json,
+            "shell_mac": shell_mac,
+            "shell_ip": shell_ip,
+            "shell_reachable": shell_reachable,
+            "fingerprint_json": fingerprint_json,
+            "last_checked_at": now,
+            "bound_device_id": None if is_new else binding.bound_device_id,
+            "allocated_by": None if is_new else binding.allocated_by,
+            "allocated_at": None if is_new else binding.allocated_at,
+            "allocated_expire": None if is_new else binding.allocated_expire,
+            "reach_ok": None if (is_new or needs_probe) else binding.reach_ok,
+            "reach_error": None if (is_new or needs_probe) else binding.reach_error,
+            "reach_checked_at": (
+                None if (is_new or needs_probe) else binding.reach_checked_at
+            ),
+            "probe_fail_streak": (
+                0 if is_new else int(getattr(binding, "probe_fail_streak", 0) or 0)
+            ),
+            "detached_by_node": (
+                False if is_new else bool(getattr(binding, "detached_by_node", False))
+            ),
+            "detached_at": None if is_new else binding.detached_at,
+            "detached_reason": None if is_new else binding.detached_reason,
+        })
+        upsert_indexes.append(idx)
+        # 预占 slot / 索引，避免同批冲突
+        by_key[com_key.lower()] = binding  # type: ignore[assignment]
+        if com_name:
+            by_com[com_name.lower()] = binding  # type: ignore[assignment]
+        by_slot[slot] = binding  # type: ignore[assignment]
+
+    if upsert_rows:
+        stmt = sqlite_insert(WireLogPortBinding).values(upsert_rows)
+        excluded = stmt.excluded
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["node_id", "com_key"],
+            set_={
+                "slot": excluded.slot,
+                "endpoint": excluded.endpoint,
+                "tcp_port": excluded.tcp_port,
+                "com_name": excluded.com_name,
+                "tty_name": excluded.tty_name,
+                "baud": excluded.baud,
+                "health_state": excluded.health_state,
+                "probe_json": excluded.probe_json,
+                "shell_mac": excluded.shell_mac,
+                "shell_ip": excluded.shell_ip,
+                "shell_reachable": excluded.shell_reachable,
+                "fingerprint_json": excluded.fingerprint_json,
+                "last_checked_at": excluded.last_checked_at,
+                "reach_ok": excluded.reach_ok,
+                "reach_error": excluded.reach_error,
+                "reach_checked_at": excluded.reach_checked_at,
+            },
+        )
+        session.execute(stmt)
+        # 不能用 expire_all()：它会丢弃 node 上尚未 flush 的 status/config_json
+        # 等改动（register/heartbeat 在调用本函数前已设置）。批量行只用
+        # populate_existing() 刷新 identity map 中受影响的 binding。
+        keys = [r["com_key"] for r in upsert_rows]
+        loaded = (
+            session.query(WireLogPortBinding)
+            .populate_existing()
+            .filter_by(node_id=node.node_id)
+            .filter(WireLogPortBinding.com_key.in_(keys))
+            .all()
+        )
+        by_loaded = {b.com_key: b for b in loaded if b.com_key}
+        for i, row in zip(upsert_indexes, upsert_rows):
+            placeholders[i] = by_loaded.get(row["com_key"])
+
+    probe_candidates: list[WireLogPortBinding] = []
+    for idx in orm_indexes:
+        binding, needs_probe = _upsert_comres_binding(
+            session, node, ports_in[idx], local_ip,
+        )
+        placeholders[idx] = binding
+        if not isinstance(binding, dict) and needs_probe:
+            probe_candidates.append(binding)
+
+    touched: list = []
+    for idx, item in enumerate(placeholders):
+        if item is None:
+            raise DomainError(
+                "COMRES_UPSERT_FAILED",
+                f"ports[{idx}] 批量 upsert 后未找到绑定",
+            )
+        touched.append(item)
+        if (
+            not isinstance(item, dict)
+            and probe_flags[idx]
+            and item not in probe_candidates
+        ):
+            probe_candidates.append(item)
+
+    return touched, probe_candidates
 
 
 def _port_identity(port: dict) -> tuple[str | None, str | None, str | None]:
@@ -2213,42 +2682,44 @@ def register(session: Session, token: str, payload: dict) -> dict:
     node.last_heartbeat_at = now
     node.status = "online"
 
-    ports_in = payload.get("ports") or []
-    touched = []
+    ports_in = validate_comres_ports(
+        payload.get("ports") or [], local_ip=node.ip,
+    )
     matches = []
-    probe_candidates: list[WireLogPortBinding] = []
-    for port in ports_in:
-        if port.get("slot") is not None and int(port["slot"]) <= 0:
-            raise DomainError("COMRES_BAD_SLOT", "slot 必须为正整数")
-        binding, needs_probe = _upsert_comres_binding(session, node, port, node.ip)
-        if isinstance(binding, dict):
-            matches.append({"basis": "endpoint_conflict", "reason": binding.get("reason")})
-            touched.append(binding)
-            continue
-        # 1.2.0：节点重新 register 上报该口 → 清除资源级 detached
+    try:
+        touched, probe_candidates = _bulk_upsert_comres_bindings(
+            session, node, ports_in, node.ip,
+        )
         from app.domain import node_res as node_res_svc
-        node_res_svc.clear_tcp_com_detached(binding)
-        m = _apply_auto_match(session, binding, port, node.ip)
-        matches.append(m)
-        touched.append(binding)
-        if needs_probe:
-            probe_candidates.append(binding)
+        for binding, port in zip(touched, ports_in):
+            if isinstance(binding, dict):
+                matches.append({
+                    "basis": "endpoint_conflict",
+                    "reason": binding.get("reason"),
+                })
+                continue
+            # 1.2.0：节点重新 register 上报该口 → 清除资源级 detached
+            node_res_svc.clear_tcp_com_detached(binding)
+            m = _apply_auto_match(session, binding, port, node.ip)
+            matches.append(m)
 
-    # 全量语义：未上报且未分配 → offline；已分配保持 health_state（不清绑定）
-    real_bindings = [b for b in touched if not isinstance(b, dict)]
-    if ports_in:
-        _mark_absent_ports_offline(session, node.node_id, real_bindings)
+        real_bindings = [b for b in touched if not isinstance(b, dict)]
+        if ports_in:
+            _mark_absent_ports_offline(session, node.node_id, real_bindings)
 
-    # 1.2.4：先落库 commit，再在事务外探测；探测/写回失败不阻断 register
-    session.flush()
-    probe_snap = _reach_probe_snapshots(probe_candidates)
+        # 1.2.4：先落库 commit，再在事务外探测；探测/写回失败不阻断 register
+        session.flush()
+        probe_snap = _reach_probe_snapshots(probe_candidates)
 
-    version_policy = resolve_version_policy(session, node, payload)
-    _audit(session, node.node_id, "comres_register", actor=node.ip,
-           detail={"ports": len(real_bindings), "matches": matches,
-                   "heartbeat_interval_s": interval_s,
-                   "reach_pending": len(probe_snap)})
-    session.commit()
+        version_policy = resolve_version_policy(session, node, payload)
+        _audit(session, node.node_id, "comres_register", actor=node.ip,
+               detail={"ports": len(real_bindings), "matches": matches,
+                       "heartbeat_interval_s": interval_s,
+                       "reach_pending": len(probe_snap)})
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise _integrity_port_conflict(exc, ports_in) from exc
 
     reach = _probe_bindings_for_register(probe_snap)
     by_id = reach.pop("by_id", {}) or {}
@@ -2285,6 +2756,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     expire_allocations(session)
     node = _auth_and_resolve_node(session, token, payload.get("node_id"))
     interval_s = resolve_heartbeat_interval_s(payload, node)
+    check_heartbeat_frequency(node.node_id, interval_s)
     now = utcnow()
     local_ip = payload.get("local_ip") or payload.get("ip")
     if local_ip:
@@ -2297,27 +2769,33 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     node.last_heartbeat_at = now
     node.status = "online"
 
-    ports_in = payload.get("ports") or []
-    touched = []
-    for port in ports_in:
-        binding, _needs_probe = _upsert_comres_binding(session, node, port, node.ip)
-        if isinstance(binding, dict):
-            touched.append(binding)
-            continue
-        # 真实租用保持；auto 占位续 TTL；未占位则匹配
-        _apply_auto_match(session, binding, port, node.ip)
-        touched.append(binding)
+    ports_in = validate_comres_ports(
+        payload.get("ports") or [], local_ip=node.ip,
+    )
+    try:
+        if ports_in:
+            touched, _probe = _bulk_upsert_comres_bindings(
+                session, node, ports_in, node.ip,
+            )
+            for binding, port in zip(touched, ports_in):
+                if isinstance(binding, dict):
+                    continue
+                # 真实租用保持；auto 占位续 TTL；未占位则匹配
+                _apply_auto_match(session, binding, port, node.ip)
 
-    real_bindings = [b for b in touched if not isinstance(b, dict)]
-    if ports_in:
-        _mark_absent_ports_offline(session, node.node_id, real_bindings)
-    else:
-        # 无 ports 增量时仍回该节点全部资源的 allocated，便于节点同步停心跳
-        touched = (session.query(WireLogPortBinding)
-                   .filter_by(node_id=node.node_id).all())
+            real_bindings = [b for b in touched if not isinstance(b, dict)]
+            _mark_absent_ports_offline(session, node.node_id, real_bindings)
+        else:
+            # 无 ports 增量时仍回该节点全部资源的 allocated，便于节点同步停心跳
+            touched = (session.query(WireLogPortBinding)
+                       .filter_by(node_id=node.node_id).all())
 
-    version_policy = resolve_version_policy(session, node, payload)
-    session.commit()
+        version_policy = resolve_version_policy(session, node, payload)
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise _integrity_port_conflict(exc, ports_in) from exc
+
     resp = {
         "ok": True,
         "node_id": node.node_id,
