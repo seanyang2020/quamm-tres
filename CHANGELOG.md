@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.2.15.1 — 基线判定版本线对齐 + family→project 归属修正
+## 1.2.16 — 基线判定版本线对齐 + family→project 归属修正
+
+> 版本号统一为三段式：原 4 段写法 1.2.15.1 收敛为 1.2.16（1.2.14.1 同理，属历史标记，不再出现在运行时）。
 
 - **问题**：旧 `extract_xos_seq()` 只取末尾数字当构建号，`V1.00.00` / `1.0.0` / `2.0.3` 被误判 `behind`；`2.0.3.x` 与 `2.0.5.10` 属两条版本线却被直接比构建号；family 侧 `collect_family_projects()` 拆 `[-_]` head，且 `_device_family_project()` 优先 `eng_config.project`（只是父项目），导致 `XOS·esl2_hk` 命中 esl2 基线、`XOS·framex_106D` 命中 framex 基线。
 - **版本线** `extract_xos_seq()` → `(版本线, 构建号)`，强制 ≥4 段（≥3 段版本线 + 1 段构建号），去 `V` 前缀 / 每段前导零、保留段数；不足 4 段返回 `(None, None)` → `unparsable`。
