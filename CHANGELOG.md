@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.15 — 固件基线模型（XOS Daily 自动 / Android·NUTTX 人工）
+
+- **表** `firmware_baseline`：`(scope, scope_key)` 唯一；XOS=`xos_project`+Daily 项目名；人工=`product_type`+`type_code`。
+- **领域** `app/domain/baseline.py`：解析 Daily 首页/序号目录/`CURRENT-build_<tag>.tar.gz`；最近 10 个序号内取最大且带 tar 的为基线；别名 `qm10xv_evb↔qm10xv_full` / `nxf7↔nxf7e` / `IPC↔北觅 IPC`；未命中不模糊匹配。
+- **判定** `judge()`：XOS 比序号 → `latest/behind/ahead/unparsable`；Android 比 `os_version|build_id|incremental` → `match/drift`；NUTTX 比归一化 `firmware_version`；无基线/`unparsable` 展示「无基线」，禁止猜落后。
+- **API**：`GET/POST/PUT/DELETE /api/firmware/baselines*`；`GET /api/devices` 的 `config.baseline`（列表批量加载基线表）。
+- **UI**：配置列 tooltip 增基线行；Android/NUTTX 追加一致/漂移/无基线徽标；`ahead` 黄标「领先」；设置页「固件基线」小节（刷新 + 人工标注）。
+- **定时**：worker 每日 04:10 刷新（`RES_BASELINE_AUTO_REFRESH=0` 可关）；备选 `scripts/refresh_baselines.py`。
+
+### 测试
+`tests/test_baseline.py`：序号/tag/别名/未匹配、judge 五态、Android match/drift、空最新目录回退。
+
 ## 1.2.14.1 — 占位 build_config 不再误判为已采集指纹
 
 - **问题**：backfill 把 Android fallback 身份（仅 `brand`/`device`，`platform`/`build_type`/`build_id` 全空）写入 `device.build_config`；`check_device` 仅凭 brand+device 非空就判 `fingerprinted`，未 probe 的机也显示「已采集」。

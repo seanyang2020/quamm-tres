@@ -225,6 +225,38 @@ def _comres_reach_job() -> None:
         session.close()
 
 
+def _baseline_refresh_job() -> None:
+    """v1.2.15：每日刷新 XOS Daily 基线（RES_BASELINE_AUTO_REFRESH=0 可关）。"""
+    import os
+
+    if os.environ.get("RES_BASELINE_AUTO_REFRESH", "").strip() == "0":
+        return
+    if not getattr(settings, "baseline_auto_refresh", True):
+        return
+    session = SessionLocal()
+    try:
+        from app.domain import baseline as baseline_svc
+
+        base = baseline_svc.default_daily_base()
+        if not base:
+            logger.warning("baseline refresh skipped: no daily base URL")
+            return
+        result = baseline_svc.refresh_xos_baselines(
+            session, base, updated_by="worker"
+        )
+        logger.info(
+            "baseline refresh: updated=%s unmatched=%s failed=%s",
+            len(result.get("updated") or []),
+            len(result.get("unmatched_projects") or []),
+            len(result.get("failed") or []),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("baseline refresh failed")
+        session.rollback()
+    finally:
+        session.close()
+
+
 def run_worker() -> None:
     init_db()
     with SessionLocal() as session:
@@ -262,6 +294,20 @@ def run_worker() -> None:
         reach_s = max(30, int(getattr(settings, "comres_reach_interval_s", 60) or 60))
         scheduler.add_job(
             _comres_reach_job, "interval", seconds=reach_s, id="comres_reach",
+        )
+    # v1.2.15：XOS 固件基线每日 04:10；RES_BASELINE_AUTO_REFRESH=0 关闭
+    import os
+
+    if (
+        getattr(settings, "baseline_auto_refresh", True)
+        and os.environ.get("RES_BASELINE_AUTO_REFRESH", "").strip() != "0"
+    ):
+        from apscheduler.triggers.cron import CronTrigger
+
+        scheduler.add_job(
+            _baseline_refresh_job,
+            CronTrigger(hour=4, minute=10),
+            id="baseline_refresh",
         )
     scheduler.start()
     logger.info("worker started (lease_scan=%ss, patrol=%smin)", settings.lease_scan_seconds, settings.patrol_interval_minutes)

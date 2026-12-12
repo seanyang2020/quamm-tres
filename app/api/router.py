@@ -586,6 +586,104 @@ def web_firmware_families(
     return catalog.list_firmware_families(session)
 
 
+@router.get("/firmware/baselines")
+def web_firmware_baselines(
+    identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+    session: Session = Depends(get_session),
+):
+    """v1.2.15：固件基线列表（含 device 计数与匹配 family）。"""
+    _ = identity
+    from app.domain import baseline as baseline_svc
+
+    return {"baselines": baseline_svc.list_baselines_view(session)}
+
+
+@router.post("/firmware/baselines/refresh")
+def web_firmware_baselines_refresh(
+    payload: dict | None = Body(None),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """v1.2.15：从 Daily/XOS 刷新 XOS 基线（admin）。"""
+    from app.domain import baseline as baseline_svc
+
+    body = payload or {}
+    projects = body.get("projects")
+    if isinstance(projects, str):
+        projects = [projects]
+    base = (body.get("base") or "").strip() or baseline_svc.default_daily_base()
+    if not base:
+        raise HTTPException(
+            status_code=400,
+            detail="缺少 Daily 根地址（RES_BASELINE_XOS_DAILY_URL 或 db_source daily）",
+        )
+    return baseline_svc.refresh_xos_baselines(
+        session,
+        base,
+        only_projects=[str(p) for p in projects] if projects else None,
+        updated_by=identity.email,
+    )
+
+
+@router.put("/firmware/baselines/manual")
+def web_firmware_baselines_manual(
+    payload: dict = Body(...),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """v1.2.15：人工标注 Android/NUTTX 标准固件（scope=product_type）。"""
+    from app.domain import baseline as baseline_svc
+
+    product_type = str(payload.get("product_type") or "").strip()
+    baseline_tag = str(payload.get("baseline_tag") or "").strip()
+    note = payload.get("note")
+    enabled = payload.get("enabled", True)
+    if not product_type or not baseline_tag:
+        raise HTTPException(status_code=400, detail="product_type / baseline_tag 必填")
+    if session.get(ProductType, product_type) is None:
+        raise HTTPException(status_code=404, detail=f"未知机型 {product_type}")
+    try:
+        row = baseline_svc.upsert_manual_baseline(
+            session,
+            product_type=product_type,
+            baseline_tag=baseline_tag,
+            note=str(note) if note is not None else None,
+            enabled=bool(enabled),
+            updated_by=identity.email,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "id": row.id,
+        "scope": row.scope,
+        "scope_key": row.scope_key,
+        "baseline_tag": row.baseline_tag,
+        "enabled": bool(row.enabled),
+        "note": row.note,
+        "source": row.source,
+        "updated_at": _iso(row.updated_at),
+        "updated_by": row.updated_by,
+    }
+
+
+@router.delete("/firmware/baselines/{baseline_id}")
+def web_firmware_baselines_delete(
+    baseline_id: int,
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    """v1.2.15：删除一条基线（admin）。"""
+    from app.models import FirmwareBaseline
+
+    _ = identity
+    row = session.get(FirmwareBaseline, baseline_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="baseline not found")
+    session.delete(row)
+    session.commit()
+    return {"ok": True, "id": baseline_id}
+
+
 @router.post("/devices/probe-batch")
 def web_device_probe_batch(
     payload: dict | None = Body(None),

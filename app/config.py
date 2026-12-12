@@ -211,6 +211,12 @@ class Settings(BaseSettings):
     data_dir: str = "./var"                       # packages/ 子目录落此
     package_max_bytes: int = 200 * 1024 * 1024    # 单包上限，默认 200MB
 
+    # v1.2.15：固件基线（XOS Daily 自动刷新）
+    # 空则回退 db_source daily 根；地址只来自配置/环境，不写死。
+    baseline_xos_daily_url: str = ""
+    # RES_BASELINE_AUTO_REFRESH=0 关闭 worker 每日 04:10 刷新
+    baseline_auto_refresh: bool = True
+
 
 @lru_cache
 def get_settings() -> Settings:

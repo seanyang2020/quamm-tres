@@ -1031,3 +1031,32 @@ class ComresDeviceTombstone(Base):
     __table_args__ = (
         Index("uq_comres_tombstone_key", "match_key", unique=True),
     )
+
+
+class FirmwareBaseline(Base):
+    """v1.2.15：固件基线（XOS Daily 自动 / Android·NUTTX 人工标注）。
+
+    scope=xos_project → scope_key 为 Daily 项目名；
+    scope=product_type → scope_key 为 ProductType.type_code。
+    """
+
+    __tablename__ = "firmware_baseline"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    baseline_tag: Mapped[str] = mapped_column(String(128), nullable=False)
+    baseline_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    baseline_built_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="1", nullable=False
+    )
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    __table_args__ = (
+        Index("uq_firmware_baseline_scope_key", "scope", "scope_key", unique=True),
+    )

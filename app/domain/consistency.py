@@ -156,11 +156,18 @@ def _xos_fingerprint_state(d: Device, bi: dict, defconfig: str | None) -> str:
     return "unknown"
 
 
-def check_device(session: Session, d: Device) -> dict[str, Any]:
+def check_device(
+    session: Session,
+    d: Device,
+    *,
+    baseline_index: dict | None = None,
+) -> dict[str, Any]:
     """返回单台设备的配置检查结果（给 API 与前端消费）。
 
     v1.2.14：按 os_kind 分派数据源；新增 config_applicable / config_source；
     state 增加 not_applicable；Android 用包性质 verdict。
+    v1.2.15：追加 baseline（verdict/delta/baseline_tag）；可传入
+    baseline_index 避免列表 N+1。
     """
     payload = _load_eng_config(d)
     bi = payload.get("build_info") or {}
@@ -298,6 +305,22 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
             if verdict in ("unknown", "ok"):
                 verdict = "mismatch_model"
 
+    # v1.2.15：固件基线判定（无基线 / 解析不出 → 展示「无基线」，不猜落后）
+    baseline_view: dict[str, Any]
+    try:
+        from app.domain import baseline as _baseline
+
+        bl = _baseline.resolve_baseline(session, d, index=baseline_index)
+        baseline_view = _baseline.judge(d, bl)
+    except Exception:  # noqa: BLE001
+        logger.exception("baseline judge failed for %s", getattr(d, "device_id", "?"))
+        baseline_view = {
+            "verdict": "no_baseline",
+            "delta": None,
+            "baseline_tag": None,
+            "reason": "judge_error",
+        }
+
     return {
         "state": state,
         "config_applicable": config_applicable,
@@ -315,6 +338,11 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
         "duplicate_ids": dup_ids,
         "issues": issues,
         "build_config": android_bc if os_kind == "android" else None,
+        "baseline": {
+            "verdict": baseline_view.get("verdict"),
+            "delta": baseline_view.get("delta"),
+            "baseline_tag": baseline_view.get("baseline_tag"),
+        },
     }
 
 

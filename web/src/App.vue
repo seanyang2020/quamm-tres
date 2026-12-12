@@ -924,17 +924,58 @@ function cfgEffectiveState(row) {
   return cfg.state
 }
 
+function baselineTooltipLine(cfg) {
+  const bl = cfg && cfg.baseline
+  if (!bl || !bl.verdict) return ''
+  const tag = bl.baseline_tag || ''
+  const v = bl.verdict
+  if (v === 'no_baseline' || v === 'unparsable') {
+    return tag ? ('基线 ' + tag + ' · 无基线/未判定') : '基线 · 无基线'
+  }
+  if (v === 'latest' || v === 'match') {
+    return tag ? ('基线 ' + tag + ' · 最新/一致') : '基线 · 一致'
+  }
+  if (v === 'behind') {
+    const d = bl.delta != null ? ('落后 ' + bl.delta + ' 个构建') : '落后'
+    return tag ? ('基线 ' + tag + ' · ' + d) : ('基线 · ' + d)
+  }
+  if (v === 'ahead') {
+    const d = bl.delta != null ? ('领先 ' + bl.delta + ' 个构建') : '领先'
+    return tag ? ('基线 ' + tag + ' · ' + d) : ('基线 · ' + d)
+  }
+  if (v === 'drift') {
+    return tag ? ('基线 ' + tag + ' · 漂移') : '基线 · 漂移'
+  }
+  return tag ? ('基线 ' + tag) : ''
+}
+
+function baselineBadge(row) {
+  const bl = row && row.config && row.config.baseline
+  if (!bl || !bl.verdict) return null
+  const v = bl.verdict
+  if (v === 'latest' || v === 'match') return { label: '一致', type: 'success' }
+  if (v === 'behind' || v === 'drift') return { label: v === 'behind' ? '落后' : '漂移', type: 'warning' }
+  if (v === 'ahead') return { label: '领先', type: 'warning' }
+  if (v === 'no_baseline' || v === 'unparsable') return { label: '无基线', type: 'info' }
+  return null
+}
+
 function cfgTooltip(cfg, row) {
   if (!cfg) return ''
   const kind = (row && row.os_kind) || ''
   const state = cfgEffectiveState(row || { config: cfg, os_kind: kind })
   if (state === 'not_applicable') {
-    return '该品类无工程配置指纹概念（' + (kind || 'unknown') + '）'
+    const blLine = baselineTooltipLine(cfg)
+    return blLine
+      ? ('该品类无工程配置指纹概念（' + (kind || 'unknown') + '）\n' + blLine)
+      : ('该品类无工程配置指纹概念（' + (kind || 'unknown') + '）')
   }
   if (state === 'unknown') {
-    if (kind === 'android') return '未采集（getprop / build_config）'
-    if (kind === 'linux_xos') return '未采集（/etc/build-info）'
-    return '待识别固件类型后再采集配置'
+    let base = '待识别固件类型后再采集配置'
+    if (kind === 'android') base = '未采集（getprop / build_config）'
+    if (kind === 'linux_xos') base = '未采集（/etc/build-info）'
+    const blLine = baselineTooltipLine(cfg)
+    return blLine ? (base + '\n' + blLine) : base
   }
   if (kind === 'android' && state === 'fingerprinted') {
     const bc = cfg.build_config || (row && row.build_config) || {}
@@ -946,6 +987,8 @@ function cfgTooltip(cfg, row) {
     if (bc.build_id) parts.push('build_id: ' + bc.build_id)
     if (cfg.sha8) parts.push('family: ' + cfg.sha8)
     if (cfg.issues && cfg.issues.length) parts.push('⚠ ' + cfg.issues.join('；'))
+    const blLine = baselineTooltipLine(cfg)
+    if (blLine) parts.push(blLine)
     return parts.join('\n') || 'Android build_config'
   }
   const parts = []
@@ -954,6 +997,8 @@ function cfgTooltip(cfg, row) {
   if (cfg.git) parts.push('git: ' + cfg.git)
   if (cfg.built_at) parts.push('构建: ' + cfg.built_at + (cfg.host ? ' @' + cfg.host : ''))
   if (cfg.issues && cfg.issues.length) parts.push('⚠ ' + cfg.issues.join('；'))
+  const blLine = baselineTooltipLine(cfg)
+  if (blLine) parts.push(blLine)
   return parts.join('\n')
 }
 
@@ -2054,6 +2099,110 @@ async function saveSettings() {
   } catch (e) { ElMessage.error(e.message) } finally { settingsSaving.value = false }
 }
 async function loadProductTypes() { productTypes.value = await api('/api/product-types') }
+
+// ---- v1.2.15：固件基线 ----
+const baselines = ref([])
+const baselinesLoading = ref(false)
+const baselinesRefreshing = ref(false)
+const baselineManual = ref({ product_type: '', baseline_tag: '', note: '' })
+const baselineManualSaving = ref(false)
+const xosBaselines = computed(() =>
+  (baselines.value || []).filter((b) => b.scope === 'xos_project')
+)
+const manualBaselines = computed(() =>
+  (baselines.value || []).filter((b) => b.scope === 'product_type')
+)
+async function loadBaselines() {
+  baselinesLoading.value = true
+  try {
+    const r = await api('/api/firmware/baselines')
+    baselines.value = (r && r.baselines) || []
+  } catch (e) {
+    baselines.value = []
+  } finally {
+    baselinesLoading.value = false
+  }
+}
+async function refreshBaselines() {
+  if (baselinesRefreshing.value) return
+  baselinesRefreshing.value = true
+  try {
+    const r = await api('/api/firmware/baselines/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    const n = (r.updated || []).length
+    const u = (r.unmatched_projects || []).length
+    const f = (r.failed || []).length
+    ElMessage.success(`已刷新 ${n} 个项目（未匹配 ${u}，失败 ${f}）`)
+    await loadBaselines()
+  } catch (e) {
+    ElMessage.error(String(e.message || e))
+  } finally {
+    baselinesRefreshing.value = false
+  }
+}
+async function saveManualBaseline() {
+  const f = baselineManual.value
+  if (!f.product_type || !f.baseline_tag) {
+    ElMessage.warning('请选择机型并填写标准版本')
+    return
+  }
+  baselineManualSaving.value = true
+  try {
+    await api('/api/firmware/baselines/manual', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        product_type: f.product_type,
+        baseline_tag: f.baseline_tag,
+        note: f.note || null,
+        enabled: true,
+      }),
+    })
+    ElMessage.success('人工基线已保存')
+    await loadBaselines()
+  } catch (e) {
+    ElMessage.error(String(e.message || e))
+  } finally {
+    baselineManualSaving.value = false
+  }
+}
+async function disableManualBaseline(row) {
+  if (!row) return
+  try {
+    await api('/api/firmware/baselines/manual', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        product_type: row.scope_key,
+        baseline_tag: row.baseline_tag,
+        note: row.note || null,
+        enabled: false,
+      }),
+    })
+    ElMessage.success('已停用')
+    await loadBaselines()
+  } catch (e) {
+    ElMessage.error(String(e.message || e))
+  }
+}
+async function deleteBaseline(row) {
+  if (!row) return
+  try {
+    await ElMessageBox.confirm('确认删除该基线？', '确认', { type: 'warning' })
+  } catch (_) {
+    return
+  }
+  try {
+    await api('/api/firmware/baselines/' + row.id, { method: 'DELETE' })
+    ElMessage.success('已删除')
+    await loadBaselines()
+  } catch (e) {
+    ElMessage.error(String(e.message || e))
+  }
+}
 
 // ---- v0.25：编译服务器（SSH 凭据 Fernet 加密，服务端集中执行）----
 const buildServers = ref([])
@@ -6592,6 +6741,7 @@ function switchPage(key) {
   }
   else if (key === 'settings') {
     loadSettings(); loadProductTypes(); loadContacts(); loadSmtp(); loadAudit(); loadFeedback(); loadBuildServers()
+    loadBaselines()
     if (me.value && me.value.role === 'admin') loadScreenshotStats()
   }
 }
@@ -7522,17 +7672,31 @@ const legendRole = [
               <template #default="{ row }">{{ row.register_agent || '-' }}</template>
             </el-table-column>
             <el-table-column prop="health_level" label="健康" width="55" />
-            <el-table-column label="配置" width="120">
+            <el-table-column label="配置" width="160">
               <template #default="{ row }">
                 <el-tooltip v-if="cfgCellLabel(row)"
                   :content="cfgTooltip(row.config, row)" placement="top">
                   <el-tag size="small"
-                    :type="cfgEffectiveState(row) === 'fingerprinted' ? cfgTagType(row.config.verdict) : 'info'"
+                    :type="(row.config && row.config.baseline && row.config.baseline.verdict === 'ahead')
+                      ? 'warning'
+                      : (cfgEffectiveState(row) === 'fingerprinted' ? cfgTagType(row.config.verdict) : 'info')"
                     :effect="(cfgEffectiveState(row) === 'legacy' || cfgEffectiveState(row) === 'not_applicable' || cfgEffectiveState(row) === 'unknown') ? 'plain' : 'light'">
                     {{ cfgCellLabel(row) }}
                   </el-tag>
                 </el-tooltip>
                 <span v-else style="color: #c0c4cc">-</span>
+                <el-tooltip
+                  v-if="baselineBadge(row) && ((row.os_kind || '') === 'android' || (row.os_kind || '') === 'nuttx')"
+                  :content="baselineTooltipLine(row.config)"
+                  placement="top"
+                >
+                  <el-tag
+                    size="small"
+                    :type="baselineBadge(row).type"
+                    :effect="baselineBadge(row).label === '无基线' ? 'plain' : 'light'"
+                    style="margin-left:4px"
+                  >{{ baselineBadge(row).label }}</el-tag>
+                </el-tooltip>
               </template>
             </el-table-column>
             <el-table-column label="固件" min-width="200">
@@ -10508,6 +10672,86 @@ const legendRole = [
                 <p v-if="!disabledProductTypes.length" style="color: #909399">没有已停用的类型。</p>
               </el-collapse-item>
             </el-collapse>
+          </el-tab-pane>
+
+          <el-tab-pane label="固件基线" name="firmware-baseline">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+              <h3 style="margin:0">XOS 基线（Daily 自动）</h3>
+              <el-button
+                v-if="me.role === 'admin'"
+                type="primary"
+                :loading="baselinesRefreshing"
+                @click="refreshBaselines"
+              >立即刷新</el-button>
+            </div>
+            <p style="color:#909399;font-size:12px;margin:0 0 8px">
+              从 Daily/XOS 抓取各项目最新构建；Android / NUTTX 靠下方人工标注。无法解析时显示「无基线」，不猜测落后。
+            </p>
+            <el-table :data="xosBaselines" border v-loading="baselinesLoading" size="small">
+              <el-table-column prop="scope_key" label="Daily 项目" width="160" />
+              <el-table-column prop="baseline_tag" label="最新 tag" width="140" />
+              <el-table-column prop="baseline_built_at" label="构建时间" width="160" />
+              <el-table-column label="匹配 family" min-width="180">
+                <template #default="{ row }">{{ (row.families || []).join(', ') || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="设备数" width="80">
+                <template #default="{ row }">{{ row.device_count }}</template>
+              </el-table-column>
+              <el-table-column label="来源" min-width="200" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <a v-if="row.source_url" :href="row.source_url" target="_blank" rel="noopener">{{ row.source_url }}</a>
+                  <span v-else>{{ row.source || '—' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="me.role === 'admin'" label="操作" width="90">
+                <template #default="{ row }">
+                  <el-button size="small" type="danger" link @click="deleteBaseline(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <p v-if="!xosBaselines.length && !baselinesLoading" style="color:#909399">尚无 XOS 基线，点「立即刷新」从 Daily 拉取。</p>
+
+            <h3 style="margin:20px 0 8px">人工标注（Android / NUTTX）</h3>
+            <el-form v-if="me.role === 'admin'" inline style="margin-bottom:8px">
+              <el-form-item label="机型">
+                <el-select v-model="baselineManual.product_type" filterable placeholder="ProductType" style="width:180px">
+                  <el-option
+                    v-for="p in enabledProductTypes"
+                    :key="p.type_code"
+                    :label="p.type_code + ' · ' + (p.display_name || '')"
+                    :value="p.type_code"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="标准版本">
+                <el-input v-model="baselineManual.baseline_tag" placeholder="与 os_version / build_id / firmware_version 比对" style="width:240px" />
+              </el-form-item>
+              <el-form-item label="备注">
+                <el-input v-model="baselineManual.note" placeholder="注明比对字段" style="width:200px" />
+              </el-form-item>
+              <el-form-item>
+                <el-button type="primary" :loading="baselineManualSaving" @click="saveManualBaseline">保存</el-button>
+              </el-form-item>
+            </el-form>
+            <el-table :data="manualBaselines" border size="small">
+              <el-table-column prop="scope_key" label="机型" width="140" />
+              <el-table-column prop="baseline_tag" label="标准版本" width="200" />
+              <el-table-column prop="note" label="备注" min-width="160" show-overflow-tooltip />
+              <el-table-column label="状态" width="90">
+                <template #default="{ row }">
+                  <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="设备数" width="80">
+                <template #default="{ row }">{{ row.device_count }}</template>
+              </el-table-column>
+              <el-table-column v-if="me.role === 'admin'" label="操作" width="160">
+                <template #default="{ row }">
+                  <el-button v-if="row.enabled" size="small" @click="disableManualBaseline(row)">停用</el-button>
+                  <el-button size="small" type="danger" link @click="deleteBaseline(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
           </el-tab-pane>
 
           <el-tab-pane v-if="me.role === 'admin'" label="人员通讯录" name="contacts">

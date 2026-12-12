@@ -493,6 +493,7 @@ def _public_device(
     capabilities_summary: dict | None = None,
     lease_info: dict | None = None,
     viewer_email: str | None = None,
+    baseline_index: dict | None = None,
 ) -> dict:
     """设备公开视图；for_agent=True 时脱敏（不给占用人身份，见 11 §7.5）。
 
@@ -500,6 +501,7 @@ def _public_device(
     capabilities_summary: 可选预计算能力摘要（由 build_summaries 批量生成）。
     lease_info: Web 视图活跃租约扁平字段（holder_email/lease_id/...）；detail 与 list 同源。
     viewer_email: 当前登录者，用于 lease_is_mine。
+    baseline_index: v1.2.15 预加载的固件基线表，避免列表 N+1。
     """
     allow_suspect = bool(get_runtime_value(session, "allow_apply_when_suspect"))
     from app.domain import consistency
@@ -552,7 +554,9 @@ def _public_device(
     if capabilities_summary is not None:
         data["capabilities_summary"] = capabilities_summary
     # v0.31：工程配置指纹与一致性结论（Agent 视图也给精简版，便于申请前自查）
-    data["config"] = consistency.check_device(session, d)
+    data["config"] = consistency.check_device(
+        session, d, baseline_index=baseline_index
+    )
     # v0.54.35：重复登记闸——同 ADB 地址/MAC 存在其它非 retired 设备时不可申请。
     # 与 leasing._find_available 的过滤同口径（consistency.find_adb_duplicate_ids），
     # 展示与分配两道闸并行。
@@ -661,6 +665,14 @@ def list_devices(
         # Web 视图：活跃租约扁平字段（list/detail 同源，不再用 owner 代理）
         lease_map = _batch_active_leases(session)
     serial_map = _batch_serial_stats(session, [d.device_id for d in devices])
+    # v1.2.15：基线表一次查出，避免列表 N+1
+    baseline_index = None
+    try:
+        from app.domain import baseline as _baseline
+
+        baseline_index = _baseline.load_baseline_index(session)
+    except Exception:  # noqa: BLE001
+        baseline_index = None
     return [
         _public_device(
             d,
@@ -670,6 +682,7 @@ def list_devices(
             lease_info=lease_map.get(d.device_id),
             viewer_email=viewer_email,
             serial_stats=serial_map.get(d.device_id, (False, 0)),
+            baseline_index=baseline_index,
         )
         for d in devices
     ]

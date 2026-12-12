@@ -293,6 +293,20 @@ def migrate(session: Session) -> None:
     _ensure_columns(session, "comres_device_tombstone", _COMRES_TOMBSTONE_KIND_COLUMNS)
     _backfill_comres_tombstones(session)
     _migrate_product_type_flash_unified(session)
+    _ensure_firmware_baseline_table(session)
+
+
+def _ensure_firmware_baseline_table(session: Session) -> None:
+    """v1.2.15：固件基线表 firmware_baseline；create_all 建，缺表补建（幂等）。"""
+    from app import models  # noqa: F401
+    from app.db import Base
+
+    engine = session.get_bind()
+    if "firmware_baseline" in inspect(engine).get_table_names():
+        return
+    Base.metadata.tables["firmware_baseline"].create(
+        bind=engine, checkfirst=True
+    )
 
 
 def _ensure_comres_tombstone_table(session: Session) -> None:
