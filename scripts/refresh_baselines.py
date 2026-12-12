@@ -72,9 +72,13 @@ def main() -> int:
                     f"families={fams}"
                 )
             if result["unmatched_projects"]:
-                print("unmatched:", ", ".join(result["unmatched_projects"][:40]))
+                print("unmatched projects:", ", ".join(result["unmatched_projects"][:40]))
                 if len(result["unmatched_projects"]) > 40:
                     print(f"  ... +{len(result['unmatched_projects']) - 40} more")
+            print("matched families:", ", ".join(result.get("matched_families") or []) or "-")
+            print(
+                "unmatched families:", ", ".join(result.get("unmatched_families") or []) or "-"
+            )
             for f in result["failed"]:
                 print(f"FAILED {f.get('project')}: {f.get('error')}", file=sys.stderr)
         return 0 if not result["failed"] else 1

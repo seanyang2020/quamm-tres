@@ -929,23 +929,28 @@ function baselineTooltipLine(cfg) {
   if (!bl || !bl.verdict) return ''
   const tag = bl.baseline_tag || ''
   const v = bl.verdict
-  if (v === 'no_baseline' || v === 'unparsable') {
-    return tag ? ('基线 ' + tag + ' · 无基线/未判定') : '基线 · 无基线'
+  const p = tag ? ('基线 ' + tag + ' · ') : '基线 · '
+  if (v === 'no_baseline') return tag ? (p + '无基线') : '无基线'
+  if (v === 'unparsable') {
+    const dl = bl.device_line || ''
+    const why = dl ? ('设备版本线 ' + dl + ' 缺构建号') : '取不到可比对构建号'
+    return p + ('无法对齐（' + why + '）')
   }
-  if (v === 'latest' || v === 'match') {
-    return tag ? ('基线 ' + tag + ' · 最新/一致') : '基线 · 一致'
+  if (v === 'different_line') {
+    const dl = bl.device_line || '-'
+    const bln = bl.baseline_line || '-'
+    return p + ('设备 ' + dl + ' / 基线 ' + bln + ' · 非同一版本线，构建号不可比')
   }
+  if (v === 'latest' || v === 'match') return p + '最新/一致'
   if (v === 'behind') {
     const d = bl.delta != null ? ('落后 ' + bl.delta + ' 个构建') : '落后'
-    return tag ? ('基线 ' + tag + ' · ' + d) : ('基线 · ' + d)
+    return p + d
   }
   if (v === 'ahead') {
-    const d = bl.delta != null ? ('领先 ' + bl.delta + ' 个构建') : '领先'
-    return tag ? ('基线 ' + tag + ' · ' + d) : ('基线 · ' + d)
+    const d = bl.delta != null ? ('高于 Daily ' + bl.delta + ' 个构建') : '高于 Daily'
+    return p + d + '（可能不是同一编号体系，需人工确认）'
   }
-  if (v === 'drift') {
-    return tag ? ('基线 ' + tag + ' · 漂移') : '基线 · 漂移'
-  }
+  if (v === 'drift') return p + '漂移'
   return tag ? ('基线 ' + tag) : ''
 }
 
@@ -954,9 +959,12 @@ function baselineBadge(row) {
   if (!bl || !bl.verdict) return null
   const v = bl.verdict
   if (v === 'latest' || v === 'match') return { label: '一致', type: 'success' }
-  if (v === 'behind' || v === 'drift') return { label: v === 'behind' ? '落后' : '漂移', type: 'warning' }
-  if (v === 'ahead') return { label: '领先', type: 'warning' }
-  if (v === 'no_baseline' || v === 'unparsable') return { label: '无基线', type: 'info' }
+  if (v === 'behind') return { label: '落后', type: 'warning' }
+  if (v === 'drift') return { label: '漂移', type: 'warning' }
+  if (v === 'ahead') return { label: '高于 Daily', type: 'info' }
+  if (v === 'different_line') return { label: '非同一版本线', type: 'info' }
+  if (v === 'unparsable') return { label: '无法对齐', type: 'info' }
+  if (v === 'no_baseline') return { label: '无基线', type: 'info' }
   return null
 }
 
@@ -7677,8 +7685,8 @@ const legendRole = [
                 <el-tooltip v-if="cfgCellLabel(row)"
                   :content="cfgTooltip(row.config, row)" placement="top">
                   <el-tag size="small"
-                    :type="(row.config && row.config.baseline && row.config.baseline.verdict === 'ahead')
-                      ? 'warning'
+                    :type="(row.config && row.config.baseline && ['ahead', 'different_line', 'unparsable'].includes(row.config.baseline.verdict))
+                      ? 'info'
                       : (cfgEffectiveState(row) === 'fingerprinted' ? cfgTagType(row.config.verdict) : 'info')"
                     :effect="(cfgEffectiveState(row) === 'legacy' || cfgEffectiveState(row) === 'not_applicable' || cfgEffectiveState(row) === 'unknown') ? 'plain' : 'light'">
                     {{ cfgCellLabel(row) }}
@@ -7686,14 +7694,14 @@ const legendRole = [
                 </el-tooltip>
                 <span v-else style="color: #c0c4cc">-</span>
                 <el-tooltip
-                  v-if="baselineBadge(row) && ((row.os_kind || '') === 'android' || (row.os_kind || '') === 'nuttx')"
+                  v-if="baselineBadge(row)"
                   :content="baselineTooltipLine(row.config)"
                   placement="top"
                 >
                   <el-tag
                     size="small"
                     :type="baselineBadge(row).type"
-                    :effect="baselineBadge(row).label === '无基线' ? 'plain' : 'light'"
+                    :effect="baselineBadge(row).type === 'info' ? 'plain' : 'light'"
                     style="margin-left:4px"
                   >{{ baselineBadge(row).label }}</el-tag>
                 </el-tooltip>

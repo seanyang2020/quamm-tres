@@ -42,7 +42,12 @@ _TAR_RE = re.compile(
     r'href="(CURRENT-build_([^"/]+)\.tar\.gz)"',
     re.IGNORECASE,
 )
-_SEQ_FROM_VERSION_RE = re.compile(r"(\d+)\s*$")
+# XOS 设备版本：至少 3 段版本号 + 1 段构建号（共 ≥4 段），如 V1.00.00.951 / 2.0.3.117
+_XOS_VERSION_RE = re.compile(r"^V?(\d+(?:\.\d+){2,})\.(\d+)$", re.I)
+# 基线 tag 中的构建号：J969_261126 / V2.0.5.10_J369_260729 / liteIPC_J98_260820
+_BASELINE_J_RE = re.compile(r"(?:^|_)J(\d+)(?:_|$)", re.I)
+# 基线 tag 前缀是否是一段版本线（而非 liteIPC 之类的项目名）
+_VERSION_LINE_RE = re.compile(r"^V?\d+(?:\.\d+)*$", re.I)
 _DIGIT_DIR_RE = re.compile(r"^\d+$")
 
 DEFAULT_KEEP_BUILDS = 10
@@ -131,6 +136,11 @@ def latest_build(
 
 
 def _family_project_token(label_or_project: str | None) -> str | None:
+    """family 标签 → Daily project token，整段保留（不按 ``[-_]`` 截断）。
+
+    ``XOS·esl2_hk`` → ``esl2_hk``；``XOS·framex_106D`` → ``framex_106D``。
+    仅去掉 ``·`` 前缀与 ``-V03`` 板号后缀。
+    """
     raw = (label_or_project or "").strip()
     if not raw:
         return None
@@ -153,13 +163,9 @@ def collect_family_projects(session: Session) -> set[str]:
     ):
         tok = _family_project_token(label)
         if tok:
-            # liteIPC-nor4m → 也登记根 project liteIPC？不猜；只取整段与首段
+            # 整段登记：esl2_hk / framex_106D / liteIPC-nor4m 不拆出 head，
+            # 否则 esl2_hk 会错误命中 esl2 基线。
             found.add(tok)
-            if "-" in tok or "_" in tok:
-                # 保留完整 token；首段仅作辅助匹配（exact Daily 名）
-                head = re.split(r"[-_]", tok, 1)[0]
-                if head:
-                    found.add(head)
     for (proj,) in (
         session.query(Device.project_name)
         .filter(Device.project_name.isnot(None))
@@ -191,16 +197,14 @@ def collect_family_projects(session: Session) -> set[str]:
 
 
 def families_for_daily_project(daily_name: str, family_projects: set[str]) -> list[str]:
-    """Daily 项目命中的 family 列表（别名或同名）。"""
+    """Daily 项目命中的 family 列表（仅别名或同名，严格等值、不前缀/包含匹配）。"""
     hits: list[str] = []
     alias_fam = DAILY_TO_FAMILY.get(daily_name)
     if alias_fam and alias_fam in family_projects:
         hits.append(alias_fam)
-    if daily_name in family_projects:
-        if daily_name not in hits:
-            hits.append(daily_name)
-    # 也匹配以 daily_name 为前缀的 family（liteIPC vs liteIPC-nor4m）——禁止模糊；
-    # 仅当 family 集合中有完全相等的 token。
+    if daily_name in family_projects and daily_name not in hits:
+        hits.append(daily_name)
+    # esl2 只命中 family esl2；esl2_hk / framex_106D 不命中 esl2 / framex。
     return hits
 
 
@@ -267,8 +271,8 @@ def refresh_xos_baselines(
 ) -> dict[str, Any]:
     """抓取 Daily 并 upsert 基线。
 
-    返回 ``{updated, unmatched_projects, failed, families_matched}``。
-    单个项目失败只记入 failed，不中断。
+    返回 ``{updated, unmatched_projects, failed, families_matched,
+    matched_families, unmatched_families}``。单个项目失败只记入 failed，不中断。
     """
     base = _ensure_slash(base)
     try:
@@ -279,6 +283,8 @@ def refresh_xos_baselines(
             "unmatched_projects": [],
             "failed": [{"project": "*", "error": str(e)}],
             "families_matched": {},
+            "matched_families": [],
+            "unmatched_families": [],
         }
 
     family_projects = collect_family_projects(session)
@@ -322,11 +328,19 @@ def refresh_xos_baselines(
             failed.append({"project": name, "error": str(e)})
 
     session.commit()
+    matched_fams = {f for fams in families_matched.values() for f in fams}
+    unmatched_families = sorted(family_projects - matched_fams)
+    logger.info(
+        "baseline refresh families: matched=%s unmatched_families=%s",
+        sorted(matched_fams), unmatched_families,
+    )
     return {
         "updated": updated,
         "unmatched_projects": unmatched,
         "failed": failed,
         "families_matched": families_matched,
+        "matched_families": sorted(matched_fams),
+        "unmatched_families": unmatched_families,
     }
 
 
@@ -341,6 +355,12 @@ def load_baseline_index(session: Session) -> dict[tuple[str, str], FirmwareBasel
 
 
 def _device_family_project(device: Device) -> str | None:
+    # fw_family_label 带精确归属后缀（esl2_hk / framex_106D / liteIPC-nor4m），
+    # 必须优先；eng_config.project / project_name 往往只是父项目，不能覆盖它，
+    # 否则 esl2_hk 会被归到 esl2、framex_106D 会被归到 framex。
+    tok = _family_project_token(getattr(device, "fw_family_label", None))
+    if tok:
+        return tok
     eng_raw = getattr(device, "eng_config", None)
     if eng_raw:
         try:
@@ -354,7 +374,7 @@ def _device_family_project(device: Device) -> str | None:
             pass
     if device.project_name:
         return device.project_name.strip()
-    return _family_project_token(getattr(device, "fw_family_label", None))
+    return None
 
 
 def resolve_baseline(
@@ -403,8 +423,23 @@ def resolve_baseline(
     return None
 
 
-def extract_xos_seq(device: Device) -> int | None:
-    """从 os_version / fw_build_id 末尾提取构建序号；解析不出 → None。"""
+def _normalize_version_line(line: str | None) -> str | None:
+    """归一化版本线：去 V 前缀、每段去前导零、保留段数。"""
+    if not line:
+        return None
+    s = re.sub(r"^[Vv]", "", line.strip())
+    try:
+        return ".".join(str(int(p)) for p in s.split("."))
+    except ValueError:
+        return s or None
+
+
+def extract_xos_seq(device: Device) -> tuple[str | None, int | None]:
+    """从 os_version / fw_build_id / firmware_version 解析 ``(版本线, 构建号)``。
+
+    只接受 ``V?<数字段>{3,}`` 形态（至少 3 段版本线 + 1 段构建号）；
+    解析不出返回 ``(None, None)``。版本线去掉 V 前缀与每段前导零后返回。
+    """
     for raw in (
         getattr(device, "os_version", None),
         getattr(device, "fw_build_id", None),
@@ -413,13 +448,31 @@ def extract_xos_seq(device: Device) -> int | None:
         s = (raw or "").strip()
         if not s:
             continue
-        m = _SEQ_FROM_VERSION_RE.search(s)
-        if m:
-            try:
-                return int(m.group(1))
-            except ValueError:
-                continue
-    return None
+        m = _XOS_VERSION_RE.match(s)
+        if not m:
+            continue
+        return _normalize_version_line(m.group(1)), int(m.group(2))
+    return None, None
+
+
+def parse_baseline_tag(tag: str | None) -> tuple[str | None, int | None]:
+    """从基线 tag 解析 ``(版本线, 构建号)``。
+
+    例：
+      J969_261126               → (None, 969)
+      V2.0.5.10_J369_260729     → ("2.0.5.10", 369)
+      2.0.3.30_J137_261126      → ("2.0.3.30", 137)
+      liteIPC_J98_260820        → (None, 98)
+    """
+    s = (tag or "").strip()
+    m = _BASELINE_J_RE.search(s)
+    if not m:
+        return None, None
+    seq = int(m.group(1))
+    prefix = s[: m.start()].rstrip("_")
+    if not prefix or not _VERSION_LINE_RE.match(prefix):
+        return None, seq
+    return _normalize_version_line(prefix), seq
 
 
 def _norm_ver(s: str | None) -> str:
@@ -446,12 +499,15 @@ def _android_candidates(device: Device) -> list[str]:
 
 
 def judge(device: Device, baseline: FirmwareBaseline | None) -> dict[str, Any]:
-    """返回 ``{verdict, delta, baseline_tag, reason}``。
+    """返回 ``{verdict, delta, baseline_tag, reason, ...}``。
 
     verdict:
-      - XOS: latest / behind / ahead / unparsable / no_baseline
+      - XOS: latest / behind / ahead / different_line / unparsable / no_baseline
       - Android: match / drift / no_baseline
       - NUTTX: match / drift / no_baseline
+
+    XOS 结果额外带 ``device_line / device_seq / baseline_line / baseline_seq``，
+    供前端展示「设备 2.0.3 / 基线 2.0.5.10」这类对比原文。
     """
     if baseline is None or not getattr(baseline, "enabled", True):
         return {
@@ -459,49 +515,64 @@ def judge(device: Device, baseline: FirmwareBaseline | None) -> dict[str, Any]:
             "delta": None,
             "baseline_tag": None,
             "reason": "no_baseline",
+            "device_line": None,
+            "device_seq": None,
+            "baseline_line": None,
+            "baseline_seq": None,
         }
 
     tag = baseline.baseline_tag
     os_kind = (getattr(device, "os_kind", None) or "").strip()
 
     if baseline.scope == SCOPE_XOS_PROJECT or os_kind in ("linux_xos", "linux", ""):
-        if baseline.scope == SCOPE_XOS_PROJECT:
-            seq = extract_xos_seq(device)
-            if seq is None:
-                return {
-                    "verdict": "unparsable",
-                    "delta": None,
-                    "baseline_tag": tag,
-                    "reason": "cannot_parse_device_seq",
-                }
-            base_seq = baseline.baseline_seq
-            if base_seq is None:
-                return {
-                    "verdict": "unparsable",
-                    "delta": None,
-                    "baseline_tag": tag,
-                    "reason": "baseline_seq_missing",
-                }
-            if seq == base_seq:
-                return {
-                    "verdict": "latest",
-                    "delta": 0,
-                    "baseline_tag": tag,
-                    "reason": "seq_equal",
-                }
-            if seq < base_seq:
-                return {
-                    "verdict": "behind",
-                    "delta": base_seq - seq,
-                    "baseline_tag": tag,
-                    "reason": "seq_behind",
-                }
+
+        def _view(verdict, delta, reason, *, dl=None, ds=None, bl=None, bs=None):
             return {
-                "verdict": "ahead",
-                "delta": seq - base_seq,
+                "verdict": verdict,
+                "delta": delta,
                 "baseline_tag": tag,
-                "reason": "seq_ahead",
+                "reason": reason,
+                "device_line": dl,
+                "device_seq": ds,
+                "baseline_line": bl,
+                "baseline_seq": bs,
             }
+
+        if baseline.scope == SCOPE_XOS_PROJECT:
+            dev_line, seq = extract_xos_seq(device)
+            if seq is None:
+                return _view("unparsable", None, "cannot_parse_device_seq", dl=dev_line)
+            base_line, tag_seq = parse_baseline_tag(tag)
+            base_seq = tag_seq if tag_seq is not None else baseline.baseline_seq
+            if base_seq is None:
+                return _view(
+                    "unparsable", None, "baseline_seq_missing",
+                    dl=dev_line, ds=seq, bl=base_line,
+                )
+            # 双方都有版本线且不一致 → 不同版本线，构建号不可比
+            if (
+                dev_line is not None
+                and base_line is not None
+                and _normalize_version_line(dev_line) != _normalize_version_line(base_line)
+            ):
+                return _view(
+                    "different_line", None, "version_line_mismatch",
+                    dl=dev_line, ds=seq, bl=base_line, bs=base_seq,
+                )
+            if seq == base_seq:
+                return _view(
+                    "latest", 0, "seq_equal",
+                    dl=dev_line, ds=seq, bl=base_line, bs=base_seq,
+                )
+            if seq < base_seq:
+                return _view(
+                    "behind", base_seq - seq, "seq_behind",
+                    dl=dev_line, ds=seq, bl=base_line, bs=base_seq,
+                )
+            return _view(
+                "ahead", seq - base_seq, "seq_ahead",
+                dl=dev_line, ds=seq, bl=base_line, bs=base_seq,
+            )
 
     if os_kind == "android" or baseline.scope == SCOPE_PRODUCT_TYPE and os_kind == "android":
         cands = _android_candidates(device)

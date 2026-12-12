@@ -342,6 +342,10 @@ def check_device(
             "verdict": baseline_view.get("verdict"),
             "delta": baseline_view.get("delta"),
             "baseline_tag": baseline_view.get("baseline_tag"),
+            "device_line": baseline_view.get("device_line"),
+            "device_seq": baseline_view.get("device_seq"),
+            "baseline_line": baseline_view.get("baseline_line"),
+            "baseline_seq": baseline_view.get("baseline_seq"),
         },
     }
 

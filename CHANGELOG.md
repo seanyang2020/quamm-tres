@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.15.1 — 基线判定版本线对齐 + family→project 归属修正
+
+- **问题**：旧 `extract_xos_seq()` 只取末尾数字当构建号，`V1.00.00` / `1.0.0` / `2.0.3` 被误判 `behind`；`2.0.3.x` 与 `2.0.5.10` 属两条版本线却被直接比构建号；family 侧 `collect_family_projects()` 拆 `[-_]` head，且 `_device_family_project()` 优先 `eng_config.project`（只是父项目），导致 `XOS·esl2_hk` 命中 esl2 基线、`XOS·framex_106D` 命中 framex 基线。
+- **版本线** `extract_xos_seq()` → `(版本线, 构建号)`，强制 ≥4 段（≥3 段版本线 + 1 段构建号），去 `V` 前缀 / 每段前导零、保留段数；不足 4 段返回 `(None, None)` → `unparsable`。
+- **基线 tag** `parse_baseline_tag()`：`J969_261126`→`(None,969)`、`V2.0.5.10_J369_260729`→`("2.0.5.10",369)`、`2.0.3.30_J137_261126`→`("2.0.3.30",137)`、`liteIPC_J98_260820`→`(None,98)`。
+- **判定** 新增 `different_line`（双方版本线归一后不等，不比构建号、无 delta）；任一方无版本线时按 seq 比；结果附 `device_line / baseline_line / device_seq / baseline_seq` 供 tooltip。
+- **归属** `_family_project_token()` 整段保留；`collect_family_projects()` 不再拆 head；`families_for_daily_project()` 严格等值；`_device_family_project()` 以 `fw_family_label` 为准；刷新日志打印 matched / unmatched_families。
+- **展示** `different_line` 灰「非同一版本线」（tooltip 含设备/基线版本线原文）、`unparsable` 灰「无法对齐」、`ahead` 灰「高于 Daily」+「可能不是同一编号体系，需人工确认」、`behind` 橙「落后 N 个构建」；XOS 设备列表也显示基线徽标。
+
+### 验证
+10.25 现库临时拷贝 `/tmp/bl_check.db` 重跑 `refresh_baselines.py --base http://172.16.1.201/Daily/XOS`（97 台）：behind 37→9、unparsable 14→35、different_line 0→8；esl2_hk 全部归 esl2_hk，framex_106D / liteIPC-nor4m 转 no_baseline。全量单测通过；`npm run build` 通过。
+
 ## 1.2.15 — 固件基线模型（XOS Daily 自动 / Android·NUTTX 人工）
 
 - **表** `firmware_baseline`：`(scope, scope_key)` 唯一；XOS=`xos_project`+Daily 项目名；人工=`product_type`+`type_code`。

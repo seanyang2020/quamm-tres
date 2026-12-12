@@ -254,8 +254,8 @@ def test_judge_xos_five_states():
     r = baseline.judge(_mk_dev(os_version="V1.00.00.951"), bl)
     assert r["verdict"] == "behind"
     assert r["delta"] == 18
-    # ahead
-    r = baseline.judge(_mk_dev(fw_build_id="build-J980"), bl)
+    # ahead（必须有 4 段，旧版 "build-J980" 末尾截取已废弃）
+    r = baseline.judge(_mk_dev(os_version="V1.00.00.980"), bl)
     assert r["verdict"] == "ahead"
     assert r["delta"] == 11
     # unparsable
@@ -384,5 +384,161 @@ def test_check_device_includes_baseline(db, monkeypatch):
         assert cfg["baseline"]["verdict"] == "behind"
         assert cfg["baseline"]["delta"] == 18
         assert cfg["baseline"]["baseline_tag"] == "J969_261126"
+    finally:
+        session.close()
+
+
+# ---- v1.2.15.1：版本线对齐 + family→project 归属修正 ----
+
+def test_extract_xos_seq_strict_shape():
+    # 不足 4 段 → None
+    for ver in ("V1.00.00", "2.0.3", "1.0.0", "unknown-build", ""):
+        assert baseline.extract_xos_seq(_mk_dev(os_version=ver)) == (None, None)
+    # 4 段 + V 前缀 + 前导零归一化
+    assert baseline.extract_xos_seq(_mk_dev(os_version="2.0.3.117")) == ("2.0.3", 117)
+    assert baseline.extract_xos_seq(_mk_dev(os_version="V1.00.00.951")) == ("1.0.0", 951)
+    assert baseline.extract_xos_seq(_mk_dev(os_version="V01.002.0003.0042")) == ("1.2.3", 42)
+    # 字段回退：os_version 无法解析时依次试 fw_build_id / firmware_version
+    assert baseline.extract_xos_seq(
+        _mk_dev(os_version="", fw_build_id="2.0.5.10.369")
+    ) == ("2.0.5.10", 369)
+    assert baseline.extract_xos_seq(
+        _mk_dev(os_version="", fw_build_id="", firmware_version="V1.00.00.42")
+    ) == ("1.0.0", 42)
+    # 全部取不到 → None
+    assert baseline.extract_xos_seq(_mk_dev()) == (None, None)
+
+
+def test_parse_baseline_tag_lines_and_seqs():
+    assert baseline.parse_baseline_tag("J969_261126") == (None, 969)
+    assert baseline.parse_baseline_tag("V2.0.5.10_J369_260729") == ("2.0.5.10", 369)
+    assert baseline.parse_baseline_tag("2.0.3.30_J137_261126") == ("2.0.3.30", 137)
+    assert baseline.parse_baseline_tag("liteIPC_J98_260820") == (None, 98)
+    assert baseline.parse_baseline_tag("J179_261126_800x480") == (None, 179)
+    assert baseline.parse_baseline_tag("") == (None, None)
+
+
+def _xos_bl(tag, seq):
+    return SimpleNamespace(
+        enabled=True, scope="xos_project", baseline_tag=tag, baseline_seq=seq
+    )
+
+
+def test_judge_version_line_alignment_table():
+    """10.25 真库实测的 6 行错误比较，逐条覆盖。"""
+    esl2 = _xos_bl("V2.0.5.10_J369_260729", 369)
+    r = baseline.judge(_mk_dev(os_version="2.0.3.117"), esl2)
+    assert r["verdict"] == "different_line"
+    assert r["delta"] is None
+    assert r["device_line"] == "2.0.3" and r["baseline_line"] == "2.0.5.10"
+
+    r = baseline.judge(_mk_dev(os_version="2.0.3"), _xos_bl("V2.0.5.10_J369", 369))
+    assert r["verdict"] == "unparsable"
+
+    r = baseline.judge(_mk_dev(os_version="1.0.0"), _xos_bl("J179_261126_800x480", 179))
+    assert r["verdict"] == "unparsable"
+
+    framex = _xos_bl("J969_261126", 969)
+    r = baseline.judge(_mk_dev(os_version="V1.00.00"), framex)
+    assert r["verdict"] == "unparsable"
+
+    r = baseline.judge(_mk_dev(os_version="V1.00.00.42"), framex)
+    assert r["verdict"] == "behind"
+    assert r["delta"] == 927
+
+    r = baseline.judge(_mk_dev(os_version="", fw_build_id="", firmware_version=""), framex)
+    assert r["verdict"] == "unparsable"
+
+
+def test_judge_line_present_vs_baseline_without_line_compares_seq():
+    """framex 设备 V1.00.00.x vs J969：基线无版本线，允许比构建号。"""
+    r = baseline.judge(_mk_dev(os_version="V1.00.00.42"), _xos_bl("J969_261126", 969))
+    assert r["verdict"] == "behind"
+    assert r["delta"] == 927
+
+
+def test_family_project_token_keeps_suffix():
+    assert baseline._family_project_token("XOS·esl2") == "esl2"
+    assert baseline._family_project_token("XOS·esl2_hk") == "esl2_hk"
+    assert baseline._family_project_token("XOS·framex_106D") == "framex_106D"
+    assert baseline._family_project_token("XOS·esl2_hk-V03") == "esl2_hk"
+
+
+def test_families_for_daily_project_strict_no_prefix():
+    fams = {"esl2", "esl2_hk", "framex", "framex_106D", "liteIPC-nor4m"}
+    assert baseline.families_for_daily_project("esl2", fams) == ["esl2"]
+    assert baseline.families_for_daily_project("esl2_hk", fams) == ["esl2_hk"]
+    assert baseline.families_for_daily_project("framex", fams) == ["framex"]
+    # 后缀 family 不反向命中短 Daily 名
+    assert baseline.families_for_daily_project("framex", {"framex_106D"}) == []
+    assert baseline.families_for_daily_project("esl2", {"esl2_hk"}) == []
+    assert baseline.families_for_daily_project("liteIPC", fams) == []
+    # framex_106D 若恰为 Daily 目录名则等值命中；真库无该目录 → resolve 为 no_baseline
+
+
+def test_collect_family_projects_no_head_split(db):
+    session = db.session()
+    try:
+        session.add(
+            Device(
+                device_id="d_fam",
+                display_name="hk",
+                model_class="QM108H",
+                owner="t@t.com",
+                status="available",
+                health_level="L3",
+                os_kind="linux_xos",
+                fw_family_label="XOS·esl2_hk",
+                created_at=utcnow(),
+            )
+        )
+        session.commit()
+        fams = baseline.collect_family_projects(session)
+        assert "esl2_hk" in fams
+        assert "esl2" not in fams
+    finally:
+        session.close()
+
+
+def test_resolve_baseline_family_suffix_no_prefix_leak(db):
+    session = db.session()
+    try:
+        for key, tag, seq in (
+            ("esl2", "V2.0.5.10_J369_260729", 369),
+            ("esl2_hk", "2.0.3.30_J137_261126", 137),
+            ("framex", "J969_261126", 969),
+        ):
+            session.add(
+                FirmwareBaseline(
+                    scope="xos_project", scope_key=key, baseline_tag=tag,
+                    baseline_seq=seq, source="daily_xos", enabled=True,
+                    updated_at=utcnow(),
+                )
+            )
+        session.add(
+            Device(
+                device_id="d_hk", display_name="hk", model_class="QM108H",
+                owner="t@t.com", status="available", health_level="L3",
+                os_kind="linux_xos", fw_family_label="XOS·esl2_hk",
+                project_name="esl2",  # 真库中 eng_config/project_name 是父项目，不能覆盖 label
+                eng_config='{"build_info":{"project":"esl2"}}',
+                created_at=utcnow(),
+            )
+        )
+        session.add(
+            Device(
+                device_id="d_106d", display_name="106d", model_class="QM108H",
+                owner="t@t.com", status="available", health_level="L3",
+                os_kind="linux_xos", fw_family_label="XOS·framex_106D",
+                project_name="framex", eng_config='{"build_info":{"project":"framex"}}',
+                created_at=utcnow(),
+            )
+        )
+        session.commit()
+        hk = session.get(Device, "d_hk")
+        hk_bl = baseline.resolve_baseline(session, hk)
+        assert hk_bl is not None and hk_bl.scope_key == "esl2_hk"
+        d106 = session.get(Device, "d_106d")
+        assert baseline.resolve_baseline(session, d106) is None
     finally:
         session.close()
