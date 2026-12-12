@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.14.1 — 占位 build_config 不再误判为已采集指纹
+
+- **问题**：backfill 把 Android fallback 身份（仅 `brand`/`device`，`platform`/`build_type`/`build_id` 全空）写入 `device.build_config`；`check_device` 仅凭 brand+device 非空就判 `fingerprinted`，未 probe 的机也显示「已采集」。
+- **判定收紧** `consistency.check_device()` android：`fingerprinted` 需 `build_type` 非空且 `platform` 或 `build_id` 至少一个非空；否则 `state=unknown`、`config_source=none`、`defconfig_short=None`（前端「未采集」）。
+- **实测标记** `os_probe.apply_probe_to_device()`：写入 `build_config` 时补 `"source": "getprop"`。
+- **回填** `scripts/backfill_firmware_identity.py`：占位 `build_config` 不落库；新增 `--clean-placeholder-build-config`（默认 dry-run，`--apply` 才写）清理现库占位。
+
+### 测试
+`tests/test_config_state.py`：占位→unknown、实测 user→vendor_release、userdebug+test-keys→eng_build；backfill 占位不落库。
+
 ## 1.2.14 — 探测合并 + 配置列按 os_kind 分派
 
 - **探测合并**：设备页「探测」在健康达 L3 时同请求内继续识别固件身份；返回体增 `firmware: {os_kind, fw_family_label, os_version, config_state}`；L0/L1/L2 不跑固件探测。固件超时/失败只记 `last_probe_error` 固件分项，不影响健康流转。`/probe-os` 保留作单独重探。

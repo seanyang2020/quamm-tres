@@ -757,9 +757,22 @@ def apply_probe_to_device(device: Any, result: Mapping[str, Any]) -> None:
     device.board_id = result.get("board_id")
     bc = result.get("build_config")
     if bc is not None:
-        device.build_config = (
-            bc if isinstance(bc, str) else json.dumps(bc, ensure_ascii=False)
-        )
+        if isinstance(bc, str):
+            try:
+                parsed = json.loads(bc)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                parsed = {**parsed, "source": "getprop"}
+                device.build_config = json.dumps(parsed, ensure_ascii=False)
+            else:
+                device.build_config = bc
+        elif isinstance(bc, dict):
+            device.build_config = json.dumps(
+                {**bc, "source": "getprop"}, ensure_ascii=False
+            )
+        else:
+            device.build_config = json.dumps(bc, ensure_ascii=False)
     # 把 binding 并入 evidence 尾部，便于详情展示
     evidence = list(result.get("evidence") or [])
     binding = result.get("binding")

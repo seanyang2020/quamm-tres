@@ -92,8 +92,10 @@ def test_android_userdebug_eng_build(db):
         build_config={
             "brand": "OSCAL",
             "device": "Pad_70_WiFi",
+            "platform": "rk3562",
             "build_type": "userdebug",
             "build_tags": "test-keys",
+            "build_id": "UP1A.231105.003",
         },
     )
     s.commit()
@@ -110,7 +112,12 @@ def test_android_user_without_tags_is_vendor_release(db):
         s,
         device_id="dev_and_user_notags",
         os_kind="android",
-        build_config={"brand": "A", "device": "B", "build_type": "user"},
+        build_config={
+            "brand": "A",
+            "device": "B",
+            "platform": "rk3562",
+            "build_type": "user",
+        },
     )
     s.commit()
     c = consistency.check_device(s, d)
@@ -125,11 +132,144 @@ def test_android_without_build_config_unknown(db):
     c = consistency.check_device(s, d)
     assert c["state"] == "unknown"
     assert c["config_applicable"] is True
-    assert c["config_source"] == "getprop"
+    assert c["config_source"] == "none"
     assert c["verdict"] == "unknown"
+    assert c["defconfig_short"] is None
     # 不再误判为 legacy（老固件）
     assert c["state"] != "legacy"
     s.close()
+
+
+def test_android_placeholder_build_config_unknown_uncaptured(db):
+    """1.2.14.1：仅 brand/device 的占位 build_config → unknown/未采集。"""
+    s = db.session()
+    d = _mk_device(
+        s,
+        device_id="dev_and_ph",
+        os_kind="android",
+        build_config={
+            "brand": "android",
+            "device": "安卓平板_Q312",
+            "platform": None,
+            "build_type": None,
+            "build_id": None,
+        },
+    )
+    s.commit()
+    c = consistency.check_device(s, d)
+    assert c["state"] == "unknown"
+    assert c["config_applicable"] is True
+    assert c["config_source"] == "none"
+    assert c["verdict"] == "unknown"
+    assert c["defconfig_short"] is None
+    s.close()
+
+
+def test_android_probed_build_config_fingerprinted_vendor_release(db):
+    """1.2.14.1：实测 platform + build_type=user → fingerprinted / vendor_release。"""
+    s = db.session()
+    d = _mk_device(
+        s,
+        device_id="dev_and_probed_user",
+        os_kind="android",
+        fw_family_key="feedface01234567",
+        build_config={
+            "brand": "OSCAL",
+            "device": "Pad_70_WiFi",
+            "platform": "rk3562",
+            "build_type": "user",
+            "build_tags": "release-keys",
+            "build_id": "UP1A.231105.003.A1",
+            "source": "getprop",
+        },
+    )
+    s.commit()
+    c = consistency.check_device(s, d)
+    assert c["state"] == "fingerprinted"
+    assert c["config_source"] == "getprop"
+    assert c["verdict"] == "vendor_release"
+    assert c["defconfig_short"] == "Pad_70_WiFi"
+    s.close()
+
+
+def test_android_probed_userdebug_test_keys_eng_build(db):
+    """1.2.14.1：实测 userdebug + test-keys → eng_build。"""
+    s = db.session()
+    d = _mk_device(
+        s,
+        device_id="dev_and_probed_ud",
+        os_kind="android",
+        fw_family_key="aabbccddeeff0011",
+        build_config={
+            "brand": "rockchip",
+            "device": "q312",
+            "platform": "rk3562",
+            "build_type": "userdebug",
+            "build_tags": "test-keys",
+            "build_id": "BP1A.250305.001",
+            "source": "getprop",
+        },
+    )
+    s.commit()
+    c = consistency.check_device(s, d)
+    assert c["state"] == "fingerprinted"
+    assert c["verdict"] == "eng_build"
+    assert c["config_source"] == "getprop"
+    s.close()
+
+
+def test_apply_probe_to_device_marks_build_config_source_getprop():
+    """1.2.14.1：probe 写回 build_config 时补 source=getprop。"""
+    from types import SimpleNamespace
+
+    from app.domain.os_probe import apply_probe_to_device
+
+    device = SimpleNamespace(build_config=None, os_kind=None, os_kind_source=None)
+    apply_probe_to_device(
+        device,
+        {
+            "os_kind": "android",
+            "confidence": 90,
+            "build_config": {
+                "brand": "OSCAL",
+                "device": "Pad_70_WiFi",
+                "platform": "rk3562",
+                "build_type": "user",
+                "build_id": "UP1A.231105.003.A1",
+            },
+        },
+    )
+    bc = json.loads(device.build_config)
+    assert bc["source"] == "getprop"
+    assert bc["platform"] == "rk3562"
+
+
+def test_backfill_does_not_persist_placeholder_build_config(db):
+    """1.2.14.1：backfill 对 Android 占位身份不写 build_config。"""
+    from scripts.backfill_firmware_identity import apply_backfill, plan_backfill
+
+    s = db.session()
+    try:
+        _ensure_pt(s, "安卓平板_Q312")
+        _mk_device(
+            s,
+            device_id="dev_bf_ph",
+            os_kind=None,
+            model_class="安卓平板_Q312",
+            health="L0",
+        )
+        s.commit()
+        plan = plan_backfill(s)
+        row = next(r for r in plan["device_plan"] if r["device_id"] == "dev_bf_ph")
+        assert row.get("build_config") is None
+        apply_backfill(s, plan)
+        s.expire_all()
+        d = s.get(Device, "dev_bf_ph")
+        assert d.build_config is None
+        assert d.os_kind == "android"
+        assert d.fw_family_label and "待探测" in (d.fw_family_label or "")
+    finally:
+        s.close()
 
 
 def test_linux_xos_with_eng_config_fingerprinted(db):
@@ -258,8 +398,11 @@ def test_probe_registered_l3_runs_firmware_probe(db, monkeypatch):
             {
                 "brand": "OSCAL",
                 "device": "Pad_70_WiFi",
+                "platform": "rk3562",
                 "build_type": "user",
                 "build_tags": "release-keys",
+                "build_id": "UQ1A.240105.002",
+                "source": "getprop",
             }
         )
         return {
@@ -347,7 +490,14 @@ def test_device_probe_os_returns_fw_family_label(db, monkeypatch):
         device.fw_family_label = "Android·OSCAL-Pad_70_WiFi"
         device.fw_build_key = "buildkey123"
         device.build_config = json.dumps(
-            {"brand": "OSCAL", "device": "Pad_70_WiFi", "build_type": "user"}
+            {
+                "brand": "OSCAL",
+                "device": "Pad_70_WiFi",
+                "platform": "rk3562",
+                "build_type": "user",
+                "build_id": "UQ1A.240105.002",
+                "source": "getprop",
+            }
         )
         return {
             "os_kind": "android",
@@ -357,7 +507,13 @@ def test_device_probe_os_returns_fw_family_label(db, monkeypatch):
             "fw_family_key": "fkey",
             "confidence": 95,
             "evidence": [],
-            "build_config": {"brand": "OSCAL", "device": "Pad_70_WiFi", "build_type": "user"},
+            "build_config": {
+                "brand": "OSCAL",
+                "device": "Pad_70_WiFi",
+                "platform": "rk3562",
+                "build_type": "user",
+                "build_id": "UQ1A.240105.002",
+            },
         }
 
     monkeypatch.setattr("app.domain.catalog._run_device_os_probe", _fake_os)

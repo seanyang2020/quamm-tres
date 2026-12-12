@@ -2,7 +2,7 @@
 
 数据源按 os_kind 分派：
 - linux_xos：Device.eng_config（/etc/build-info）
-- android：Device.build_config（getprop 解析）
+- android：Device.build_config（getprop 解析；需实测证据）
 - linux：有 eng_config 则同 XOS；否则 not_applicable
 - nuttx / rtthread：not_applicable
 
@@ -12,6 +12,9 @@
 3. Android 包性质 verdict：vendor_release / eng_build / unknown
 4. 机型-实况（弱检测）：model_class vs project_name
 5. 重复登记：同 ADB 地址或同 MAC
+
+Android fingerprinted（1.2.14.1）：``build_type`` 非空且 ``platform`` 或
+``build_id`` 至少一个非空；仅 brand/device 的占位不算已采集。
 
 重复登记在 check_device 中打标；自 0.54.35 起 catalog/leasing 另以
 ``find_adb_duplicate_ids`` 将重复设备置 ``claimable=false`` 并从分配池排除。
@@ -183,13 +186,18 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
     android_bc: dict = {}
 
     if os_kind == "android":
-        config_source = "getprop"
         android_bc = _load_build_config(d)
-        brand = (android_bc.get("brand") or "").strip()
         device_tok = (android_bc.get("device") or "").strip()
-        if brand and device_tok:
+        platform = (android_bc.get("platform") or "").strip()
+        build_id = (android_bc.get("build_id") or "").strip()
+        build_type = (android_bc.get("build_type") or "").strip()
+        # 实测证据：platform 或 build_id 至少一个非空，且 build_type 非空。
+        # 仅有 brand/device 的占位 build_config 不算已采集。
+        has_probe_evidence = bool(build_type) and (bool(platform) or bool(build_id))
+        if has_probe_evidence:
+            config_source = "getprop"
             state = "fingerprinted"
-            short = device_tok
+            short = device_tok or None
             fam_key = (getattr(d, "fw_family_key", None) or "") or ""
             sha8 = fam_key[:8] or None
             git = None
@@ -197,10 +205,16 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
             host = None
             defconfig = None
         else:
+            # 有采集手段但未采集（或仅有占位值）
             state = "unknown"
+            config_source = "none"
+            config_applicable = True
             short = None
             sha8 = None
             defconfig = None
+            git = None
+            built_at = None
+            host = None
     elif os_kind == "linux_xos":
         config_source = "build_info"
         state = _xos_fingerprint_state(d, bi, defconfig)

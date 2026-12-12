@@ -11,8 +11,12 @@ legacy：用 ``/etc/product_name`` 等价字段（``device.project_name``）推�
 
 ``--apply`` 才写库。
 
+1.2.14.1：Android 占位 ``build_config``（仅 brand/device）不再落库；
+``--clean-placeholder-build-config`` 清理现库占位（默认 dry-run，``--apply`` 才写）。
+
   .venv/bin/python scripts/backfill_firmware_identity.py --db quamm_res.db
   .venv/bin/python scripts/backfill_firmware_identity.py --db quamm_res.db --apply
+  .venv/bin/python scripts/backfill_firmware_identity.py --db copy.db --clean-placeholder-build-config
 """
 from __future__ import annotations
 
@@ -48,6 +52,45 @@ _ANDROID_FP_TYPE = re.compile(r":(user|userdebug)(/|$)")
 
 def _s(v) -> str:
     return str(v).strip() if v is not None else ""
+
+
+def _parse_build_config(raw) -> dict | None:
+    """device.build_config（JSON 文本）→ dict；坏数据 None。"""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def is_real_android_build_config(bc: dict | None) -> bool:
+    """真 Android 指纹：platform 或 build_id 至少一个非空（占位 brand/device 不算）。"""
+    if not isinstance(bc, dict):
+        return False
+    platform = _s(bc.get("platform"))
+    build_id = _s(bc.get("build_id"))
+    return bool(platform) or bool(build_id)
+
+
+def is_placeholder_build_config(bc: dict | None) -> bool:
+    """Android 占位：有 brand/device，且 platform/build_type/build_id 全空。
+
+    不误伤 linux build-info 摘要（含 project / gz_filename 等、无 brand）。
+    """
+    if not isinstance(bc, dict):
+        return False
+    # Android 形态才清理
+    if not (_s(bc.get("brand")) or _s(bc.get("device"))):
+        return False
+    if "project" in bc and "brand" not in bc:
+        return False
+    return not (
+        _s(bc.get("platform")) or _s(bc.get("build_type")) or _s(bc.get("build_id"))
+    )
 
 
 def _eng_build_info(d: Device) -> dict:
@@ -295,6 +338,14 @@ def _plan_one(session, d: Device) -> dict | None:
     if label and label != raw_label:
         ident["fw_family_label"] = label
 
+    # 1.2.14.1：占位 build_config（仅 brand/device）不落库；需真指纹 platform/build_id。
+    bc = ident.get("build_config")
+    if not is_real_android_build_config(bc if isinstance(bc, dict) else None):
+        # linux identity 的 build_config 走另一套字段，android 才拦；非 dict 也丢弃。
+        if kind == OS_KIND_ANDROID or (ident.get("os_kind") == OS_KIND_ANDROID):
+            bc = None
+            ident = {**ident, "build_config": None}
+
     changed = (
         d.fw_family_key != ident.get("fw_family_key")
         or d.fw_family_label != ident.get("fw_family_label")
@@ -312,7 +363,7 @@ def _plan_one(session, d: Device) -> dict | None:
         "fw_build_key": ident.get("fw_build_key"),
         "fw_build_id": ident.get("fw_build_id") or d.fw_build_id,
         "fw_built_at": ident.get("fw_built_at") or d.fw_built_at,
-        "build_config": ident.get("build_config"),
+        "build_config": bc,
         # 优先用归一化后 identity 的 project，避免把 qmipcsdk 这类 SDK 包名写回设备。
         "product_name": ident.get("product_name") or ident.get("project") or d.project_name,
         # 未经 probe、由 product_type/model_class 回退得到 family → confidence 封顶 50。
@@ -466,8 +517,15 @@ def apply_backfill(session, plan: dict) -> None:
             if row.get("fw_built_at"):
                 d.fw_built_at = row["fw_built_at"]
             bc = row.get("build_config")
-            if bc is not None:
-                d.build_config = json.dumps(bc, ensure_ascii=False)
+            if isinstance(bc, dict):
+                os_after = row.get("os_kind_after") or d.os_kind or ""
+                # Android：仅真指纹（platform/build_id 非空）才写；占位不落库。
+                # 其它 os_kind：沿用 identity 产出的 build_config（build-info 摘要）。
+                if os_after == OS_KIND_ANDROID:
+                    if is_real_android_build_config(bc):
+                        d.build_config = json.dumps(bc, ensure_ascii=False)
+                else:
+                    d.build_config = json.dumps(bc, ensure_ascii=False)
             if row.get("product_name") and not d.product_name:
                 d.product_name = row["product_name"]
         # 播种在 family 写完后执行（可覆盖 fw_build_id；不改 os_kind_source）
@@ -520,10 +578,62 @@ def run_backfill(session, *, apply: bool = False) -> dict:
     return plan
 
 
+def plan_clean_placeholder_build_config(session) -> dict:
+    """找出 build_config 中 platform/build_type/build_id 全空的记录。"""
+    rows: list[dict] = []
+    for d in session.query(Device).all():
+        bc = _parse_build_config(getattr(d, "build_config", None))
+        if bc is None:
+            continue
+        if not is_placeholder_build_config(bc):
+            continue
+        rows.append(
+            {
+                "device_id": d.device_id,
+                "display_name": d.display_name,
+                "os_kind": d.os_kind,
+                "fw_family_label": d.fw_family_label,
+                "brand": bc.get("brand"),
+                "device": bc.get("device"),
+            }
+        )
+    return {"would_clean": len(rows), "devices": rows}
+
+
+def apply_clean_placeholder_build_config(session, plan: dict) -> int:
+    n = 0
+    for row in plan.get("devices") or []:
+        d = session.get(Device, row["device_id"])
+        if d is None:
+            continue
+        d.build_config = None
+        n += 1
+    session.commit()
+    return n
+
+
+def print_clean_stats(plan: dict, *, apply: bool) -> None:
+    mode = "APPLY" if apply else "DRY-RUN"
+    n = plan.get("would_clean") or 0
+    print(f"[{mode}] 将清理 {n} 台占位 build_config（platform/build_type/build_id 全空）")
+    for row in plan.get("devices") or []:
+        print(
+            f"  {row['device_id']}  {row.get('display_name') or ''}  "
+            f"os_kind={row.get('os_kind')}  "
+            f"brand={row.get('brand')}  device={row.get('device')}  "
+            f"family={row.get('fw_family_label') or ''}"
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", required=True, help="SQLite 数据库路径")
     ap.add_argument("--apply", action="store_true", help="真正写库（缺省 dry-run）")
+    ap.add_argument(
+        "--clean-placeholder-build-config",
+        action="store_true",
+        help="清理占位 build_config（platform/build_type/build_id 全空→None；默认 dry-run）",
+    )
     args = ap.parse_args()
 
     url = args.db if args.db.startswith("sqlite:///") else f"sqlite:///{args.db}"
@@ -535,6 +645,16 @@ def main() -> int:
 
         migrate(session)
         session.commit()
+        if args.clean_placeholder_build_config:
+            plan = plan_clean_placeholder_build_config(session)
+            print_clean_stats(plan, apply=args.apply)
+            if args.apply:
+                n = apply_clean_placeholder_build_config(session, plan)
+                print(f"已清理 {n} 台。")
+            else:
+                print("dry-run：未写库；加 --apply 才落库")
+            return 0
+
         plan = run_backfill(session, apply=args.apply)
         print_stats(plan, apply=args.apply)
         if not args.apply:
