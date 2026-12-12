@@ -9,6 +9,8 @@ from app.domain.firmware_family import (
     format_firmware_display,
     identity_from_android_props,
     identity_from_linux_config,
+    normalize_family_label,
+    normalize_family_token,
 )
 from app.domain.os_probe import (
     detect_os,
@@ -330,6 +332,119 @@ def test_android_identity_keys_stable():
     assert a["fw_family_key"] != b["fw_family_key"]
     assert a["fw_family_label"] == "Android·rockchip-q312"
     assert b["fw_family_label"] == "Android·OSCAL-Pad_70_WiFi"
+
+
+# ---------------------------------------------------------------------------
+# 1.2.12：family 标签归一化（已知同族异写收敛，未知 token 不猜）
+# ---------------------------------------------------------------------------
+
+
+def _plan_for(db, *, device_id: str, **fields):
+    """用瞬时 Device 跑回填计划（不入库，避免 FK/机型字典干扰）。"""
+    from app.models import Device
+    from scripts.backfill_firmware_identity import _plan_one
+
+    s = db.session()
+    try:
+        d = Device(device_id=device_id, display_name=device_id, owner="test", **fields)
+        return _plan_one(s, d)
+    finally:
+        s.close()
+
+
+def test_liteipc_and_liteIPC_same_family():
+    assert normalize_family_token("liteipc") == normalize_family_token("liteIPC") == "liteIPC"
+    assert (
+        normalize_family_label("XOS·liteipc")
+        == normalize_family_label("XOS·liteIPC")
+        == "XOS·liteIPC"
+    )
+    # nor4m 是不同 defconfig，仍是独立 family（只收敛大小写）
+    assert normalize_family_label("XOS·liteipc-nor4m") == "XOS·liteIPC-nor4m"
+
+
+def test_esl2_hk_alias_same_family():
+    assert (
+        normalize_family_label("XOS·esl2_hk")
+        == normalize_family_label("XOS·esl2-hk")
+        == "XOS·esl2_hk"
+    )
+    assert normalize_family_label("XOS·esl2") == "XOS·esl2"
+    assert (
+        normalize_family_label("XOS·esl2_skw")
+        == normalize_family_label("XOS·esl2-skw")
+        == "XOS·esl2_skw"
+    )
+    # study_lv 的 debug 后缀是子标签，不另立 family
+    assert normalize_family_label("XOS·study_lv-debug") == "XOS·study_lv"
+    assert normalize_family_label("XOS·study_lv-study_baowei_debug") == "XOS·study_lv"
+    # framex_106D 大小写/分隔符收敛
+    assert normalize_family_label("XOS·framex-106d") == "XOS·framex_106D"
+
+
+def test_qmipcsdk_falls_back_to_model_class(db):
+    """qmipcsdk 是 SDK 包名，不是品类维度 → 回退 model_class。"""
+    sdk = _plan_for(db, device_id="d-sdk", project_name="qmipcsdk", model_class="study_lv")
+    # 正确拼写也验证一次（避免测试掩盖 qmipcsdk 真值）
+    assert _plan_for(
+        db, device_id="d-sdk2", project_name="qmipcsdk", model_class="qm10xh_full"
+    )["fw_family_label"] == "XOS·qm10xh_full"
+    assert sdk["fw_family_label"] == "XOS·study_lv"
+    assert sdk["product_name"] != "qmipcsdk"
+
+
+def test_android_legacy_label_no_android_prefix_and_pending_probe(db):
+    legacy = _plan_for(db, device_id="d-and", model_class="安卓平板_Q312")
+    label = legacy["fw_family_label"]
+    assert label == "Android·安卓平板_Q312(待探测)"
+    assert "android-" not in label
+    assert label.endswith("(待探测)")
+    assert legacy["family_from_fallback"] is True
+    # 已经 probe 出 product.device / brand → 不加 (待探测)，保留 brand-device 标签
+    probed = _plan_for(
+        db,
+        device_id="d-and2",
+        model_class="安卓平板_Q312",
+        product_brand="rockchip",
+        product_device="q312",
+    )
+    assert probed["fw_family_label"] == "Android·rockchip-q312"
+    assert probed["family_from_fallback"] is False
+
+
+def test_android_fallback_confidence_capped_at_50(db):
+    """未经 probe 的回退族，probe_confidence 不得高于 50。"""
+    from app.models import Device, ProductType
+    from app.utils import utcnow
+    from scripts.backfill_firmware_identity import apply_backfill, plan_backfill
+
+    s = db.session()
+    try:
+        s.add(
+            ProductType(
+                type_code="安卓平板_Q312",
+                display_name="安卓平板_Q312",
+                created_at=utcnow(),
+            )
+        )
+        s.add(
+            Device(
+                device_id="d-cap",
+                display_name="d-cap",
+                owner="test",
+                model_class="安卓平板_Q312",
+                probe_confidence=95,
+                created_at=utcnow(),
+            )
+        )
+        s.commit()
+        apply_backfill(s, plan_backfill(s))
+        s.expire_all()
+        got = s.get(Device, "d-cap")
+        assert got.probe_confidence == 50
+        assert got.fw_family_label == "Android·安卓平板_Q312(待探测)"
+    finally:
+        s.close()
 
 
 def test_detect_os_xos_via_db_prefix_not_dot_db():

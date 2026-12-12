@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.12 — 201 实库跑通后的 family 标签归一化
+
+- **归一化层** `firmware_family.normalize_family_token` / `normalize_family_label` + 带注释的 `FAMILY_ALIAS`：大小写折叠、`_`→`-`、去空格，只收敛已知同族异写，未知 token 不猜。
+  - `liteipc` / `liteIPC` → `liteIPC`；nor4m 仍作独立 family（只收敛大小写）。
+  - `esl2-hk` / `esl2_hk` → `esl2_hk`；`esl2-skw` / `esl2_skw` → `esl2_skw`；`esl2` 保持。
+  - `study_lv` 的 `-debug` / `-study_baowei_debug` 是子标签（保留在 defconfig/build_config），统一收敛为 `XOS·study_lv`，不另立 family。
+  - `framex-106d` / `framex_106D` → `framex_106D`。
+- **SDK 包名维度**：`SDK_PACKAGE_PROJECTS={"qmipcsdk"}`，回填时忽略该 `project_name`，回退 `model_class`（qmipcsdk 原 3 台归入 qm10xh_full / study_lv / 北觅 IPC）。
+- **Android 标签**：`Android·<product_device 或 model_class>`，不再拼 `android-` 前缀；来自 model_class 回退（未经 probe）的加 `(待探测)` 后缀，`probe_confidence` 封顶 50。已 probe 的仍为 `Android·<brand>-<device>`。
+- **回填可观测性**：dry-run 末尾逐台打印被跳过的设备 `device_id / display_name / 原因`（实测 201 库 11 台）。
+- 201 现网库副本（97 台）dry-run：family 由 22 类收敛为 18 类，`esl2*` 3 类、`study_lv*` 1 类，无 `liteipc` 小写项、无 `Android·android-`。
+- 仅改标签与回填口径，不改 os_kind 探测逻辑、不改 family key（identity key 原样）。
+
+### 测试
+`tests/test_fw_identity.py` 新增 5 例（liteipc/liteIPC 同族、esl2_hk 别名、qmipcsdk 回退、Android legacy 标签、confidence 封顶）。
+
 ## 1.2.11 — 固件品类分区（按 build-info 身份）
 
 - **数据模型**：`product_type` 增 `fw_family_key` / `fw_family_label` / `build_config`；`device` 增 `os_sdk` / `product_*` / `board_*` / `build_config` / `fw_family_*` / `fw_build_key`；老库 `migrate()` 自动补列。

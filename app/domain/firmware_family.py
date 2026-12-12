@@ -91,6 +91,80 @@ def android_build_key(
     return _sha1_parts(family_key, _s(build_id), _s(incremental), _s(date_utc))
 
 
+# ---------------------------------------------------------------------------
+# 1.2.12 family 标签归一化
+#
+# 仅收敛「同族异写」：大小写折叠、`_`→`-`、去空格；命中下面别名表才改规范写法，
+# 未知 token 只做机械归一，不猜族。别名表的 key 必须是归一后的形态（小写/连字符）。
+# ---------------------------------------------------------------------------
+
+FAMILY_ALIAS: dict[str, str] = {
+    # liteIPC：project 写法 liteipc / liteIPC 是同一族；
+    # nor4m 是不同 defconfig，仍是独立 family（仅把大小写收敛为 liteIPC）。
+    "liteipc": "liteIPC",
+    "liteipc-nor4m": "liteIPC-nor4m",
+    # esl2 三个变体：esl2 自身保持；hk/skw 的 project 与 defconfig 写法收敛到下划线规范名。
+    "esl2-hk": "esl2_hk",
+    "esl2-skw": "esl2_skw",
+    # study_lv：debug / 宝位 debug 只是子标签（保留在 build_config.family_sub_label），
+    # 不另立 family，统一收敛到 study_lv。
+    "study-lv": "study_lv",
+    "study-lv-debug": "study_lv",
+    "study-lv-study-baowei-debug": "study_lv",
+    # framex_106D：defconfig 大小写与分隔符写法收敛。
+    "framex-106d": "framex_106D",
+}
+
+# qmipcsdk 是 SDK 包名而非品类维度：回填时忽略 project_name，回退 model_class。
+SDK_PACKAGE_PROJECTS: frozenset[str] = frozenset({"qmipcsdk"})
+
+_BOARD_SUFFIX_RE = re.compile(r"^(.*?)-(v\d+)$", re.I)
+
+
+def _family_token_key(token: str) -> str:
+    """机械归一：去空格 → 小写 → `_`→`-`（用于别名表查询）。"""
+    return _s(token).strip().lower().replace("_", "-").replace(" ", "")
+
+
+def is_sdk_package(name: str | None) -> bool:
+    """是否 SDK 包名（不可作为 family 的 project 维度）。"""
+    return _family_token_key(name or "") in SDK_PACKAGE_PROJECTS
+
+
+def normalize_family_token(token: str) -> str:
+    """归一化单个 family token；命中别名表取规范写法，否则只做机械归一。
+
+    别名值（如 ``esl2_hk`` / ``liteIPC``）按表原样返回，不二次归一，保证幂等。
+    """
+    key = _family_token_key(token)
+    return FAMILY_ALIAS.get(key, key)
+
+
+def normalize_family_label(label: str) -> str:
+    """归一化完整 family 标签的品类部分（``XOS·`` / ``Linux·`` 前缀保留）。
+
+    整体作为一个 token 查别名表（这样 ``esl2-hk`` 这类跨段别名才能命中）；
+    末尾 ``-V03`` 板号后缀不参与 family 归一，单独保留。
+    未命中别名表的 token 保持原样——只收敛「已知同族异写」，不改写
+    ``QMA1开发板`` / ``北觅 IPC`` 这类专名。``normalize_family_token`` 本身仍
+    按定义做机械归一，供需要逐 token 处理的调用方使用。
+    """
+    raw = _s(label)
+    if "·" not in raw:
+        key = _family_token_key(raw)
+        return FAMILY_ALIAS.get(key, raw)
+    prefix, rest = raw.split("·", 1)
+    board = ""
+    m = _BOARD_SUFFIX_RE.match(rest)
+    if m:
+        rest, board = m.group(1), m.group(2)
+    key = _family_token_key(rest)
+    canonical = FAMILY_ALIAS.get(key, rest)
+    if board:
+        canonical = f"{canonical}-{board}"
+    return f"{prefix}·{canonical}"
+
+
 def linux_family_label(
     *,
     project: str | None,
@@ -123,10 +197,21 @@ def linux_family_label(
     return "XOS·" + "-".join(bits)
 
 
-def android_family_label(*, brand: str | None, product_device: str | None) -> str:
-    """Android·OSCAL-Pad_70_WiFi / Android·Redmi-flame。"""
+def android_family_label(
+    *,
+    brand: str | None,
+    product_device: str | None,
+    from_fallback: bool = False,
+) -> str:
+    """Android·OSCAL-Pad_70_WiFi / Android·Redmi-flame。
+
+    ``from_fallback``：family 来自 product_type / model_class 回退（未经 probe），
+    此时只有 device 可用，标签为 ``Android·<device>(待探测)``，不再拼 ``android-`` 前缀。
+    """
     b = _s(brand) or "unknown"
     d = _s(product_device) or "unknown"
+    if from_fallback:
+        return f"Android·{d}(待探测)"
     return f"Android·{b}-{d}"
 
 
@@ -226,7 +311,9 @@ def identity_from_linux_config(
     }
 
 
-def identity_from_android_props(props: Mapping[str, Any]) -> dict:
+def identity_from_android_props(
+    props: Mapping[str, Any], *, from_fallback: bool = False
+) -> dict:
     brand = _s(props.get("brand") or props.get("ro.product.brand"))
     device = _s(props.get("device") or props.get("ro.product.device"))
     if not device:
@@ -263,9 +350,14 @@ def identity_from_android_props(props: Mapping[str, Any]) -> dict:
         incremental=incremental or None,
         date_utc=date_utc or None,
     )
-    label = android_family_label(brand=brand or None, product_device=device or None)
+    label = android_family_label(
+        brand=brand or None,
+        product_device=device or None,
+        from_fallback=from_fallback,
+    )
     return {
         "os_kind": "android",
+        "family_from_fallback": bool(from_fallback),
         "fw_family_key": fam,
         "fw_family_label": label,
         "fw_build_key": build,
