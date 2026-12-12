@@ -337,14 +337,23 @@ function osKindLabel(kind) {
   return '待识别'
 }
 
+function firmwareCellHasVersion(row) {
+  return !!(row && (row.os_version || row.firmware_version || row.android_version || '').toString().trim())
+}
+
 function firmwareCellText(row) {
   if (row && row.firmware_display) return row.firmware_display
   const fam = (row && row.fw_family_label) || ''
   const kind = (row && row.os_kind) || ''
   const label = fam || osKindLabel(kind)
-  if ((!kind || kind === 'unknown') && !fam) return `[${label}]`
   const ver = (row.os_version || row.firmware_version || row.android_version || '').trim()
-  return ver ? `[${label}] ${ver}` : `[${label}]`
+  if ((!kind || kind === 'unknown') && !fam && !ver) return `[${label}] 未采集`
+  return ver ? `[${label}] ${ver}` : `[${label}] 未采集`
+}
+
+function firmwareCellGrey(row) {
+  const kind = (row && row.os_kind) || ''
+  return (!kind || kind === 'unknown') || !firmwareCellHasVersion(row)
 }
 
 /** 同 os_version（去时间戳前缀）跨 family → 黄标 */
@@ -7467,8 +7476,8 @@ const legendRole = [
                   <el-tag
                     size="small"
                     :type="osKindTagType(row.os_kind)"
-                    :effect="(!row.os_kind || row.os_kind === 'unknown') ? 'plain' : 'light'"
-                    :style="(!row.os_kind || row.os_kind === 'unknown') ? 'color:#909399;border-color:#dcdfe6' : ''"
+                    :effect="firmwareCellGrey(row) ? 'plain' : 'light'"
+                    :style="firmwareCellGrey(row) ? 'color:#909399;border-color:#dcdfe6' : ''"
                   >{{ firmwareCellText(row) }}</el-tag>
                 </el-tooltip>
                 <el-tooltip

@@ -294,6 +294,8 @@ def test_format_never_bare_version():
     assert format_firmware_display("XOS·framex", "V1.0") == "[XOS·framex] V1.0"
     assert format_firmware_display(None, "V1.0", os_kind="linux_xos") == "[XOS·unknown] V1.0"
     assert not format_firmware_display("XOS·a", None).startswith("V")
+    assert format_firmware_display("XOS·a", None) == "[XOS·a] 未采集"
+    assert format_firmware_display("XOS·framex", "") == "[XOS·framex] 未采集"
 
 
 def test_read_build_info_and_resolve():

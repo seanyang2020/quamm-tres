@@ -221,7 +221,7 @@ def format_firmware_display(
     *,
     os_kind: str | None = None,
 ) -> str:
-    """展示铁律：``[label] 版本``；无版本则只 ``[label]``。永不返回裸版本。"""
+    """展示铁律：``[label] 版本``；无版本则 ``[label] 未采集``（勿用 —）。永不返回裸版本。"""
     label = _s(family_label)
     if not label:
         kind = _s(os_kind) or "unknown"
@@ -238,7 +238,7 @@ def format_firmware_display(
         else:
             label = "待识别"
     ver = _s(version)
-    return f"[{label}] {ver}" if ver else f"[{label}]"
+    return f"[{label}] {ver}" if ver else f"[{label}] 未采集"
 
 
 def identity_from_linux_config(
@@ -418,8 +418,8 @@ def group_families(devices: Iterable[Any]) -> list[dict]:
             }
             buckets[key] = b
         b["device_count"] += 1
-        if ver:
-            b["version_histogram"][ver] += 1
+        # 按版本字符串原样分组；空版本记「未采集」，不做跨命名合并
+        b["version_histogram"][ver if ver else "未采集"] += 1
         if verdict:
             b["verdict_counts"][str(verdict)] += 1
         if last is not None:

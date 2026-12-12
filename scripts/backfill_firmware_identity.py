@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""回填设备固件品类身份（fw_family_*）（默认 dry-run）。
+"""回填设备固件品类身份（fw_family_*）+ 播种 os_version（默认 dry-run）。
 
 优先：TRES 已有 ``eng_config`` / consistency config 指纹（fingerprinted → sha8+defconfig_short）；
 legacy：用 ``/etc/product_name`` 等价字段（``device.project_name``）推断。
 不覆盖 ``os_kind_source in (probe, manual)`` 的 os_kind；但可补空的 family 字段。
+
+1.2.13：当 ``os_version`` 为空时，按 ``firmware_version`` → Android ``build_fingerprint``
+顺序播种展示版本；非 Android 指纹只写 ``fw_build_id``；两者皆空计「无版本证据」。
+``os_kind_source`` 不动；播种写 ``probe_evidence`` seed 记录且 ``probe_confidence=60``。
+
 ``--apply`` 才写库。
 
   .venv/bin/python scripts/backfill_firmware_identity.py --db quamm_res.db
@@ -13,8 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -33,8 +39,11 @@ from app.domain.os_probe import (  # noqa: E402
     OS_KIND_LINUX_XOS,
     OS_KIND_UNKNOWN,
     PRODUCT_TYPE_OS_KIND,
+    normalize_version,
 )
 from app.models import Device, ProductType  # noqa: E402
+
+_ANDROID_FP_TYPE = re.compile(r":(user|userdebug)(/|$)")
 
 
 def _s(v) -> str:
@@ -76,6 +85,119 @@ def _skip_reason(d: Device) -> str:
     if mc and mc not in PRODUCT_TYPE_OS_KIND:
         return f"os_kind=unknown，机型 {mc} 无 os_kind 映射且无 build-info/指纹配置"
     return "os_kind=unknown，且无 build-info / 指纹配置可推断 family"
+
+
+def looks_like_android_fingerprint(fp: str) -> bool:
+    """含 ``:user`` / ``:userdebug`` 形态的 Android build fingerprint。"""
+    return bool(_ANDROID_FP_TYPE.search(_s(fp)))
+
+
+def parse_android_fingerprint(fp: str) -> dict | None:
+    """解析 ``brand/product/device:release/id/incremental:type/tags``。
+
+    返回 ``{release, incremental, build_id, device}``；解析失败返回 None。
+    """
+    text = _s(fp)
+    if not text or not looks_like_android_fingerprint(text):
+        return None
+    parts = text.split("/")
+    if len(parts) < 5:
+        return None
+    # parts[2] = device:release
+    if ":" not in parts[2]:
+        return None
+    device, release = parts[2].split(":", 1)
+    build_id = parts[3]
+    # parts[4] = incremental:type（type 可能再带后续段）
+    inc_part = parts[4]
+    incremental = inc_part.split(":", 1)[0] if inc_part else ""
+    release = release.strip()
+    incremental = incremental.strip()
+    if not release:
+        return None
+    return {
+        "device": device.strip(),
+        "release": release,
+        "build_id": build_id.strip(),
+        "incremental": incremental or None,
+    }
+
+
+def _version_pattern_for(session, d: Device) -> str | None:
+    mc = _s(d.model_class)
+    if not mc:
+        return None
+    pt = session.get(ProductType, mc)
+    if pt is None:
+        return None
+    return _s(pt.version_pattern) or None
+
+
+def _append_seed_evidence(existing: str | None, *, source: str, snippet: str) -> str:
+    ev: list = []
+    if existing:
+        try:
+            parsed = json.loads(existing)
+            if isinstance(parsed, list):
+                ev = parsed
+        except (ValueError, TypeError):
+            ev = []
+    ev.append({"rule": "seed", "source": source, "snippet": _s(snippet)[:200]})
+    return json.dumps(ev, ensure_ascii=False)
+
+
+def _plan_seed_version(session, d: Device) -> dict:
+    """os_version 为空时从 legacy 字段播种；已有 os_version 则 no-op。"""
+    out: dict = {
+        "device_id": d.device_id,
+        "seed_os_version": None,
+        "seed_firmware_version": None,
+        "seed_fw_build_id": None,
+        "seed_source": None,
+        "seed_snippet": None,
+        "changed": False,
+        "no_version_evidence": False,
+        "had_os_version": bool(_s(d.os_version)),
+    }
+    if out["had_os_version"]:
+        return out
+
+    fwv = _s(d.firmware_version)
+    fp = _s(d.build_fingerprint)
+    pattern = _version_pattern_for(session, d)
+
+    if fwv:
+        out["seed_os_version"] = fwv
+        out["seed_source"] = "firmware_version"
+        out["seed_snippet"] = fwv
+        norm = normalize_version(fwv, pattern)
+        if norm and norm != fwv:
+            # 匹配到 pattern → 写归一化；匹配不上 / 与原串相同 → 保留原串不动
+            out["seed_firmware_version"] = norm
+        elif norm is None:
+            # 匹配不上：明确保留原串（不改 firmware_version）
+            out["seed_firmware_version"] = None
+        out["changed"] = True
+        return out
+
+    if fp:
+        parsed = parse_android_fingerprint(fp)
+        if parsed:
+            out["seed_os_version"] = parsed["release"]
+            out["seed_fw_build_id"] = parsed.get("incremental") or fp
+            out["seed_source"] = "build_fingerprint"
+            out["seed_snippet"] = fp
+            out["changed"] = True
+            return out
+        # 非 Android 指纹：只写 fw_build_id，不猜 os_version
+        out["seed_fw_build_id"] = fp
+        out["seed_source"] = "build_fingerprint"
+        out["seed_snippet"] = fp
+        out["changed"] = True
+        return out
+
+    out["no_version_evidence"] = True
+    return out
 
 
 def _plan_one(session, d: Device) -> dict | None:
@@ -203,7 +325,16 @@ def _plan_one(session, d: Device) -> dict | None:
 def plan_backfill(session) -> dict:
     rows: list[dict] = []
     skipped_detail: list[dict] = []
-    for d in session.query(Device).all():
+    seed_plans: list[dict] = []
+    osv_before = 0
+    devices = session.query(Device).all()
+
+    for d in devices:
+        if _s(d.os_version):
+            osv_before += 1
+        seed = _plan_seed_version(session, d)
+        seed_plans.append(seed)
+
         plan = _plan_one(session, d)
         if plan is None:
             skipped_detail.append(
@@ -213,51 +344,137 @@ def plan_backfill(session) -> dict:
                     "reason": _skip_reason(d),
                 }
             )
+            # family 跳过仍可播种
+            if seed["changed"]:
+                rows.append(
+                    {
+                        "device_id": d.device_id,
+                        "model_class": d.model_class,
+                        "protect_os": True,
+                        "os_kind_before": d.os_kind,
+                        "os_kind_after": d.os_kind,
+                        "fw_family_key": d.fw_family_key,
+                        "fw_family_label": d.fw_family_label,
+                        "fw_build_key": d.fw_build_key,
+                        "fw_build_id": d.fw_build_id,
+                        "fw_built_at": d.fw_built_at,
+                        "build_config": None,
+                        "product_name": d.product_name,
+                        "family_from_fallback": False,
+                        "changed": True,
+                        "identity": None,
+                        "seed": seed,
+                        "family_skipped": True,
+                    }
+                )
             continue
+        plan["seed"] = seed
+        plan["family_skipped"] = False
+        if seed["changed"]:
+            plan["changed"] = True
         rows.append(plan)
 
     family_counts: Counter = Counter()
     for r in rows:
+        if r.get("family_skipped"):
+            continue
         family_counts[r["fw_family_label"] or r["fw_family_key"]] += 1
+
+    seeded_osv = sum(1 for s in seed_plans if s.get("seed_os_version"))
+    no_fields = sum(1 for s in seed_plans if s.get("no_version_evidence"))
+    seed_fw_only = sum(
+        1
+        for s in seed_plans
+        if s.get("changed") and not s.get("seed_os_version") and s.get("seed_fw_build_id")
+    )
+    osv_after = osv_before + seeded_osv
+    # 验收口径：无版本证据 = total - os_version 非空（含「仅非 Android 指纹」仍空 os_version）
+    no_evidence = len(devices) - osv_after
+
+    # 每族版本样例（播种后的展示值；缺省用已有 os_version）
+    family_version_samples: dict[str, list[str]] = defaultdict(list)
+    by_id = {d.device_id: d for d in devices}
+    for r in rows:
+        if r.get("family_skipped"):
+            continue
+        label = r.get("fw_family_label") or r.get("fw_family_key") or "（空）"
+        d = by_id.get(r["device_id"])
+        seed = r.get("seed") or {}
+        ver = _s(seed.get("seed_os_version")) or (_s(d.os_version) if d else "")
+        if ver and ver not in family_version_samples[label]:
+            if len(family_version_samples[label]) < 2:
+                family_version_samples[label].append(ver)
 
     return {
         "device_plan": rows,
+        "seed_plans": seed_plans,
         "skipped": len(skipped_detail),
         "skipped_detail": skipped_detail,
         "would_write": sum(1 for r in rows if r["changed"]),
         "family_counts": dict(family_counts),
         "protected_probe_manual": sum(1 for r in rows if r["protect_os"]),
+        "os_version_before": osv_before,
+        "os_version_after": osv_after,
+        "seeded_os_version": seeded_osv,
+        "seed_fw_build_id_only": seed_fw_only,
+        "no_version_evidence": no_evidence,
+        "no_version_fields": no_fields,
+        "family_version_samples": dict(family_version_samples),
+        "device_total": len(devices),
     }
+
+
+def _apply_seed(d: Device, seed: dict) -> None:
+    if not seed or not seed.get("changed"):
+        return
+    if seed.get("seed_os_version"):
+        d.os_version = seed["seed_os_version"]
+    if seed.get("seed_firmware_version"):
+        d.firmware_version = seed["seed_firmware_version"]
+    if seed.get("seed_fw_build_id"):
+        d.fw_build_id = seed["seed_fw_build_id"]
+    # os_kind_source 不动；confidence 取 60；追加 seed evidence
+    d.probe_confidence = 60
+    d.probe_evidence = _append_seed_evidence(
+        d.probe_evidence,
+        source=seed.get("seed_source") or "unknown",
+        snippet=seed.get("seed_snippet") or "",
+    )
 
 
 def apply_backfill(session, plan: dict) -> None:
     for row in plan["device_plan"]:
-        if not row["changed"]:
-            continue
         d = session.get(Device, row["device_id"])
         if d is None:
             continue
-        if not row["protect_os"]:
-            d.os_kind = row["os_kind_after"]
-            if (d.os_kind_source or "") not in ("probe", "manual"):
-                d.os_kind_source = "product_type"
-                if not d.probe_confidence:
-                    d.probe_confidence = 50
-            if row.get("family_from_fallback"):
-                # 未经 probe 的回退族不得伪装成高置信探测结果。
-                d.probe_confidence = min(d.probe_confidence or 50, 50)
-        d.fw_family_key = row["fw_family_key"]
-        d.fw_family_label = row["fw_family_label"]
-        d.fw_build_key = row["fw_build_key"]
-        if row.get("fw_build_id"):
-            d.fw_build_id = row["fw_build_id"]
-        if row.get("fw_built_at"):
-            d.fw_built_at = row["fw_built_at"]
-        bc = row.get("build_config")
-        if bc is not None:
-            d.build_config = json.dumps(bc, ensure_ascii=False)
-        if row.get("product_name") and not d.product_name:
-            d.product_name = row["product_name"]
+        seed = row.get("seed") or {}
+        if row.get("changed") and not row.get("family_skipped"):
+            if not row["protect_os"]:
+                d.os_kind = row["os_kind_after"]
+                if (d.os_kind_source or "") not in ("probe", "manual"):
+                    d.os_kind_source = "product_type"
+                    if not d.probe_confidence:
+                        d.probe_confidence = 50
+                if row.get("family_from_fallback"):
+                    # 未经 probe 的回退族不得伪装成高置信探测结果。
+                    d.probe_confidence = min(d.probe_confidence or 50, 50)
+            d.fw_family_key = row["fw_family_key"]
+            d.fw_family_label = row["fw_family_label"]
+            d.fw_build_key = row["fw_build_key"]
+            if row.get("fw_build_id"):
+                d.fw_build_id = row["fw_build_id"]
+            if row.get("fw_built_at"):
+                d.fw_built_at = row["fw_built_at"]
+            bc = row.get("build_config")
+            if bc is not None:
+                d.build_config = json.dumps(bc, ensure_ascii=False)
+            if row.get("product_name") and not d.product_name:
+                d.product_name = row["product_name"]
+        # 播种在 family 写完后执行（可覆盖 fw_build_id；不改 os_kind_source）
+        _apply_seed(d, seed)
+        # 仅 seed、family 未变的行也要落库
+        if not row.get("changed") and not seed.get("changed"):
+            continue
     session.commit()
 
 
@@ -265,9 +482,20 @@ def print_stats(plan: dict, *, apply: bool) -> None:
     mode = "APPLY" if apply else "DRY-RUN"
     print(f"[{mode}] device 可写 {plan['would_write']} 台 "
           f"(跳过无法推断={plan['skipped']}，保护 probe/manual={plan['protected_probe_manual']})")
+    print(
+        f"[{mode}] os_version 播种前非空 {plan['os_version_before']} "
+        f"| 播种后非空 {plan['os_version_after']} "
+        f"| 本轮播种 {plan['seeded_os_version']} "
+        f"| 仅写 fw_build_id {plan['seed_fw_build_id_only']} "
+        f"| 无版本证据 {plan['no_version_evidence']} "
+        f"(= total {plan['device_total']} − 非空；其中两字段皆空 {plan.get('no_version_fields', '?')})"
+    )
     print(f"[{mode}] family 台数表：")
+    samples = plan.get("family_version_samples") or {}
     for label, n in sorted(plan["family_counts"].items(), key=lambda x: (-x[1], x[0])):
-        print(f"  {n:3d}  {label}")
+        vers = samples.get(label) or []
+        sample_txt = ("  样例: " + " / ".join(vers)) if vers else "  样例: （无）"
+        print(f"  {n:3d}  {label}{sample_txt}")
     skipped_detail = plan.get("skipped_detail") or []
     if skipped_detail:
         print(f"[{mode}] 跳过设备明细（共 {len(skipped_detail)} 台）：")
@@ -282,9 +510,13 @@ def run_backfill(session, *, apply: bool = False) -> dict:
     if apply:
         apply_backfill(session, plan)
         after = Counter()
+        osv_n = 0
         for d in session.query(Device).all():
             after[d.fw_family_label or d.fw_family_key or "（空）"] += 1
+            if _s(d.os_version):
+                osv_n += 1
         plan["family_counts_after"] = dict(after)
+        plan["os_version_after_applied"] = osv_n
     return plan
 
 
@@ -309,6 +541,7 @@ def main() -> int:
             print("dry-run：未写库；加 --apply 才落库")
         else:
             print("已写库。写后 family：", plan.get("family_counts_after"))
+            print("写后 os_version 非空：", plan.get("os_version_after_applied"))
         return 0
     finally:
         session.close()

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.13 — 回填时把已有版本证据播种到 os_version
+
+- **问题**：legacy 库 `firmware_version` / `build_fingerprint` 有值，但 `os_version` 只在真实 probe 时写入 → UI 固件列变成 `[family] —`，看不出版本。
+- **回填播种** `scripts/backfill_firmware_identity.py`（`os_version` 为空时）：
+  1. `firmware_version` 非空 → 直接作 `os_version`；能匹配该机型 `version_pattern`（缺省默认模式）则同时写归一化 `firmware_version`，匹配不上保留原串。
+  2. 仍空且 `build_fingerprint` 为 Android（`:user`/`:userdebug`）→ 解析 `release`→`os_version`、`incremental`→`fw_build_id`。
+  3. 非 Android 指纹 → 只写 `fw_build_id`，不猜 `os_version`。
+  4. 两者皆空 → 保持空；dry-run 统计「无版本证据 = total − os_version 非空」。
+  - 追加 `probe_evidence` `{rule:"seed", source, snippet}`，`probe_confidence=60`，**不改** `os_kind_source`。
+- **展示**：`format_firmware_display` / 固件列版本为空时显示 `[family] 未采集`（灰色），有值时 `[family] V1.00.01.125`；同 family 直方图按版本字符串原样分组（含「未采集」桶），不做跨命名合并。
+- 201 现网副本（97 台）dry-run：`os_version` 播种后非空 **53**（≥51），无版本证据 **44**。
+
+### 测试
+`tests/test_backfill_os_kind.py` 新增 4 例（firmware_version 播种 / Android fingerprint / 无证据计数 / 非 Android 指纹只写 fw_build_id）；`format_firmware_display` 未采集断言。
+
 ## 1.2.12 — 201 实库跑通后的 family 标签归一化
 
 - **归一化层** `firmware_family.normalize_family_token` / `normalize_family_label` + 带注释的 `FAMILY_ALIAS`：大小写折叠、`_`→`-`、去空格，只收敛已知同族异写，未知 token 不猜。

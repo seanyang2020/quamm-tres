@@ -186,3 +186,142 @@ def test_firmware_identity_backfill_dry_run_apply_and_manual(db):
         assert plan2.get("family_counts_after")
     finally:
         s.close()
+
+
+def test_seed_os_version_from_firmware_version(db):
+    """1.2.13：firmware_version 有值 → 播种 os_version + probe_evidence seed。"""
+    import json
+
+    from scripts.backfill_firmware_identity import run_backfill as run_fw
+
+    s = db.session()
+    try:
+        _ensure_pt(s, "framex")
+        eng = json.dumps(
+            {
+                "build_info": {
+                    "project": "framex",
+                    "platform": "qm10xd",
+                    "gz_filename": "project_framex_defconfig",
+                    "config_sha256": "49dd3bc055cbea188cbecd06cff9017d2ee904eb22536089f3637f373e6830ec",
+                    "project_git": "a649d61",
+                    "built_at": "2026-12-11T06:24:17Z",
+                    "host": "web01",
+                }
+            },
+            ensure_ascii=False,
+        )
+        _add_device(
+            s, "dev-seed-fwv", "framex",
+            eng_config=eng, project_name="framex",
+            firmware_version="V1.00.01.125",
+        )
+        plan = run_fw(s, apply=False)
+        assert s.get(Device, "dev-seed-fwv").os_version is None
+        assert plan["seeded_os_version"] >= 1
+
+        run_fw(s, apply=True)
+        s.expire_all()
+        d = s.get(Device, "dev-seed-fwv")
+        assert d.os_version == "V1.00.01.125"
+        assert d.probe_confidence == 60
+        # os_kind_source 由 family 回填写 product_type，但播种本身不改已有 source
+        ev = json.loads(d.probe_evidence or "[]")
+        seed_rows = [e for e in ev if isinstance(e, dict) and e.get("rule") == "seed"]
+        assert seed_rows, ev
+        assert seed_rows[-1].get("source") == "firmware_version"
+        assert "V1.00.01.125" in (seed_rows[-1].get("snippet") or "")
+        # 能匹配默认 version_pattern → 归一化写回 firmware_version
+        assert d.firmware_version == "1.0.1.125"
+    finally:
+        s.close()
+
+
+def test_seed_os_version_from_android_fingerprint(db):
+    """1.2.13：仅 Android fingerprint → os_version=release、fw_build_id=incremental。"""
+    import json
+
+    from scripts.backfill_firmware_identity import run_backfill as run_fw
+
+    s = db.session()
+    try:
+        _ensure_pt(s, "安卓平板_Q312")
+        fp = "rockchip/q312/q312:15/BP1A.250305.001/6:userdebug/test-keys"
+        _add_device(
+            s, "dev-seed-fp", "安卓平板_Q312",
+            build_fingerprint=fp,
+            os_kind="android",
+            os_kind_source="product_type",
+        )
+        run_fw(s, apply=True)
+        s.expire_all()
+        d = s.get(Device, "dev-seed-fp")
+        assert d.os_version == "15"
+        assert d.fw_build_id == "6"
+        assert d.probe_confidence == 60
+        assert d.os_kind_source == "product_type"  # 播种不改 source
+        ev = json.loads(d.probe_evidence or "[]")
+        seed_rows = [e for e in ev if isinstance(e, dict) and e.get("rule") == "seed"]
+        assert seed_rows and seed_rows[-1].get("source") == "build_fingerprint"
+    finally:
+        s.close()
+
+
+def test_seed_no_version_evidence_counted(db):
+    """1.2.13：firmware_version 与 build_fingerprint 皆空 → os_version 仍空，计入无版本证据。"""
+    import json
+
+    from scripts.backfill_firmware_identity import run_backfill as run_fw
+
+    s = db.session()
+    try:
+        _ensure_pt(s, "framex")
+        eng = json.dumps(
+            {
+                "build_info": {
+                    "project": "framex",
+                    "platform": "qm10xd",
+                    "gz_filename": "project_framex_defconfig",
+                    "config_sha256": "49dd3bc055cbea188cbecd06cff9017d2ee904eb22536089f3637f373e6830ec",
+                    "project_git": "a649d61",
+                    "built_at": "2026-12-11T06:24:17Z",
+                    "host": "web01",
+                }
+            },
+            ensure_ascii=False,
+        )
+        _add_device(s, "dev-seed-empty", "framex", eng_config=eng, project_name="framex")
+        plan = run_fw(s, apply=True)
+        s.expire_all()
+        d = s.get(Device, "dev-seed-empty")
+        assert d.os_version is None or d.os_version == ""
+        assert plan["no_version_evidence"] >= 1
+        # 无 seed evidence
+        if d.probe_evidence:
+            ev = json.loads(d.probe_evidence)
+            assert not any(isinstance(e, dict) and e.get("rule") == "seed" for e in ev)
+    finally:
+        s.close()
+
+
+def test_seed_non_android_fingerprint_only_fw_build_id(db):
+    """1.2.13：非 Android 指纹只写 fw_build_id，不猜 os_version。"""
+    from scripts.backfill_firmware_identity import run_backfill as run_fw
+
+    s = db.session()
+    try:
+        _ensure_pt(s, "framex")
+        _add_device(
+            s, "dev-seed-nfp", "framex",
+            project_name="framex",
+            build_fingerprint="V1.00.00.888",
+        )
+        run_fw(s, apply=True)
+        s.expire_all()
+        d = s.get(Device, "dev-seed-nfp")
+        assert not (d.os_version or "").strip()
+        assert d.fw_build_id == "V1.00.00.888"
+        assert d.probe_confidence == 60
+    finally:
+        s.close()
+
