@@ -1,53 +1,50 @@
 ---
-task_id: TRES-1.2.14
+task_id: TRES-1.2.14.1
 ---
 
-# TRES-1.2.14 验收证据 —— 探测合并 + 配置列按 os_kind 分派
+# TRES-1.2.14.1 验收证据 —— 占位 build_config 不再误判为已采集指纹
 
 ## a. 编译/构建
 
 - 命令：`cd web && npm run build`
 - 退出码：`0`
-- 关键结果：`dist/index.html` / `dist/assets/index-*.js` / `dist/assets/index-*.css` 生成；vite built in ~5.4s
+- 关键结果：`dist/index.html` / `dist/assets/index-*.js` / `dist/assets/index-*.css` 生成；vite built in ~7.67s
+
+- 命令：`.venv/bin/python -m pytest tests/ -q`
+- 退出码：`0`
+- 关键结果：**787 passed**（含 `tests/test_config_state.py` 新用例）
 
 ## b. 改动文件清单
 
-- `app/domain/consistency.py` —— `check_device` 按 os_kind 分派；新增 `config_applicable` / `config_source` / `not_applicable`；Android 包性质 verdict
-- `app/domain/catalog.py` —— `device_probe_registered` L3 合并固件探测；`device_probe_os` 返回补齐 `fw_family_label` / `fw_build_key` / `config_state`
-- `app/domain/os_probe.py` —— `_read_android_props` 补读 `ro.build.tags`
-- `app/domain/firmware_family.py` —— `build_config` 写入 `build_tags`
-- `web/src/App.vue` —— 配置列按品类渲染；探测提示追加固件行；固件按钮 tooltip
-- `tests/test_config_state.py` —— 新建（os_kind 分派 + 探测合并）
-- `VERSION` / `app/_version.py` —— 1.2.14
-- `CHANGELOG.md` —— 1.2.14 段
+- `app/domain/consistency.py` —— android `fingerprinted` 需 `build_type` + (`platform`|`build_id`)；占位 → `unknown`/`config_source=none`
+- `app/domain/os_probe.py` —— `apply_probe_to_device` 写 `build_config` 时补 `"source": "getprop"`
+- `scripts/backfill_firmware_identity.py` —— 占位不落库；新增 `--clean-placeholder-build-config`
+- `tests/test_config_state.py` —— 占位/实测/eng_build/backfill/getprop source 用例
+- `VERSION` / `app/_version.py` —— 1.2.14.1（`config-literal` 豁免 semver 误判 IPv4）
+- `CHANGELOG.md` —— 1.2.14.1 段
 
 ## c. 版本/提交证据
 
-- `git log -1 --oneline`：`f4113b3 feat(config): 1.2.14 探测合并固件识别 + 配置列按 os_kind 分派`
-- `git status --short`：仅证据/进度与无关残留（backup、旧 evidence 镜像）未入本功能提交
-- `git diff --stat`（功能提交相对上一 HEAD）：9 files, +765/-101
+- `git log -1 --oneline`：`d5eccf9 fix(config): 1.2.14.1 占位 build_config 不再误判为已采集指纹`
+- `git status --short`：功能已提交；仅无关残留（backup、旧 evidence 镜像）未入本提交
+- `git diff --stat`（功能提交）：7 files, +330/-17
 - Gerrit change：无/不适用
-- 未 push；未部署/未改 10.25 或 201 服务与库
+- 未 push；未重启/未改 10.25 与 201 服务与库
 
 ## d. 验证/自测
 
-- 定向：`.venv/bin/python -m pytest tests/test_config_state.py tests/test_consistency_duplicate.py tests/test_pending_probe.py tests/test_manual_probe_acl_and_error.py tests/test_fw_identity.py tests/test_os_probe.py -q` → **52 passed**，退出码 0
-- 版本契约修复后：`tests/test_version_contract.py tests/test_config_state.py` → **19 passed**，退出码 0
-- 全量：`.venv/bin/python -m pytest tests/ -q` → **782 passed**，退出码 0（221.84s）
+- 定向：`pytest tests/test_config_state.py tests/test_version_contract.py tests/test_guard_credentials_127.py` → **27 passed**，退出码 0
+- 全量：`pytest tests/ -q` → **787 passed**，退出码 0
 - `cd web && npm run build` → 退出码 0
-
-### check_device 新旧字段对照
-
-| 字段 | 旧 | 新 |
-|---|---|---|
-| `state` | fingerprinted / legacy / unknown | + `not_applicable`；按 os_kind 分派 |
-| `config_applicable` | 无 | bool |
-| `config_source` | 无 | `build_info` / `getprop` / `none` |
-| `verdict`（android） | 沿用 XOS defconfig 逻辑 | `vendor_release` / `eng_build` / `unknown` |
-| `defconfig_short`（android） | 无/不适用 | `product.device` |
-| `sha8`（android） | eng_config sha | `fw_family_key` 前 8 位 |
-| `build_config` | 无（在 check 结果里） | android 时附带解析结果 |
-
-### 安卓设备点探测/固件后的实际展示
-
-对已写入 `build_config={brand,device,build_type=user,...}` 的 Android 设备：配置列显示绿色「量产包」（tooltip：brand/device/platform/build_type/build_id）；点「探测」且健康 L3 时 toast 形如 `探测成功 L3 · [Android·OSCAL-Pad_70_WiFi] 14`；点「固件」单独重探，提示含 `fw_family_label`，不再因缺 `/etc/build-info` 显示「老固件」。
+- 三新用例口径：
+  - 占位 brand/device → `state=unknown` / `config_source=none` / `defconfig_short=None`
+  - 实测 platform+build_type=user → `fingerprinted` / `vendor_release`
+  - 实测 userdebug+test-keys → `eng_build`
+- dry-run 清理（WAL 安全副本）：
+  ```
+  python -c 'import sqlite3; s=sqlite3.connect("quamm_res.db"); d=sqlite3.connect("/tmp/tres201_fw_1.2.14.1_clean.db"); s.backup(d)'
+  .venv/bin/python scripts/backfill_firmware_identity.py --db /tmp/tres201_fw_1.2.14.1_clean.db --clean-placeholder-build-config
+  ```
+  - 结果：`[DRY-RUN] 将清理 8 台`；保留 `dev_696ab62627`（有 platform/build_id/build_type）
+  - 明细：`dev_32027e1ab8` / `dev_dc3196e571` / `dev_556080b9da` / `dev_2f942f3fcd` / `dev_e0b79a4c15` / `dev_8da660604a` / `dev_a006a6f786` / `dev_2eba86a804`
+- `check_device` 对上述 9 台副本：8×`unknown/none`，仅 `dev_696ab62627` → `fingerprinted vendor_release getprop Pad_70_WiFi`
