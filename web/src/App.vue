@@ -7529,6 +7529,7 @@ const legendRole = [
             type="button"
             class="product-chip"
             :class="{ 'is-active': isProductChipActive(c) }"
+            :title="c.tooltip || c.label"
             @click="onProductChipClick(c)"
           >{{ c.label }}</button>
           <el-dropdown
@@ -7545,6 +7546,7 @@ const legendRole = [
                   v-for="c in overflowProductChips"
                   :key="c.type"
                   :command="c.type"
+                  :title="c.tooltip || c.label"
                   :class="{ 'is-active-item': selectedDeviceType === c.type }"
                 >{{ c.label }}</el-dropdown-item>
               </el-dropdown-menu>

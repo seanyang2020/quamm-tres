@@ -12,6 +12,7 @@ import {
   foldProductChips,
   bumpChipUse,
   loadChipUse,
+  toChipItem,
 } from '../src/productChips.js'
 
 function memStorage(seed = {}) {
@@ -99,5 +100,22 @@ describe('bumpChipUse', () => {
     const raw = JSON.parse(store.getItem(CHIP_USE_KEY))
     assert.deepEqual(raw, { bravo: 2, golf: 1 })
     assert.deepEqual(loadChipUse(store), { bravo: 2, golf: 1 })
+  })
+})
+
+describe('toChipItem 文案（1.2.17）', () => {
+  it('显示 可用/总数，不再出现「x/0」的误解', () => {
+    const chip = toChipItem({ type_code: 'framex', available: 9, leased: 0, occupied: 0, total: 13 })
+    assert.equal(chip.label, 'framex 9/13')
+    assert.match(chip.tooltip, /总数 13/)
+    assert.match(chip.tooltip, /可用 9/)
+    assert.match(chip.tooltip, /在租 0/)
+  })
+
+  it('有在租/占用时才追加尾巴', () => {
+    const idle = toChipItem({ type_code: 'alpha', available: 2, leased: 0, occupied: 0, total: 2 })
+    assert.equal(idle.label, 'alpha 2/2')
+    const busy = toChipItem({ type_code: 'bravo', available: 1, leased: 3, occupied: 1, total: 5 })
+    assert.equal(busy.label, 'bravo 1/5 ·租3/占1')
   })
 })

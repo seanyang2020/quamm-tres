@@ -36,13 +36,20 @@ export function filterChipProducts(products) {
 }
 
 export function toChipItem(p) {
+  const available = Number(p.available) || 0
+  const leased = Number(p.leased) || 0
+  const total = Number(p.total) || 0
+  const occupied = Number(p.occupied) || 0
+  // 1.2.17：chip 上显示「可用/总数」，在租与占用只在有值时追加，避免「9/0」这种看不懂的尾巴
+  const extra = leased > 0 || occupied > 0 ? ` ·租${leased}/占${occupied}` : ''
   return {
     type: p.type_code,
-    label: `${p.type_code} ${p.available || 0}/${p.leased || 0}`,
-    total: Number(p.total) || 0,
-    available: Number(p.available) || 0,
-    leased: Number(p.leased) || 0,
-    occupied: Number(p.occupied) || 0,
+    label: `${p.type_code} ${available}/${total}${extra}`,
+    tooltip: `${p.type_code}｜总数 ${total} · 可用 ${available} · 在租 ${leased} · 占用 ${occupied}`,
+    total,
+    available,
+    leased,
+    occupied,
   }
 }
 
