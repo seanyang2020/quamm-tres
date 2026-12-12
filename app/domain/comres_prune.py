@@ -9,14 +9,19 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.domain import wirelog
-from app.models import WireLogClientApply, WireLogNode, WireLogPortBinding
+from app.models import Setting, WireLogClientApply, WireLogNode, WireLogPortBinding
 from app.utils import utcnow
+
+
+# 1.2.18：最近一次真实 prune 的摘要（Setting 单行覆盖写，避免 60s 一次的审计刷屏）
+SETTING_LAST_RUN = "comres_prune_last_run"
 
 
 INACTIVE_HEALTH = frozenset({"stale", "superseded", "offline"})
@@ -77,6 +82,46 @@ def enrolled_retire_s() -> int:
 def _audit(session, node_id, action, *, result="ok", detail=None, actor=None):
     wirelog._audit(session, node_id, action, actor=actor or "prune",
                    result=result, detail=detail)
+
+
+def record_last_run(session: Session, *, actor: str | None, plan: dict,
+                    applied_count: int) -> None:
+    """1.2.18：记录最近一次真实 prune 的时间与条数（Setting 单行 upsert）。
+
+    后台默认每 60s 跑一次，若每次都写 wl_audit 会刷屏；这里只在 settings 表
+    覆盖写一行摘要，供 CtrlRes「数据维护」展示「上次清理」。
+    """
+    counts = dict(plan.get("counts") or {})
+    now = utcnow()
+    summary = {
+        "at": now.isoformat(),
+        "trigger": "auto" if (actor or "") == "worker" else "manual",
+        "actor": actor or "prune",
+        "applied_count": int(applied_count or 0),
+        "duplicates": int(counts.get("duplicates", 0) or 0),
+        "stale": int(counts.get("stale", 0) or 0),
+        "orphan_nodes": int(counts.get("orphan_nodes", 0) or 0),
+        "allocated_zombie": int(counts.get("allocated_zombie", 0) or 0),
+    }
+    value = json.dumps(summary, ensure_ascii=False, sort_keys=True)
+    row = session.get(Setting, SETTING_LAST_RUN)
+    if row is None:
+        session.add(Setting(key=SETTING_LAST_RUN, value=value, updated_at=now))
+    else:
+        row.value = value
+        row.updated_at = now
+
+
+def get_last_run(session: Session) -> dict | None:
+    """1.2.18：读最近一次真实 prune 摘要；无记录/损坏返回 None。"""
+    row = session.get(Setting, SETTING_LAST_RUN)
+    if row is None or not row.value:
+        return None
+    try:
+        data = json.loads(row.value)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _binding_brief(b: WireLogPortBinding) -> dict:
@@ -369,6 +414,7 @@ def prune_maintenance(session: Session, *, dry_run: bool = False,
             "device_ids": [r["device_id"] for r in stale_ph.get("retired") or []],
         })
 
+    record_last_run(session, actor=actor, plan=plan, applied_count=len(applied))
     session.commit()
     return {
         "dry_run": False,

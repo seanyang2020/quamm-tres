@@ -1800,6 +1800,7 @@ function loadComresForCurrentTab() {
     loadKnockProjectOptions()
     loadComresAuthSummary()
     loadVersionPolicy()
+    loadComresPruneStatus()
   } else if (comresTab.value === 'pool') {
     loadComresResources()
   } else if (comresTab.value === 'bundles') {
@@ -2350,6 +2351,8 @@ const comresLoading = ref(false)
 const comresReachBusy = ref(false)
 const comresShowInactiveOnly = ref(false)
 const comresPruneBusy = ref(false)
+// 1.2.18：最近一次真实 prune 摘要（后台 60s 自动跑，摘要覆盖写 Setting）
+const comresPruneLast = ref(null)
 
 // 设备资源包（v0.42）：ADB + 串口成套
 const bundleData = ref(null)      // { devices, unattached_serial, summary }
@@ -3073,6 +3076,34 @@ async function copySha256(row) {
   }
 }
 
+async function loadComresPruneStatus() {
+  try {
+    const r = await api('/api/comres/maintenance/last')
+    comresPruneLast.value = r || null
+  } catch (e) {
+    comresPruneLast.value = null
+  }
+}
+
+function comresPruneLastText() {
+  const box = comresPruneLast.value
+  const last = box && box.last
+  if (!last) {
+    const iv = box && box.interval_s ? box.interval_s : 60
+    return '暂无清理记录：后台每 ' + iv + ' 秒自动清理一次，清到东西时才会留痕'
+  }
+  const who = last.trigger === 'auto' ? '自动' : '手动'
+  const parts = [
+    '上次清理 ' + formatLocal(last.at) + '（' + who + (last.actor ? '：' + last.actor : '') + '）',
+    '处理 ' + (last.applied_count || 0) + ' 项',
+    '重复 ' + (last.duplicates || 0),
+    '失效 ' + (last.stale || 0),
+    '孤儿 ' + (last.orphan_nodes || 0),
+    '僵尸占用 ' + (last.allocated_zombie || 0),
+  ]
+  return parts.join(' · ')
+}
+
 async function runComresPrune() {
   comresPruneBusy.value = true
   try {
@@ -3110,6 +3141,7 @@ async function runComresPrune() {
     })
     ElMessage.success('清理完成：处理 ' + (r.applied_count || 0) + ' 项')
     loadWlNodes()
+    loadComresPruneStatus()
   } catch (e) {
     if (e === 'cancel' || e?.message === 'cancel') return
     ElMessage.error(String(e.message || e))
@@ -10326,14 +10358,22 @@ const legendRole = [
   </el-card>
 
   <el-card shadow="never" class="comres-panel" style="margin-bottom:16px">
-    <template #header><span>数据维护</span></template>
+    <template #header>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>数据维护</span>
+        <el-button size="small" @click="loadComresPruneStatus">刷新</el-button>
+      </div>
+    </template>
     <div class="comres-settings-row">
       <div>
         <div style="font-weight:600;margin-bottom:4px">清理无效资源</div>
-        <div class="comres-muted" style="font-size:12px">审计重复/失效资源后可执行清理（与资源池视图按钮相同）</div>
+        <div class="comres-muted" style="font-size:12px">后台按规则自动清理（心跳超时→离线、离线 24h→删端口绑定、注册 2h 无心跳→退役、僵尸占用回收）；此按钮=立即执行一次，先出审计预览（与资源池视图按钮相同）</div>
       </div>
       <el-button size="small" type="warning" plain :loading="comresPruneBusy"
                  @click="runComresPrune">清理无效资源</el-button>
+    </div>
+    <div class="comres-muted" style="font-size:12px;margin-top:8px;border-top:1px solid #ebeef5;padding-top:8px">
+      {{ comresPruneLastText() }}
     </div>
   </el-card>
 

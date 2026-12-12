@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.18 — 数据维护：显示「上次清理」时间与条数
+
+- 后台 `comres_prune` 每 60s 自动跑一次（`comres_prune_interval_s`），原来只有「清理无效资源」按钮且点了永远 0 条，容易被误认为没生效。
+- `app/domain/comres_prune.py` 新增 `record_last_run` / `get_last_run`：真实清理后把 `{at, trigger(worker→auto/其他→manual), actor, applied_count, duplicates/stale/orphan_nodes/allocated_zombie}` 覆盖写 `settings.comres_prune_last_run` 单行（不写 wl_audit，避免刷屏）。
+- 新增 `GET /api/comres/maintenance/last`：返回 `{enabled, interval_s, last}`。
+- CtrlRes「设置 → 数据维护」在按钮下方展示「上次清理 时间（自动/手动：actor）· 处理 N 项 · 重复 a / 失效 b / 孤儿 c / 僵尸占用 d」；无记录时提示后台自动清理周期；手动点击清理后即时刷新该行。
+
 ## 1.2.17 — 机型 chip 计数改成「可用/总数」
 
 - 顶部机型 chip 原显示「可用/在租」（如 `framex 9/0`），在租恒为 0 时尾巴没有信息量；改为「可用/总数」（`framex 9/13`），只有存在在租或占用时才追加 `·租N/占M`。

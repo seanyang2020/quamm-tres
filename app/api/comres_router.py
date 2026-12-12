@@ -404,6 +404,17 @@ def post_maintenance_prune(payload: dict = Body(default={}),
     )
 
 
+@router.get("/maintenance/last")
+def get_maintenance_last(session: Session = Depends(get_session),
+                         _id=Depends(web_auth.require_login)):
+    """1.2.18：最近一次真实清理摘要 + 自动清理调度参数（CtrlRes 数据维护展示）。"""
+    return {
+        "enabled": bool(getattr(settings, "comres_prune_enabled", True)),
+        "interval_s": max(30, int(getattr(settings, "comres_prune_interval_s", 60) or 60)),
+        "last": comres_prune.get_last_run(session),
+    }
+
+
 @router.post("/placeholders/purge-stale")
 def post_placeholders_purge_stale(
     days: int | None = Query(default=None, ge=1, le=365),
