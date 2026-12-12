@@ -417,7 +417,10 @@ async function probeOsOne(row) {
   probeOsBusy.value = id
   try {
     const r = await api(`/api/devices/${encodeURIComponent(id)}/probe-os`, { method: 'POST' })
-    ElMessage.success(`固件识别：${osKindLabel(r.os_kind)}（置信度 ${r.confidence ?? 0}）`)
+    const fam = r.fw_family_label || (r.identity && r.identity.fw_family_label) || ''
+    const ver = r.os_version || ''
+    const tail = fam ? ` · [${fam}]${ver ? ' ' + ver : ''}` : ''
+    ElMessage.success(`固件识别：${osKindLabel(r.os_kind)}（置信度 ${r.confidence ?? 0}）${tail}`)
     await loadDevices()
     if (devicePage.value && devicePage.value.device_id === id) {
       await refreshDevicePage()
@@ -900,14 +903,51 @@ async function showConfigAudit() {
 }
 
 function cfgTagType(verdict) {
-  if (verdict === 'ok') return 'success'
+  if (verdict === 'ok' || verdict === 'vendor_release') return 'success'
   if (verdict === 'duplicate') return 'danger'
-  if (verdict === 'mismatch_defconfig' || verdict === 'mismatch_model') return 'warning'
+  if (verdict === 'mismatch_defconfig' || verdict === 'mismatch_model' || verdict === 'eng_build') return 'warning'
   return 'info'
 }
 
-function cfgTooltip(cfg) {
+function cfgAndroidVerdictLabel(verdict) {
+  if (verdict === 'vendor_release') return '量产包'
+  if (verdict === 'eng_build') return '调试包'
+  return '包性质未知'
+}
+
+function cfgEffectiveState(row) {
+  const cfg = row && row.config
+  if (!cfg) return null
+  const kind = (row.os_kind || '').trim()
+  // 双保险：legacy「老固件」文案仅归 linux_xos
+  if (cfg.state === 'legacy' && kind && kind !== 'linux_xos') return 'not_applicable'
+  return cfg.state
+}
+
+function cfgTooltip(cfg, row) {
   if (!cfg) return ''
+  const kind = (row && row.os_kind) || ''
+  const state = cfgEffectiveState(row || { config: cfg, os_kind: kind })
+  if (state === 'not_applicable') {
+    return '该品类无工程配置指纹概念（' + (kind || 'unknown') + '）'
+  }
+  if (state === 'unknown') {
+    if (kind === 'android') return '未采集（getprop / build_config）'
+    if (kind === 'linux_xos') return '未采集（/etc/build-info）'
+    return '待识别固件类型后再采集配置'
+  }
+  if (kind === 'android' && state === 'fingerprinted') {
+    const bc = cfg.build_config || (row && row.build_config) || {}
+    const parts = []
+    if (bc.brand) parts.push('brand: ' + bc.brand)
+    if (bc.device) parts.push('device: ' + bc.device)
+    if (bc.platform) parts.push('platform: ' + bc.platform)
+    if (bc.build_type) parts.push('build_type: ' + bc.build_type)
+    if (bc.build_id) parts.push('build_id: ' + bc.build_id)
+    if (cfg.sha8) parts.push('family: ' + cfg.sha8)
+    if (cfg.issues && cfg.issues.length) parts.push('⚠ ' + cfg.issues.join('；'))
+    return parts.join('\n') || 'Android build_config'
+  }
   const parts = []
   if (cfg.defconfig) parts.push('defconfig: ' + cfg.defconfig)
   if (cfg.sha8) parts.push('sha256: ' + cfg.sha8)
@@ -915,6 +955,20 @@ function cfgTooltip(cfg) {
   if (cfg.built_at) parts.push('构建: ' + cfg.built_at + (cfg.host ? ' @' + cfg.host : ''))
   if (cfg.issues && cfg.issues.length) parts.push('⚠ ' + cfg.issues.join('；'))
   return parts.join('\n')
+}
+
+function cfgCellLabel(row) {
+  const state = cfgEffectiveState(row)
+  const cfg = row && row.config
+  if (!cfg || !state) return null
+  if (state === 'fingerprinted') {
+    if ((row.os_kind || '') === 'android') return cfgAndroidVerdictLabel(cfg.verdict)
+    return cfg.defconfig_short || '?'
+  }
+  if (state === 'legacy') return '老固件'
+  if (state === 'not_applicable') return '不适用'
+  if (state === 'unknown') return '未采集'
+  return null
 }
 
 function canEditDevice(row) {
@@ -1535,15 +1589,26 @@ async function retakeScreenshot() {
 const probeBusy = ref('')
 const probeOsBusy = ref('')
 const probeBatchBusy = ref('')
+function firmwareProbeHint(r) {
+  const fw = r && r.firmware
+  if (!fw) return ''
+  const fam = fw.fw_family_label || ''
+  const ver = fw.os_version || ''
+  if (fam) return ` · [${fam}]${ver ? ' ' + ver : ''}`
+  if (fw.os_kind) return ` · ${osKindLabel(fw.os_kind)}`
+  return ''
+}
+
 async function probeOne(row) {
   if (probeBusy.value) return
   probeBusy.value = row.device_id
   try {
     const r = await api(`/api/devices/${row.device_id}/probe`, { method: 'POST' })
     const why = r.last_probe_error ? ` — ${r.last_probe_error}` : ''
-    if (r.promoted) ElMessage.success(`探测成功：${r.level}，已转正为可用`)
+    const fwHint = firmwareProbeHint(r)
+    if (r.promoted) ElMessage.success(`探测成功：${r.level}，已转正为可用${fwHint}`)
     else if (r.demoted) ElMessage.warning(`探测失败：${r.level}，已置为不可用（${r.status}）${why}`)
-    else if (r.level === 'L3') ElMessage.success(`探测成功：${r.level}，状态 ${r.status}`)
+    else if (r.level === 'L3') ElMessage.success(`探测成功 ${r.level}${fwHint}`)
     else ElMessage.warning((r.note || `探测完成：${r.level || '失败'}，仍为 ${r.status}`) + why)
     await loadDevices()
     if (devicePage.value && devicePage.value.device_id === row.device_id) {
@@ -7414,8 +7479,10 @@ const legendRole = [
               <template #default="{ row }">
                 <el-button v-if="canProbeDevice()" link type="primary" size="small"
                   :loading="probeBusy === row.device_id" @click="probeOne(row)">探测</el-button>
-                <el-button v-if="canProbeDevice()" link type="primary" size="small"
-                  :loading="probeOsBusy === row.device_id" @click="probeOsOne(row)">固件</el-button>
+                <el-tooltip content="单独重新识别固件" placement="top">
+                  <el-button v-if="canProbeDevice()" link type="primary" size="small"
+                    :loading="probeOsBusy === row.device_id" @click="probeOsOne(row)">固件</el-button>
+                </el-tooltip>
                 <el-button v-if="canEditDevice(row)" link type="primary" size="small" @click="openDeviceEdit(row)">编辑</el-button>
                 <el-tooltip
                   :disabled="!!row.serial_openable"
@@ -7457,15 +7524,13 @@ const legendRole = [
             <el-table-column prop="health_level" label="健康" width="55" />
             <el-table-column label="配置" width="120">
               <template #default="{ row }">
-                <el-tooltip v-if="row.config && row.config.state === 'fingerprinted'"
-                  :content="cfgTooltip(row.config)" placement="top">
-                  <el-tag size="small" :type="cfgTagType(row.config.verdict)">
-                    {{ row.config.defconfig_short || '?' }}
+                <el-tooltip v-if="cfgCellLabel(row)"
+                  :content="cfgTooltip(row.config, row)" placement="top">
+                  <el-tag size="small"
+                    :type="cfgEffectiveState(row) === 'fingerprinted' ? cfgTagType(row.config.verdict) : 'info'"
+                    :effect="(cfgEffectiveState(row) === 'legacy' || cfgEffectiveState(row) === 'not_applicable' || cfgEffectiveState(row) === 'unknown') ? 'plain' : 'light'">
+                    {{ cfgCellLabel(row) }}
                   </el-tag>
-                </el-tooltip>
-                <el-tooltip v-else-if="row.config && row.config.state === 'legacy'"
-                  content="能连但无 build-info（老固件）" placement="top">
-                  <el-tag size="small" type="info" effect="plain">老固件</el-tag>
                 </el-tooltip>
                 <span v-else style="color: #c0c4cc">-</span>
               </template>
@@ -7701,8 +7766,10 @@ const legendRole = [
           <div v-if="devicePage" class="dev-head-actions">
             <el-button v-if="canProbeDevice()" size="small" type="primary"
               :loading="probeBusy === devicePage.device_id" @click="probeOne(devicePage)">探测</el-button>
-            <el-button v-if="canProbeDevice()" size="small"
-              :loading="probeOsBusy === devicePage.device_id" @click="probeOsOne(devicePage)">识别固件</el-button>
+            <el-tooltip content="单独重新识别固件" placement="top">
+              <el-button v-if="canProbeDevice()" size="small"
+                :loading="probeOsBusy === devicePage.device_id" @click="probeOsOne(devicePage)">识别固件</el-button>
+            </el-tooltip>
             <el-button v-if="me.role === 'admin'" size="small"
               :loading="screenshotBusy === devicePage.device_id" @click="takeScreenshot(devicePage)">截图</el-button>
             <el-button v-if="me.role === 'admin'" size="small"
@@ -7757,16 +7824,16 @@ const legendRole = [
                   <span style="color:#f56c6c">{{ devicePage.last_probe_error }}</span>
                 </el-descriptions-item>
                 <el-descriptions-item label="配置指纹">
-                  <el-tooltip v-if="devicePage.config && devicePage.config.state === 'fingerprinted'"
-                    :content="cfgTooltip(devicePage.config)" placement="top">
-                    <el-tag size="small" :type="cfgTagType(devicePage.config.verdict)">
-                      {{ devicePage.config.defconfig_short || '?' }}
-                      <span v-if="devicePage.config.verdict"> · {{ devicePage.config.verdict }}</span>
+                  <el-tooltip v-if="cfgCellLabel(devicePage)"
+                    :content="cfgTooltip(devicePage.config, devicePage)" placement="top">
+                    <el-tag size="small"
+                      :type="cfgEffectiveState(devicePage) === 'fingerprinted' ? cfgTagType(devicePage.config.verdict) : 'info'"
+                      :effect="(cfgEffectiveState(devicePage) === 'legacy' || cfgEffectiveState(devicePage) === 'not_applicable' || cfgEffectiveState(devicePage) === 'unknown') ? 'plain' : 'light'">
+                      {{ cfgCellLabel(devicePage) }}
+                      <span v-if="cfgEffectiveState(devicePage) === 'fingerprinted' && devicePage.os_kind !== 'android' && devicePage.config.verdict">
+                        · {{ devicePage.config.verdict }}
+                      </span>
                     </el-tag>
-                  </el-tooltip>
-                  <el-tooltip v-else-if="devicePage.config && devicePage.config.state === 'legacy'"
-                    content="能连但无 build-info（老固件）" placement="top">
-                    <el-tag size="small" type="info" effect="plain">老固件</el-tag>
                   </el-tooltip>
                   <span v-else style="color:#c0c4cc">—</span>
                 </el-descriptions-item>

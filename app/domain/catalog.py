@@ -787,6 +787,67 @@ def _apply_probe_result(
     return promoted, demoted
 
 
+def _db_config_for_os_probe(session: Session, d: Device) -> dict | None:
+    """TRES 已有 config 指纹优先作为 family 权威源（供 probe_device_os）。"""
+    try:
+        from app.domain import consistency as _consistency
+
+        cfg = _consistency.check_device(session, d)
+        if cfg.get("state") != "fingerprinted":
+            return None
+        db_config = {
+            "defconfig_short": cfg.get("defconfig_short"),
+            "sha8": cfg.get("sha8"),
+            "config_sha256": cfg.get("sha8"),
+            "git": cfg.get("git"),
+            "built_at": cfg.get("built_at"),
+            "host": cfg.get("host"),
+            "defconfig": cfg.get("defconfig"),
+            "product_name": cfg.get("product_name") or d.project_name,
+            "project": cfg.get("product_name") or d.project_name,
+        }
+        eng = _eng_config_dict(d) or {}
+        bi = eng.get("build_info") or {}
+        if bi:
+            db_config["project"] = bi.get("project") or db_config.get("project")
+            db_config["platform"] = bi.get("platform")
+            db_config["config_sha256"] = bi.get("config_sha256") or db_config.get(
+                "config_sha256"
+            )
+        return db_config
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _run_device_os_probe(session: Session, d: Device) -> dict:
+    """对已加载设备跑固件识别并写回 ORM（不 commit）。"""
+    from app.domain.os_probe import apply_probe_to_device, probe_device_os
+
+    pt = session.get(ProductType, d.model_class) if d.model_class else None
+    result = probe_device_os(
+        d.ip,
+        d.adb_port or 5555,
+        product_type=pt,
+        db_config=_db_config_for_os_probe(session, d),
+        db_fallback_version=d.os_version or d.firmware_version,
+    )
+    apply_probe_to_device(d, result)
+    return result
+
+
+def _firmware_summary(session: Session, d: Device, os_result: dict | None = None) -> dict:
+    """探测合并返回体的 firmware 分项。"""
+    from app.domain import consistency as _consistency
+
+    cfg = _consistency.check_device(session, d)
+    return {
+        "os_kind": (os_result or {}).get("os_kind") or d.os_kind,
+        "fw_family_label": (os_result or {}).get("fw_family_label") or d.fw_family_label,
+        "os_version": (os_result or {}).get("os_version") or d.os_version,
+        "config_state": cfg.get("state"),
+    }
+
+
 def device_probe_registered(
     session: Session, device_id: str, *, actor_email: str, is_admin: bool = False,
 ) -> dict:
@@ -794,7 +855,13 @@ def device_probe_registered(
 
     v0.54.28：任意已登录用户可探测任意非 retired 设备；``is_admin`` 保留兼容调用方，
     不再做注册人归属校验。审计仍记真实 ``actor_email``。
+
+    v1.2.14：健康探测达 L3 且有 IP 时，同请求内继续识别固件身份；
+    L0/L1/L2 不跑固件探测。固件超时/失败只记 last_probe_error 固件分项，
+    不影响健康结果与状态流转。
     """
+    import time
+
     _ = is_admin  # 兼容旧调用签名；探测不再按角色/注册人门禁
     d = session.get(Device, device_id)
     if d is None:
@@ -806,9 +873,13 @@ def device_probe_registered(
 
     from app.domain import device_recovery as recovery
 
+    t0 = time.monotonic()
+    health_timeout = settings.probe_timeout_seconds
+    overall_budget = health_timeout * 2
+
     result = probe_device(
         d.ip, d.adb_port or 5555,
-        timeout=settings.probe_timeout_seconds, source=d.source,
+        timeout=health_timeout, source=d.source,
         session=session, device_id=d.device_id,
         project_name=d.project_name,
         device_type=recovery.extract_device_type(d),
@@ -827,17 +898,57 @@ def device_probe_registered(
     held_by_lease = (not demoted) and (not result.reachable_l3) and _has_active_lease(
         session, d.device_id
     )
+
+    firmware = None
+    os_result = None
+    fw_error = None
+    # 仅 L3 且有 IP 时同请求继续固件识别；整体不超过 probe_timeout * 2
+    if result.level == HealthLevel.L3 and d.ip:
+        remaining = overall_budget - (time.monotonic() - t0)
+        if remaining <= 0:
+            fw_error = "firmware_probe_timeout"
+        else:
+            try:
+                os_result = _run_device_os_probe(session, d)
+                firmware = _firmware_summary(session, d, os_result)
+                audit.record(
+                    session,
+                    actor=actor_email,
+                    action="device_probe_os",
+                    device_id=d.device_id,
+                    detail={
+                        "os_kind": os_result.get("os_kind"),
+                        "confidence": os_result.get("confidence"),
+                        "source": os_result.get("source"),
+                        "fw_family_key": os_result.get("fw_family_key"),
+                        "binding": os_result.get("binding"),
+                        "merged_with_health": True,
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                fw_error = f"firmware_probe_error: {exc}"
+                logger.warning(
+                    "device_probe_registered firmware probe failed for %s: %s",
+                    d.device_id, exc,
+                )
+        if fw_error:
+            # 固件分项失败不回滚健康结果；追加到 last_probe_error
+            prev = (d.last_probe_error or "").strip()
+            note_fw = f"firmware: {fw_error}"
+            d.last_probe_error = f"{prev}; {note_fw}" if prev else note_fw
+
     audit.record(
         session, actor=actor_email, action="device_probe", device_id=d.device_id,
         detail={"level": result.level, "promoted": promoted, "demoted": demoted,
                 "held_by_lease": held_by_lease, "source": d.source, "manual": True,
-                "error": d.last_probe_error, "knock": knock_detail},
+                "error": d.last_probe_error, "knock": knock_detail,
+                "firmware": firmware, "firmware_error": fw_error},
     )
     session.commit()
     note = ""
     if held_by_lease:
         note = "该设备有活跃租约，探测失败只更新健康度，状态保持 " + str(d.status)
-    return {
+    out = {
         "device_id": d.device_id,
         "level": result.level,
         "status": d.status,
@@ -849,6 +960,12 @@ def device_probe_registered(
         "last_probe_error": d.last_probe_error,
         "knock": knock_detail,
     }
+    if firmware is not None:
+        out["firmware"] = firmware
+    elif fw_error:
+        out["firmware"] = None
+        out["firmware_error"] = fw_error
+    return out
 
 
 def device_probe_os(
@@ -864,47 +981,7 @@ def device_probe_os(
     if not d.ip:
         raise DomainError("NO_IP", f"设备 {device_id} 没有登记 IP，无法探测固件类型")
 
-    from app.domain.os_probe import apply_probe_to_device, probe_device_os
-
-    pt = session.get(ProductType, d.model_class) if d.model_class else None
-    # TRES 已有 config 指纹优先作为 family 权威源
-    db_config = None
-    try:
-        from app.domain import consistency as _consistency
-
-        cfg = _consistency.check_device(session, d)
-        if cfg.get("state") == "fingerprinted":
-            db_config = {
-                "defconfig_short": cfg.get("defconfig_short"),
-                "sha8": cfg.get("sha8"),
-                "config_sha256": cfg.get("sha8"),
-                "git": cfg.get("git"),
-                "built_at": cfg.get("built_at"),
-                "host": cfg.get("host"),
-                "defconfig": cfg.get("defconfig"),
-                "product_name": cfg.get("product_name") or d.project_name,
-                "project": cfg.get("product_name") or d.project_name,
-            }
-            # 补全 eng_config 里的 project/platform
-            eng = _eng_config_dict(d) or {}
-            bi = eng.get("build_info") or {}
-            if bi:
-                db_config["project"] = bi.get("project") or db_config.get("project")
-                db_config["platform"] = bi.get("platform")
-                db_config["config_sha256"] = bi.get("config_sha256") or db_config.get(
-                    "config_sha256"
-                )
-    except Exception:  # noqa: BLE001
-        db_config = None
-
-    result = probe_device_os(
-        d.ip,
-        d.adb_port or 5555,
-        product_type=pt,
-        db_config=db_config,
-        db_fallback_version=d.os_version or d.firmware_version,
-    )
-    apply_probe_to_device(d, result)
+    result = _run_device_os_probe(session, d)
     audit.record(
         session,
         actor=actor_email,
@@ -919,6 +996,9 @@ def device_probe_os(
         },
     )
     session.commit()
+    from app.domain import consistency as _consistency
+
+    cfg = _consistency.check_device(session, d)
     return {
         "device_id": d.device_id,
         "os_kind": result.get("os_kind"),
@@ -932,6 +1012,9 @@ def device_probe_os(
         "source": result.get("source"),
         "android_version": result.get("android_version"),
         "os_kind_source": "probe",
+        "fw_family_label": result.get("fw_family_label") or d.fw_family_label,
+        "fw_build_key": result.get("fw_build_key") or d.fw_build_key,
+        "config_state": cfg.get("state"),
         "identity": {
             "fw_family_key": result.get("fw_family_key"),
             "fw_family_label": result.get("fw_family_label"),

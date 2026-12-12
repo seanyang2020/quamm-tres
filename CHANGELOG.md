@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.14 — 探测合并 + 配置列按 os_kind 分派
+
+- **探测合并**：设备页「探测」在健康达 L3 时同请求内继续识别固件身份；返回体增 `firmware: {os_kind, fw_family_label, os_version, config_state}`；L0/L1/L2 不跑固件探测。固件超时/失败只记 `last_probe_error` 固件分项，不影响健康流转。`/probe-os` 保留作单独重探。
+- **配置列分派** `consistency.check_device()`：按 `os_kind` 选数据源；新增 `config_applicable` / `config_source`；`state` 增 `not_applicable`。
+  - `linux_xos` → `eng_config`（legacy「老固件」仅此档）；`android` → `build_config`（有 brand+device 即 fingerprinted）；`linux` 无 eng_config → `not_applicable`；`nuttx` → `not_applicable`。
+  - Android 包性质 `verdict`：`user`(+release-keys)→`vendor_release`（量产包）；`userdebug`/test-keys→`eng_build`（调试包）。
+- **返回补全** `device_probe_os`：顶层补 `fw_family_label` / `fw_build_key` / `config_state`。
+- **UI**：配置列按品类渲染；探测成功提示追加固件行；「固件」按钮 tooltip「单独重新识别固件」。`os_probe` 补读 `ro.build.tags`。
+
+### 测试
+`tests/test_config_state.py`：5 种 os_kind 分派断言 + L3 合并固件 / L1 跳过 / probe-os 返回体。
+
 ## 1.2.13 — 回填时把已有版本证据播种到 os_version
 
 - **问题**：legacy 库 `firmware_version` / `build_fingerprint` 有值，但 `os_version` 只在真实 probe 时写入 → UI 固件列变成 `[family] —`，看不出版本。

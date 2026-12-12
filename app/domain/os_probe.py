@@ -465,6 +465,7 @@ def _read_android_props(shell: ShellFn) -> dict[str, str | None]:
         ("model", "ro.product.model"),
         ("board_platform", "ro.board.platform"),
         ("build_type", "ro.build.type"),
+        ("build_tags", "ro.build.tags"),
         ("build_id", "ro.build.id"),
         ("incremental", "ro.build.version.incremental"),
         ("date_utc", "ro.build.date.utc"),

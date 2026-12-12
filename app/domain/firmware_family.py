@@ -328,6 +328,7 @@ def identity_from_android_props(
     model = _s(props.get("model") or props.get("ro.product.model"))
     platform = _s(props.get("board_platform") or props.get("ro.board.platform"))
     build_type = _s(props.get("build_type") or props.get("ro.build.type"))
+    build_tags = _s(props.get("build_tags") or props.get("ro.build.tags"))
     build_id = _s(props.get("build_id") or props.get("ro.build.id"))
     incremental = _s(
         props.get("incremental") or props.get("ro.build.version.incremental")
@@ -376,6 +377,7 @@ def identity_from_android_props(
             "device": device or None,
             "platform": platform or None,
             "build_type": build_type or None,
+            "build_tags": build_tags or None,
             "build_id": build_id or None,
             "incremental": incremental or None,
             "date_utc": date_utc or None,

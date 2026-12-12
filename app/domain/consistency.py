@@ -1,13 +1,17 @@
-"""设备工程配置一致性检查（v0.31）。
+"""设备工程配置一致性检查（v0.31 / v1.2.14）。
 
-数据源：Device.eng_config（探测时写入的 build-info + config.gz 关键项）。
+数据源按 os_kind 分派：
+- linux_xos：Device.eng_config（/etc/build-info）
+- android：Device.build_config（getprop 解析）
+- linux：有 eng_config 则同 XOS；否则 not_applicable
+- nuttx / rtthread：not_applicable
 
 判定维度：
-1. 指纹态 state：fingerprinted（有 build-info）/ legacy（能连但老固件）/ unknown
-2. 机型-配置 verdict：ProductType.defconfig（期望）vs build_info.gz_filename（实际）
-3. 机型-实况（弱检测）：model_class vs 探测到的 project_name，legacy 设备也适用
-4. 重复登记：同 ADB 地址（ip+adb_port）或同 MAC 出现多个 device_id
-   （同 config_sha256 / sha8 只说明同镜像，多板共用合法，不算重复）
+1. 指纹态 state：fingerprinted / legacy / unknown / not_applicable
+2. 机型-配置 verdict（XOS）：ProductType.defconfig vs build_info.gz_filename
+3. Android 包性质 verdict：vendor_release / eng_build / unknown
+4. 机型-实况（弱检测）：model_class vs project_name
+5. 重复登记：同 ADB 地址或同 MAC
 
 重复登记在 check_device 中打标；自 0.54.35 起 catalog/leasing 另以
 ``find_adb_duplicate_ids`` 将重复设备置 ``claimable=false`` 并从分配池排除。
@@ -37,6 +41,19 @@ def _load_eng_config(d: Device) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _load_build_config(d: Device) -> dict:
+    raw = getattr(d, "build_config", None)
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def defconfig_short(name: str | None) -> str | None:
     """project_framex_defconfig -> framex（前端展示用短名）"""
     if not name:
@@ -47,6 +64,20 @@ def defconfig_short(name: str | None) -> str | None:
     if n.endswith("_defconfig"):
         n = n[: -len("_defconfig")]
     return n or None
+
+
+def android_package_verdict(build_config: dict | None) -> str:
+    """Android 包性质：vendor_release / eng_build / unknown。"""
+    bc = build_config or {}
+    build_type = (bc.get("build_type") or "").strip().lower()
+    tags = (bc.get("build_tags") or "").strip().lower()
+    if build_type == "userdebug" or "test-keys" in tags:
+        return "eng_build"
+    if build_type == "user":
+        if not tags or "release-keys" in tags:
+            return "vendor_release"
+        return "unknown"
+    return "unknown"
 
 
 def _other_devices(session: Session, d: Device):
@@ -111,11 +142,25 @@ def devices_with_adb_duplicates(session: Session) -> set[str]:
     return dup
 
 
+def _xos_fingerprint_state(d: Device, bi: dict, defconfig: str | None) -> str:
+    """linux_xos（及有 eng_config 的 linux）指纹态。"""
+    if bi or defconfig:
+        return "fingerprinted"
+    if d.health_level in ("L2", "L3"):
+        return "legacy"
+    if d.last_seen_at is not None:
+        return "legacy"
+    return "unknown"
+
+
 def check_device(session: Session, d: Device) -> dict[str, Any]:
-    """返回单台设备的配置检查结果（给 API 与前端消费）。"""
+    """返回单台设备的配置检查结果（给 API 与前端消费）。
+
+    v1.2.14：按 os_kind 分派数据源；新增 config_applicable / config_source；
+    state 增加 not_applicable；Android 用包性质 verdict。
+    """
     payload = _load_eng_config(d)
     bi = payload.get("build_info") or {}
-    eng = payload.get("eng_config") or {}
 
     expected = None
     if d.model_class:
@@ -124,17 +169,87 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
 
     defconfig = bi.get("gz_filename") or None
     sha256 = bi.get("config_sha256") or None
+    os_kind = (getattr(d, "os_kind", None) or "").strip()
 
-    if bi or defconfig:
-        state = "fingerprinted"
-    elif d.health_level in ("L2", "L3"):
-        # 当前可达但不能读 build-info：老固件
-        state = "legacy"
-    elif d.last_seen_at is not None:
-        # 曾经可达、现在离线：仍按老固件记录，但离线不计入在线覆盖率
-        state = "legacy"
+    # ---- 按 os_kind 分派指纹态 / 数据源 ----
+    config_applicable = True
+    config_source = "build_info"
+    state = "unknown"
+    short = defconfig_short(defconfig)
+    sha8 = (sha256 or "")[:8] or None
+    git = bi.get("project_git") or None
+    built_at = bi.get("built_at") or None
+    host = bi.get("host") or None
+    android_bc: dict = {}
+
+    if os_kind == "android":
+        config_source = "getprop"
+        android_bc = _load_build_config(d)
+        brand = (android_bc.get("brand") or "").strip()
+        device_tok = (android_bc.get("device") or "").strip()
+        if brand and device_tok:
+            state = "fingerprinted"
+            short = device_tok
+            fam_key = (getattr(d, "fw_family_key", None) or "") or ""
+            sha8 = fam_key[:8] or None
+            git = None
+            built_at = android_bc.get("date_utc") or None
+            host = None
+            defconfig = None
+        else:
+            state = "unknown"
+            short = None
+            sha8 = None
+            defconfig = None
+    elif os_kind == "linux_xos":
+        config_source = "build_info"
+        state = _xos_fingerprint_state(d, bi, defconfig)
+    elif os_kind == "linux":
+        if bi or defconfig:
+            config_source = "build_info"
+            state = "fingerprinted"
+        else:
+            config_applicable = False
+            config_source = "none"
+            state = "not_applicable"
+            short = None
+            sha8 = None
+            defconfig = None
+            git = None
+            built_at = None
+            host = None
+    elif os_kind in ("nuttx", "rtthread"):
+        config_applicable = False
+        config_source = "none"
+        state = "not_applicable"
+        short = None
+        sha8 = None
+        defconfig = None
+        git = None
+        built_at = None
+        host = None
+    elif os_kind in ("", "unknown"):
+        # 未识别：若已有 eng_config 指纹，仍按 XOS 逻辑（兼容未回填 os_kind 的存量）
+        if bi or defconfig:
+            config_source = "build_info"
+            state = "fingerprinted"
+        else:
+            config_applicable = False
+            config_source = "none"
+            state = "unknown"
+            short = None
+            sha8 = None
     else:
-        state = "unknown"
+        # 未知新品类：有 eng_config 则展示，否则不适用
+        if bi or defconfig:
+            config_source = "build_info"
+            state = _xos_fingerprint_state(d, bi, defconfig)
+        else:
+            config_applicable = False
+            config_source = "none"
+            state = "not_applicable"
+            short = None
+            sha8 = None
 
     issues: list[str] = []
     verdict = "unknown"
@@ -145,8 +260,15 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
         issues.append("重复登记：" + "、".join(sorted(set(dup_ids))))
         verdict = "duplicate"
 
-    # ---- 机型-配置一致性（强检测，需 build-info）----
-    if state == "fingerprinted" and expected and defconfig:
+    # ---- Android 包性质（不引入 defconfig）----
+    if os_kind == "android" and verdict != "duplicate":
+        if state == "fingerprinted":
+            verdict = android_package_verdict(android_bc)
+        else:
+            verdict = "unknown"
+
+    # ---- 机型-配置一致性（强检测，仅 XOS/有 build-info）----
+    elif state == "fingerprinted" and expected and defconfig:
         if expected != defconfig:
             issues.append("配置不符：期望 %s，实际 %s" % (expected, defconfig))
             if verdict in ("unknown", "ok"):
@@ -154,8 +276,8 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
         elif verdict == "unknown":
             verdict = "ok"
 
-    # ---- 机型-实况一致性（弱检测，legacy 也适用）----
-    if d.project_name and d.model_class and d.project_name != d.model_class:
+    # ---- 机型-实况一致性（弱检测，legacy 也适用；Android 跳过）----
+    if os_kind != "android" and d.project_name and d.model_class and d.project_name != d.model_class:
         # 只有 project_name 是已知机型代码时才认定为矛盾，避免把别名误报
         if session.get(ProductType, d.project_name) is not None:
             issues.append("机型不符：登记 %s，实况 %s" % (d.model_class, d.project_name))
@@ -164,18 +286,21 @@ def check_device(session: Session, d: Device) -> dict[str, Any]:
 
     return {
         "state": state,
+        "config_applicable": config_applicable,
+        "config_source": config_source,
         "defconfig": defconfig,
-        "defconfig_short": defconfig_short(defconfig),
-        "sha8": (sha256 or "")[:8] or None,
-        "git": bi.get("project_git") or None,
-        "built_at": bi.get("built_at") or None,
-        "host": bi.get("host") or None,
+        "defconfig_short": short,
+        "sha8": sha8,
+        "git": git,
+        "built_at": built_at,
+        "host": host,
         "product_name": d.project_name,
         "expected_defconfig": expected,
         "expected_short": defconfig_short(expected),
         "verdict": verdict,
         "duplicate_ids": dup_ids,
         "issues": issues,
+        "build_config": android_bc if os_kind == "android" else None,
     }
 
 
