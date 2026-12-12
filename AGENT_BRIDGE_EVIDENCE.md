@@ -29,11 +29,11 @@ task_id: TRES-1.2.14.1
 
 ## c. 版本/提交证据
 
-- `git log -1 --oneline`：`1a53608 docs(evidence): 1.2.14.1 占位 build_config 误判修复验收证据落盘`
+- `git log -1 --oneline`：`cbce967 docs(evidence): 1.2.14.1 续跑复验验收证据刷新`
 - 功能提交：`d5eccf9 fix(config): 1.2.14.1 占位 build_config 不再误判为已采集指纹`
 - `VERSION`：`1.2.14.1`
 - `git status --short`：仅无关残留（`backup/`、旧 TRES-1.2.10/11 evidence 镜像）未入本任务提交
-- `git diff --stat`（相对 HEAD）：无关旧 evidence 镜像改动；本任务功能/证据已提交
+- `git diff --stat`（功能 `d5eccf9`）：7 files, +330/-17
 - Gerrit change：无/不适用
 - 未 push；未重启/未改 10.25 与 201 服务与库
 
@@ -50,7 +50,8 @@ task_id: TRES-1.2.14.1
   ```
   → **5 passed**，退出码 0
 - 全量：`pytest tests/ -q` → **787 passed**，退出码 0
-- `cd web && npm run build` → 退出码 0
+- `cd web && npm run build` → 退出码 0；产物 `web/dist/index.html` / `index-DOFhUuNw.js` / `index-BPaJc2zs.css`
+- --resume 抽检：三新用例 **3 passed** exit 0；dry-run 仍 **将清理 8 台** exit 0
 - 三新用例口径：
   - 占位 brand/device → `state=unknown` / `config_source=none` / `defconfig_short=None`
   - 实测 platform+build_type=user → `fingerprinted` / `vendor_release`
