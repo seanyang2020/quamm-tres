@@ -46,7 +46,7 @@
   <span id="spacer"></span>
   <span class="bar-field">
     <label for="selDisplayEol">显示换行</label>
-    <select id="selDisplayEol" title="仅影响本页渲染，不改串口原始字节与落盘日志">
+    <select id="selDisplayEol" title="仅影响本页渲染；权威值在端侧端口配置（localStorage 为缓存）">
       <option value="auto">自动</option>
       <option value="normalize">全归一</option>
       <option value="raw">原样</option>
@@ -54,7 +54,7 @@
   </span>
   <span class="bar-field">
     <label for="selEnterEol">回车发送</label>
-    <select id="selEnterEol" title="仅映射 Enter 键发出的字节">
+    <select id="selEnterEol" title="仅映射 Enter 键；权威值在端侧端口配置">
       <option value="cr">CR(\r)</option>
       <option value="lf">LF(\n)</option>
       <option value="crlf">CRLF(\r\n)</option>
@@ -77,6 +77,10 @@ import {
   mapEnterKey,
   loadShellEolPrefs,
   saveShellEolPrefs,
+  parseNewlinePrefs,
+  resolveNlApiUrl,
+  fetchNewlinePrefs,
+  putNewlinePrefs,
   DISPLAY_LABELS,
   ENTER_LABELS,
 } from './shellEol.js';
@@ -105,6 +109,8 @@ import {
   var tty = q.get('tty') || '';
   var baud = q.get('baud') || '';
   var base = appBase(location.pathname);
+  // 可选：TRES 代理端侧换行配置的路径/URL（权威在 deskserialhub；无则仅用本地缓存）
+  var nlApiUrl = resolveNlApiUrl(q.get('nl_api'), location, appUrl);
 
   document.getElementById('title').textContent =
     name + ' · 第 ' + slot + ' 路 · ' + (tty || '—') + ' · ' + (baud || '—') + 'bps';
@@ -117,10 +123,13 @@ import {
   var selDisplay = document.getElementById('selDisplayEol');
   var selEnter = document.getElementById('selEnterEol');
 
+  // 先应用本地缓存（端侧拉取成功前的占位）；权威源是端侧
   var prefs = loadShellEolPrefs(nodeId, slot, localStorage);
-  selDisplay.value = prefs.display;
-  selEnter.value = prefs.enter;
-  var eolNorm = createDisplayEolNormalizer(prefs.display);
+  selDisplay.value = prefs.display_newline;
+  selEnter.value = prefs.enter_newline;
+  var eolNorm = createDisplayEolNormalizer(prefs.display_newline);
+  var endpointSaveFailed = false;
+  var nlSyncGen = 0;
 
   function setState(text, cls) {
     stateEl.textContent = text;
@@ -128,7 +137,10 @@ import {
   }
 
   function setDebug(wsUrl) {
-    debugEl.textContent = 'base=' + base + ' · ws=' + (wsUrl || '—');
+    debugEl.textContent =
+      'base=' + base +
+      ' · ws=' + (wsUrl || '—') +
+      ' · nl=' + (nlApiUrl || '—');
   }
   setDebug('—');
 
@@ -185,34 +197,90 @@ import {
     term.write(eolNorm.push(data));
   }
 
+  function currentPrefs() {
+    return parseNewlinePrefs({
+      display_newline: selDisplay.value,
+      enter_newline: selEnter.value,
+    });
+  }
+
+  function applyPrefs(next, opts) {
+    var p = parseNewlinePrefs(next);
+    selDisplay.value = p.display_newline;
+    selEnter.value = p.enter_newline;
+    eolNorm.setMode(p.display_newline);
+    if (!opts || opts.cache !== false) {
+      saveShellEolPrefs(nodeId, slot, p, localStorage);
+    }
+    updateHint();
+  }
+
   function updateHint() {
-    var dLabel = DISPLAY_LABELS[selDisplay.value] || selDisplay.value;
-    var eLabel = ENTER_LABELS[selEnter.value] || selEnter.value;
+    var p = currentPrefs();
+    var dLabel = DISPLAY_LABELS[p.display_newline] || p.display_newline;
+    var eLabel = ENTER_LABELS[p.enter_newline] || p.enter_newline;
     var modeHint = '显示换行=' + dLabel + ' · 回车发送=' + eLabel;
-    hintEl.textContent = (canWrite
+    var text = (canWrite
       ? '可写：键盘输入直接写入串口。'
       : '节点未授权，只读：可以看输出，不能输入。') + ' ' + modeHint;
+    if (endpointSaveFailed) {
+      text += ' · 未保存到端侧（离线），仅本地生效';
+    }
+    hintEl.textContent = text;
   }
   updateHint();
 
-  function persistPrefs() {
-    saveShellEolPrefs(nodeId, slot, {
-      display: selDisplay.value,
-      enter: selEnter.value,
-    }, localStorage);
+  function cacheLocal() {
+    saveShellEolPrefs(nodeId, slot, currentPrefs(), localStorage);
     updateHint();
+  }
+
+  /** 打开/重连：有 nl_api 则 GET 端侧；失败静默回退缓存→默认（已在启动时应用） */
+  function syncFromEndpoint() {
+    if (!nlApiUrl) return;
+    var gen = ++nlSyncGen;
+    fetchNewlinePrefs(nlApiUrl, { timeoutMs: 15000 }).then(function (res) {
+      if (gen !== nlSyncGen) return;
+      if (res.ok && res.prefs) {
+        endpointSaveFailed = false;
+        applyPrefs(res.prefs);
+      }
+      // 失败：保持当前 UI（缓存/默认），不弹错、不回滚
+    });
+  }
+
+  function pushToEndpoint() {
+    if (!nlApiUrl) {
+      endpointSaveFailed = false;
+      updateHint();
+      return;
+    }
+    var snapshot = currentPrefs();
+    putNewlinePrefs(nlApiUrl, snapshot, { timeoutMs: 15000 }).then(function (res) {
+      // 成功/失败都不回滚下拉；失败仅 hint 提示
+      if (res.ok) {
+        endpointSaveFailed = false;
+      } else {
+        endpointSaveFailed = true;
+      }
+      updateHint();
+    });
   }
 
   selDisplay.onchange = function () {
     eolNorm.setMode(selDisplay.value);
-    persistPrefs();
+    endpointSaveFailed = false;
+    cacheLocal();
+    pushToEndpoint();
   };
   selEnter.onchange = function () {
-    persistPrefs();
+    endpointSaveFailed = false;
+    cacheLocal();
+    pushToEndpoint();
   };
 
   // xterm Backspace 默认发 DEL(\x7f)，多数串口 shell erase=BS(\x08)（对齐 serial-bridge lsb）
-  // Enter 默认发 \r，按「回车发送」映射；其它按键原样
+  // Enter 默认发 \r，按 enter_newline 映射；其它按键原样
   term.onData(function (data) {
     if (!canWrite) {
       setState('只读，输入已忽略', 'ro');
@@ -240,6 +308,8 @@ import {
     var url = proto + location.host + path;
     setDebug(url);
     setState('连接中…', 'busy');
+    // 打开/重连时尝试从端侧拉权威配置（无 nl_api 则跳过）
+    syncFromEndpoint();
     ws = new WebSocket(url);
 
     ws.onopen = function () {

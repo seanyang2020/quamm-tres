@@ -2,17 +2,21 @@
  * 串口终端行尾归一化（仅影响浏览器渲染，不改后端字节 / 落盘日志）。
  * 页面：shell.html 以 ES module 加载本文件；单测经 web/src/shellEol.js re-export。
  *
- * display 模式：
- *   auto      — 裸 LF→CRLF；裸 CR 保持；CRLF 原样（对齐旧 convertEol:true）
- *   normalize — CR / LF / CRLF 一律→CRLF
- *   raw       — 完全透传
+ * 权威来源：端侧（deskserialhub 本机端口配置）；TRES 镜像/透传。
+ * localStorage 仅为离线缓存。字段与端侧 t1656 对齐：
+ *   display_newline: "auto" | "normalize" | "raw"（默认 auto）
+ *   enter_newline:   "cr" | "lf" | "crlf"（默认 cr）
  *
- * enter 模式（仅映射 onData 收到的单独 '\r'）：
- *   cr / lf / crlf
+ * display_newline=auto 行为对齐旧 convertEol:true：裸 LF→CRLF；裸 CR 保持；CRLF 原样。
  */
 
 export const DISPLAY_MODES = Object.freeze(['auto', 'normalize', 'raw'])
 export const ENTER_MODES = Object.freeze(['cr', 'lf', 'crlf'])
+
+export const DEFAULT_PREFS = Object.freeze({
+  display_newline: 'auto',
+  enter_newline: 'cr',
+})
 
 export const DISPLAY_LABELS = Object.freeze({
   auto: '自动',
@@ -30,26 +34,126 @@ export function storageKey(nodeId, slot) {
   return 'tres-shell-eol:' + String(nodeId) + ':' + String(slot)
 }
 
+/** 从对象解析并校验枚举；兼容旧缓存字段 display / enter。 */
+export function parseNewlinePrefs(obj) {
+  const fallback = { ...DEFAULT_PREFS }
+  if (!obj || typeof obj !== 'object') return fallback
+  const d = obj.display_newline != null ? obj.display_newline : obj.display
+  const e = obj.enter_newline != null ? obj.enter_newline : obj.enter
+  return {
+    display_newline: DISPLAY_MODES.includes(d) ? d : 'auto',
+    enter_newline: ENTER_MODES.includes(e) ? e : 'cr',
+  }
+}
+
 export function loadShellEolPrefs(nodeId, slot, store) {
-  const fallback = { display: 'auto', enter: 'cr' }
-  if (!store || typeof store.getItem !== 'function') return { ...fallback }
+  if (!store || typeof store.getItem !== 'function') return { ...DEFAULT_PREFS }
   try {
     const raw = store.getItem(storageKey(nodeId, slot))
-    if (!raw) return { ...fallback }
-    const obj = JSON.parse(raw)
-    const display = DISPLAY_MODES.includes(obj.display) ? obj.display : 'auto'
-    const enter = ENTER_MODES.includes(obj.enter) ? obj.enter : 'cr'
-    return { display, enter }
+    if (!raw) return { ...DEFAULT_PREFS }
+    return parseNewlinePrefs(JSON.parse(raw))
   } catch {
-    return { ...fallback }
+    return { ...DEFAULT_PREFS }
   }
 }
 
 export function saveShellEolPrefs(nodeId, slot, prefs, store) {
   if (!store || typeof store.setItem !== 'function') return
-  const display = DISPLAY_MODES.includes(prefs.display) ? prefs.display : 'auto'
-  const enter = ENTER_MODES.includes(prefs.enter) ? prefs.enter : 'cr'
-  store.setItem(storageKey(nodeId, slot), JSON.stringify({ display, enter }))
+  const p = parseNewlinePrefs(prefs)
+  store.setItem(storageKey(nodeId, slot), JSON.stringify(p))
+}
+
+/**
+ * 解析 nl_api query：绝对 URL 原样；以 / 开头走 origin+path（调用方自带挂载前缀）；
+ * 否则相对 appBase（与 shell WS 路径同算法）。
+ * appUrlFn(path, pathname) → 以 / 结尾的 base + rel。
+ */
+export function resolveNlApiUrl(nlApi, locationLike, appUrlFn) {
+  if (nlApi == null) return ''
+  const s = String(nlApi).trim()
+  if (!s) return ''
+  if (/^https?:\/\//i.test(s)) return s
+  const origin = (locationLike && locationLike.origin) || ''
+  const pathname = (locationLike && locationLike.pathname) || '/'
+  if (s.charAt(0) === '/') return origin + s
+  if (typeof appUrlFn === 'function') return origin + appUrlFn(s, pathname)
+  return origin + '/' + s.replace(/^\//, '')
+}
+
+function withTimeoutSignal(timeoutMs, outerSignal) {
+  const ac = new AbortController()
+  const ms = timeoutMs == null ? 15000 : timeoutMs
+  const timer = setTimeout(() => ac.abort(), ms)
+  if (outerSignal) {
+    if (outerSignal.aborted) ac.abort()
+    else outerSignal.addEventListener('abort', () => ac.abort(), { once: true })
+  }
+  return {
+    signal: ac.signal,
+    clear() { clearTimeout(timer) },
+  }
+}
+
+/**
+ * GET 端侧换行配置。失败返回 { ok:false }（404/超时/跨域/非 JSON），不抛错、不带凭据细节。
+ */
+export async function fetchNewlinePrefs(url, opts = {}) {
+  if (!url) return { ok: false, reason: 'no-url' }
+  const fetchFn = opts.fetch || globalThis.fetch
+  if (typeof fetchFn !== 'function') return { ok: false, reason: 'no-fetch' }
+  const to = withTimeoutSignal(opts.timeoutMs, opts.signal)
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+      signal: to.signal,
+    })
+    if (!res.ok) return { ok: false, reason: 'http', status: res.status }
+    let body
+    try {
+      body = await res.json()
+    } catch {
+      return { ok: false, reason: 'json' }
+    }
+    return { ok: true, prefs: parseNewlinePrefs(body) }
+  } catch {
+    return { ok: false, reason: 'network' }
+  } finally {
+    to.clear()
+  }
+}
+
+/**
+ * PUT 写回端侧。body 仅含 display_newline / enter_newline。
+ */
+export async function putNewlinePrefs(url, prefs, opts = {}) {
+  if (!url) return { ok: false, reason: 'no-url' }
+  const fetchFn = opts.fetch || globalThis.fetch
+  if (typeof fetchFn !== 'function') return { ok: false, reason: 'no-fetch' }
+  const p = parseNewlinePrefs(prefs)
+  const to = withTimeoutSignal(opts.timeoutMs, opts.signal)
+  try {
+    const res = await fetchFn(url, {
+      method: 'PUT',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      credentials: 'same-origin',
+      signal: to.signal,
+      body: JSON.stringify({
+        display_newline: p.display_newline,
+        enter_newline: p.enter_newline,
+      }),
+    })
+    if (!res.ok) return { ok: false, reason: 'http', status: res.status }
+    return { ok: true, prefs: p }
+  } catch {
+    return { ok: false, reason: 'network' }
+  } finally {
+    to.clear()
+  }
 }
 
 /**
@@ -127,8 +231,7 @@ export function createDisplayEolNormalizer(initialMode = 'auto') {
 
   /** 结束流时冲掉挂起的 CR（一般页面关闭前可选调用） */
   function flush() {
-    const out = flushPendingBareCR('')
-    return out
+    return flushPendingBareCR('')
   }
 
   return {
@@ -141,10 +244,10 @@ export function createDisplayEolNormalizer(initialMode = 'auto') {
   }
 }
 
-/** Enter：xterm onData 单独发 '\r' 时，按回车发送模式映射；其它按键原样。 */
-export function mapEnterKey(data, enterMode) {
+/** Enter：xterm onData 单独发 '\r' 时，按 enter_newline 映射；其它按键原样。 */
+export function mapEnterKey(data, enterNewline) {
   if (data !== '\r') return data
-  if (enterMode === 'lf') return '\n'
-  if (enterMode === 'crlf') return '\r\n'
+  if (enterNewline === 'lf') return '\n'
+  if (enterNewline === 'crlf') return '\r\n'
   return '\r'
 }

@@ -1,5 +1,5 @@
 /**
- * 串口终端行尾归一化 / 回车发送映射
+ * 串口终端行尾归一化 / 回车发送 / 端侧 prefs 钩子
  * 运行：node --test tests/shellEol.test.mjs（cwd=web）
  */
 import { describe, it } from 'node:test'
@@ -9,7 +9,12 @@ import {
   mapEnterKey,
   loadShellEolPrefs,
   saveShellEolPrefs,
+  parseNewlinePrefs,
+  resolveNlApiUrl,
+  fetchNewlinePrefs,
+  putNewlinePrefs,
   storageKey,
+  DEFAULT_PREFS,
 } from '../src/shellEol.js'
 
 function memStorage(seed = {}) {
@@ -134,17 +139,144 @@ describe('mapEnterKey', () => {
   })
 })
 
-describe('localStorage prefs', () => {
-  it('按 node_id+slot 读写', () => {
+describe('parseNewlinePrefs / localStorage 缓存', () => {
+  it('字段名为 display_newline / enter_newline', () => {
+    assert.deepEqual(
+      parseNewlinePrefs({ display_newline: 'normalize', enter_newline: 'lf' }),
+      { display_newline: 'normalize', enter_newline: 'lf' },
+    )
+  })
+
+  it('兼容旧缓存 display/enter', () => {
+    assert.deepEqual(
+      parseNewlinePrefs({ display: 'raw', enter: 'crlf' }),
+      { display_newline: 'raw', enter_newline: 'crlf' },
+    )
+  })
+
+  it('默认值 auto/cr', () => {
+    assert.deepEqual(parseNewlinePrefs(null), DEFAULT_PREFS)
+    assert.deepEqual(parseNewlinePrefs({}), DEFAULT_PREFS)
+  })
+
+  it('按 node_id+slot 读写缓存', () => {
     const store = memStorage()
-    saveShellEolPrefs('n1', 2, { display: 'normalize', enter: 'lf' }, store)
-    assert.equal(store.getItem(storageKey('n1', 2)), JSON.stringify({ display: 'normalize', enter: 'lf' }))
-    assert.deepEqual(loadShellEolPrefs('n1', 2, store), { display: 'normalize', enter: 'lf' })
-    assert.deepEqual(loadShellEolPrefs('n1', 1, store), { display: 'auto', enter: 'cr' })
+    saveShellEolPrefs('n1', 2, { display_newline: 'normalize', enter_newline: 'lf' }, store)
+    assert.equal(
+      store.getItem(storageKey('n1', 2)),
+      JSON.stringify({ display_newline: 'normalize', enter_newline: 'lf' }),
+    )
+    assert.deepEqual(loadShellEolPrefs('n1', 2, store), {
+      display_newline: 'normalize',
+      enter_newline: 'lf',
+    })
+    assert.deepEqual(loadShellEolPrefs('n1', 1, store), DEFAULT_PREFS)
   })
 
   it('非法值回落默认', () => {
-    const store = memStorage({ [storageKey('x', 1)]: '{"display":"nope","enter":"xx"}' })
-    assert.deepEqual(loadShellEolPrefs('x', 1, store), { display: 'auto', enter: 'cr' })
+    const store = memStorage({
+      [storageKey('x', 1)]: '{"display_newline":"nope","enter_newline":"xx"}',
+    })
+    assert.deepEqual(loadShellEolPrefs('x', 1, store), DEFAULT_PREFS)
+  })
+})
+
+describe('resolveNlApiUrl', () => {
+  const loc = { origin: 'http://host', pathname: '/tres201/shell.html' }
+  const appUrl = (path, pathname) => {
+    const base = pathname.endsWith('/') ? pathname : pathname.replace(/[^/]+$/, '')
+    return base + String(path).replace(/^\//, '')
+  }
+
+  it('绝对 URL 原样', () => {
+    assert.equal(
+      resolveNlApiUrl('https://x/y', loc, appUrl),
+      'https://x/y',
+    )
+  })
+
+  it('绝对 path 拼 origin（调用方自带挂载前缀）', () => {
+    assert.equal(
+      resolveNlApiUrl('/tres201/api/wirelog/nodes/n/ports/1/shell-newline', loc, appUrl),
+      'http://host/tres201/api/wirelog/nodes/n/ports/1/shell-newline',
+    )
+  })
+
+  it('相对 path 走 appBase', () => {
+    assert.equal(
+      resolveNlApiUrl('api/wirelog/nodes/n/ports/1/shell-newline', loc, appUrl),
+      'http://host/tres201/api/wirelog/nodes/n/ports/1/shell-newline',
+    )
+  })
+
+  it('空串 → 空', () => {
+    assert.equal(resolveNlApiUrl('', loc, appUrl), '')
+    assert.equal(resolveNlApiUrl(null, loc, appUrl), '')
+  })
+})
+
+describe('fetchNewlinePrefs / putNewlinePrefs', () => {
+  it('GET 成功解析端侧字段', async () => {
+    const calls = []
+    const fakeFetch = async (url, init) => {
+      calls.push({ url, init })
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { display_newline: 'normalize', enter_newline: 'crlf' }
+        },
+      }
+    }
+    const res = await fetchNewlinePrefs('http://h/api/nl', { fetch: fakeFetch, timeoutMs: 1000 })
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.prefs, { display_newline: 'normalize', enter_newline: 'crlf' })
+    assert.equal(calls[0].init.method, 'GET')
+    assert.equal(calls[0].init.credentials, 'same-origin')
+  })
+
+  it('GET 404 静默失败', async () => {
+    const fakeFetch = async () => ({ ok: false, status: 404, async json() { return {} } })
+    const res = await fetchNewlinePrefs('http://h/api/nl', { fetch: fakeFetch })
+    assert.equal(res.ok, false)
+    assert.equal(res.status, 404)
+  })
+
+  it('GET 超时/抛错 → network', async () => {
+    const fakeFetch = async () => { throw new Error('abort') }
+    const res = await fetchNewlinePrefs('http://h/api/nl', { fetch: fakeFetch })
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, 'network')
+  })
+
+  it('PUT 仅发送两字段且不回传 token', async () => {
+    const calls = []
+    const fakeFetch = async (url, init) => {
+      calls.push({ url, init })
+      return { ok: true, status: 200, async json() { return {} } }
+    }
+    const res = await putNewlinePrefs(
+      'http://h/api/nl',
+      { display_newline: 'raw', enter_newline: 'lf', token: 'secret' },
+      { fetch: fakeFetch },
+    )
+    assert.equal(res.ok, true)
+    assert.equal(calls[0].init.method, 'PUT')
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      display_newline: 'raw',
+      enter_newline: 'lf',
+    })
+  })
+
+  it('PUT 失败不抛错', async () => {
+    const fakeFetch = async () => ({ ok: false, status: 503, async json() { return {} } })
+    const res = await putNewlinePrefs('http://h/api/nl', DEFAULT_PREFS, { fetch: fakeFetch })
+    assert.equal(res.ok, false)
+    assert.equal(res.status, 503)
+  })
+
+  it('无 url → ok:false', async () => {
+    assert.equal((await fetchNewlinePrefs('')).ok, false)
+    assert.equal((await putNewlinePrefs('', DEFAULT_PREFS)).ok, false)
   })
 })
