@@ -18,12 +18,10 @@ from fastapi import (APIRouter, Body, Depends, Header, HTTPException, Response,
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal, get_session
-from app.config import settings as app_settings
 from app.domain import comres, comres_apply, serial_probe, wirelog
 from app.domain.catalog import DomainError
 from app.domain.comres import _parse_ip_port
 from app.domain.prober_uart import RAW_TCP_AUTH
-from app.domain.shell_flood import ShellFloodFilter, config_from_settings
 from app.models import Credential, Principal, WireLogNode, WireLogPortBinding
 from app.serial_tcp import SerialConfigError, parse_endpoint
 from app.utils import utcnow
@@ -472,14 +470,6 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
                 break
         return buf.decode("utf-8", "replace")
 
-    flood = ShellFloodFilter(config_from_settings(app_settings))
-
-    async def _send_out_filtered(text: str) -> None:
-        if not text:
-            return
-        for piece in flood.feed(text):
-            await send({"type": "out", "data": piece})
-
     try:
         if not RAW_TCP_AUTH:
             # 裸 TCP：连上即是串口字节流。送一个回车唤醒 shell 并吃掉可能残留的半行，
@@ -487,24 +477,28 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
             await loop.sock_sendall(sock, b"\r")
             await asyncio.sleep(0.2)
             tail = await read_until("", 0.3)
-            await _send_out_filtered(tail)
+            if tail:
+                await send({"type": "out", "data": tail})
             await send({"type": "status", "state": "ready",
                         "can_write": bool(can_write), "write_mode": write_mode,
                         "message": "" if can_write else write_reason})
         else:
             banner = await read_until("login:", 3.0)
-            await _send_out_filtered(banner)
+            if banner:
+                await send({"type": "out", "data": banner})
             if token:
                 await loop.sock_sendall(sock, (token + "\n").encode())
                 resp = await read_until("OK", SHELL_LOGIN_TIMEOUT_S)
-                await _send_out_filtered(resp)
+                if resp:
+                    await send({"type": "out", "data": resp})
                 if "OK" not in resp:
                     await send({"type": "status", "state": "login-failed",
                                 "message": "serialhub 登录失败（local_token 可能已轮换）"})
             if can_write:
                 await loop.sock_sendall(sock, b"WRITE\n")
                 resp = await read_until("WRITE OK", SHELL_LOGIN_TIMEOUT_S)
-                await _send_out_filtered(resp)
+                if resp:
+                    await send({"type": "out", "data": resp})
                 writable = "WRITE OK" in resp
                 await send({"type": "status",
                             "state": "ready" if writable else "readonly",
@@ -525,14 +519,10 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
         while True:
             chunk = await loop.sock_recv(sock, 4096)
             if not chunk:
-                for piece in flood.flush():
-                    await send({"type": "out", "data": piece})
                 await send({"type": "status", "state": "closed",
                             "message": "串口连接已关闭"})
                 return
-            text = chunk.decode("utf-8", "replace")
-            for piece in flood.feed(text):
-                await send({"type": "out", "data": piece})
+            await send({"type": "out", "data": chunk.decode("utf-8", "replace")})
 
     async def pump_in():
         while True:

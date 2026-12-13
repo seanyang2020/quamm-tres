@@ -217,14 +217,6 @@ class Settings(BaseSettings):
     # RES_BASELINE_AUTO_REFRESH=0 关闭 worker 每日 04:10 刷新
     baseline_auto_refresh: bool = True
 
-    # 串口 shell 下行洪水保护（设备固件刷屏时保护浏览器）
-    # RES_SHELL_FLOOD_ENABLED=0 关闭；仅折叠/限流向 WS 的展示，不影响上行写与对端 TCP
-    shell_flood_enabled: bool = True
-    shell_flood_fold_after: int = 2
-    shell_flood_max_lines_per_sec: float = 40.0
-    shell_flood_max_frame_bytes: int = 8192
-    shell_flood_fold_refresh_every: int = 100
-
 
 @lru_cache
 def get_settings() -> Settings:
