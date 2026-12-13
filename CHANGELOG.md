@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.20 — 串口终端换行/回车可配置 + 撤除下行洪水保护
+
+- **显示换行三档**：`shell.html` 关闭 `convertEol`，改流式归一化（可处理 CRLF 跨 chunk）：`auto`（默认，等价旧行为：裸 LF→CRLF、裸 CR 保持）、`normalize`（CR/LF/CRLF 一律 CRLF）、`raw`（透传）。只影响渲染，不改后端字节与落盘日志。
+- **回车发送三档**：`enter_newline` = `cr`（默认）/`lf`/`crlf`，只影响 Enter 键产生的字节。
+- **权威源在端侧**：值存 deskserialhub 端口配置（`display_newline` / `enter_newline`，跟 COM/SN 走，`PUT /api/ports/{sn}/params` 写入、`GET /api/ports` 输出）；TRES 新增 `GET/PUT /api/wirelog/nodes/{node}/ports/{slot}/shell-newline` 透传，不存第二份权威；浏览器本地立即生效 + localStorage 缓存 + 写回端侧，离线仅提示「仅本地生效」不回滚界面。
+- **撤除下行洪水保护**：删除 1.2.19 的 `shell_flood.py`（重复行折叠/40 行每秒限速/8KB 帧上限）及相关配置与测试，WS 下行 `{"type":"out","data":...}` 恢复原始字节直出，不折叠、不限速、不截断帧。
+- 文档：`docs/shell-newline.md`。
+
 ## 1.2.19 — 串口终端下行洪水保护
 
 - 现象：现场打开 COM3（deskserialhub 共享串口节点，115200）后 shell 终端被 `_alloc:` 持续刷屏，实测约 1.6 万行/秒、166 KB/s，远超 115200 的物理上限，来源为设备固件 debug 输出（非 TRES/hub 产生）。浏览器端因此长时间卡顿、白耗带宽。
