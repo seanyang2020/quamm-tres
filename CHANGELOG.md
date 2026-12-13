@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.19 — 串口终端下行洪水保护
+
+- 现象：现场打开 COM3（deskserialhub 共享串口节点，115200）后 shell 终端被 `_alloc:` 持续刷屏，实测约 1.6 万行/秒、166 KB/s，远超 115200 的物理上限，来源为设备固件 debug 输出（非 TRES/hub 产生）。浏览器端因此长时间卡顿、白耗带宽。
+- 新增 `app/domain/shell_flood.py`：`ShellFloodConfig` / `ShellFloodFilter`，在 shell WebSocket **下行**做三级抑制——连续重复行折叠成 `×N`、下行限速（默认 40 行/秒）、单帧 8 KB 上限；折叠计数提示每 100 行刷新一次。
+- `app/api/wirelog_router.py` 的 shell 下行统一走 `_send_out_filtered` / `flood.feed` / `flood.flush`；**只影响显示**，上行写入与对端 TCP 原始字节不受影响，日志落盘逻辑不变。
+- `app/config.py` 新增 `shell_flood_enabled`、`shell_flood_fold_after=2`、`shell_flood_max_lines_per_sec=40.0`、`shell_flood_max_frame_bytes=8192`、`shell_flood_fold_refresh_every=100`。
+- 离线重放同量级字节，下行字节削减约 99.85%。新增 `tests/test_shell_flood.py`。
+
 ## 1.2.18 — 数据维护：显示「上次清理」时间与条数
 
 - 后台 `comres_prune` 每 60s 自动跑一次（`comres_prune_interval_s`），原来只有「清理无效资源」按钮且点了永远 0 条，容易被误认为没生效。
