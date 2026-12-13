@@ -10,6 +10,8 @@ import json
 import logging
 import secrets
 import socket as _socket
+import urllib.error
+import urllib.request
 
 from fastapi import (APIRouter, Body, Depends, Header, HTTPException, Response,
                      WebSocket)
@@ -28,6 +30,13 @@ from app.utils import utcnow
 from app import web_auth
 
 logger = logging.getLogger(__name__)
+
+# 端侧 deskserialhub 换行设置透传（短超时，避免拖住 TRES 请求）
+_SHELL_NL_CONNECT_TIMEOUT_S = 3.0
+_SHELL_NL_READ_TIMEOUT_S = 3.0
+_SHELL_NL_HTTP_TIMEOUT_S = _SHELL_NL_CONNECT_TIMEOUT_S + _SHELL_NL_READ_TIMEOUT_S
+_DISPLAY_NEWLINE_VALUES = frozenset({"auto", "normalize", "raw"})
+_ENTER_NEWLINE_VALUES = frozenset({"cr", "lf", "crlf"})
 
 
 def _mark_shell_online_after_tcp(node_id: str, slot: int) -> None:
@@ -589,6 +598,364 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
             await ws.close()
         except Exception:                        # noqa: BLE001
             pass
+
+
+# ---------------- 端侧换行设置透传（deskserialhub /api/ports → TRES → shell.html）
+
+def _shell_nl_ident(identity: web_auth.WebIdentity) -> dict:
+    return {
+        "email": identity.email,
+        "role": identity.role,
+        "principal_id": identity.principal_id,
+        "credential_id": identity.credential_id,
+    }
+
+
+def _shell_nl_hub_base(node: WireLogNode) -> str | None:
+    """解析 deskserialhub HTTP 基址；不回显 token。"""
+    cfg = node.config_json if isinstance(node.config_json, dict) else {}
+    host = (
+        str(cfg.get("advertise_host") or "").strip()
+        or str(cfg.get("console_host") or "").strip()
+        or (node.ip or "").strip()
+    )
+    if not host:
+        return None
+    raw_port = cfg.get("http_port")
+    try:
+        http_port = int(raw_port) if raw_port not in (None, "") else 8787
+    except (TypeError, ValueError):
+        http_port = 8787
+    return f"http://{host}:{http_port}"
+
+
+def _shell_nl_local_token(node: WireLogNode) -> str:
+    caps = _caps_dict(node)
+    return str(caps.get("local_token") or "").strip()
+
+
+def _shell_nl_http(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    payload: dict | None = None,
+) -> tuple[int, object | None, str | None]:
+    """短超时调端侧 HTTP。返回 (status, json_or_None, error_message)。
+
+    凭据只用于请求头，不得写入日志/响应。
+    """
+    data = None
+    headers = {
+        "Accept": "application/json",
+        "X-Auth-Token": token,
+        "Authorization": "Bearer " + token,
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(  # noqa: S310 - 内网节点
+            req, timeout=_SHELL_NL_HTTP_TIMEOUT_S
+        ) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            status = int(getattr(resp, "status", None) or resp.getcode() or 200)
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+        body = None
+        if raw.strip():
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = None
+        msg = None
+        if isinstance(body, dict):
+            msg = body.get("message") or body.get("error") or body.get("detail")
+        if not msg:
+            msg = (raw.strip()[:160] if raw.strip() else None) or f"HTTP {exc.code}"
+        return int(exc.code), body, str(msg)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, None, f"端侧不可达: {exc}"
+
+    if not raw.strip():
+        return status, None, None
+    try:
+        return status, json.loads(raw), None
+    except ValueError:
+        return status, None, f"端侧返回非 JSON: {raw[:120]}"
+
+
+def _shell_nl_ports_list(body: object | None) -> list:
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        ports = body.get("ports")
+        if isinstance(ports, list):
+            return ports
+    return []
+
+
+def _shell_nl_port_com(port: dict) -> str:
+    raw = (
+        port.get("com")
+        or port.get("com_name")
+        or port.get("port_name")
+        or port.get("name")
+        or port.get("tty")
+        or ""
+    )
+    return str(raw).strip()
+
+
+def _shell_nl_find_port(ports: list, com_name: str) -> dict | None:
+    want = (com_name or "").strip().lower()
+    if not want:
+        return None
+    for p in ports:
+        if not isinstance(p, dict):
+            continue
+        if _shell_nl_port_com(p).lower() == want:
+            return p
+    return None
+
+
+def _shell_nl_pick_fields(port: dict) -> tuple[str, str]:
+    display = str(port.get("display_newline") or "auto").strip().lower()
+    enter = str(port.get("enter_newline") or "cr").strip().lower()
+    if display not in _DISPLAY_NEWLINE_VALUES:
+        display = "auto"
+    if enter not in _ENTER_NEWLINE_VALUES:
+        enter = "cr"
+    return display, enter
+
+
+def _shell_nl_resolve_port(
+    session: Session, node_id: str, slot: int
+) -> tuple[WireLogNode, WireLogPortBinding, str, str, dict]:
+    """定位节点/绑定/com_name，并 GET 端侧 /api/ports 找到匹配端口。
+
+    成功返回 (node, binding, hub_base, token, port_obj)。
+    失败直接抛 HTTPException / 返回 JSONResponse 经由调用方处理——此处统一 raise。
+    """
+    node = session.get(WireLogNode, node_id)
+    if node is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "NODE_NOT_FOUND", "message": f"节点不存在: {node_id}"},
+        )
+    binding = (
+        session.query(WireLogPortBinding)
+        .filter_by(node_id=node_id, slot=int(slot))
+        .one_or_none()
+    )
+    if binding is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "BINDING_NOT_FOUND",
+                "message": f"端口不存在: node={node_id} slot={int(slot)}",
+            },
+        )
+    com_name = (binding.com_name or "").strip()
+    if not com_name:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "COM_NAME_MISSING",
+                "message": "绑定缺少 com_name，无法匹配端侧端口",
+            },
+        )
+
+    hub_base = _shell_nl_hub_base(node)
+    token = _shell_nl_local_token(node)
+    if not hub_base or not token:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ENDPOINT_UNREACHABLE",
+                "message": "节点未上报 hub 地址或 local_token，无法读端侧换行设置",
+            },
+        )
+
+    status, body, err = _shell_nl_http("GET", f"{hub_base}/api/ports", token)
+    if status == 0:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "ENDPOINT_UNREACHABLE", "message": err or "端侧不可达"},
+        )
+    if status < 200 or status >= 300:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "ENDPOINT_ERROR",
+                "message": err or f"端侧 GET /api/ports 失败 (HTTP {status})",
+            },
+        )
+    if err and body is None:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "ENDPOINT_ERROR", "message": err},
+        )
+
+    ports = _shell_nl_ports_list(body)
+    port = _shell_nl_find_port(ports, com_name)
+    if port is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PORT_NOT_MATCHED",
+                "message": f"端侧 /api/ports 中未找到 com_name={com_name}",
+            },
+        )
+    sn = str(port.get("sn") or "").strip()
+    if not sn:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PORT_SN_MISSING",
+                "message": f"端侧端口 {com_name} 缺少 sn，无法写 params",
+            },
+        )
+    return node, binding, hub_base, token, port
+
+
+@router.get("/nodes/{node_id}/ports/{slot}/shell-newline")
+def get_shell_newline(
+    node_id: str,
+    slot: int,
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_login),
+):
+    """透传读端侧换行设置；端侧权威，TRES 不落库、不编造默认值冒充。"""
+    _ = identity  # 登录即可读
+    try:
+        _node, _binding, _base, _token, port = _shell_nl_resolve_port(
+            session, node_id, int(slot)
+        )
+    except HTTPException:
+        raise
+    display, enter = _shell_nl_pick_fields(port)
+    sn = str(port.get("sn") or "").strip()
+    return {
+        "display_newline": display,
+        "enter_newline": enter,
+        "source": "endpoint",
+        "sn": sn,
+    }
+
+
+@router.put("/nodes/{node_id}/ports/{slot}/shell-newline")
+def put_shell_newline(
+    node_id: str,
+    slot: int,
+    payload: dict = Body(default={}),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_login),
+):
+    """透传写端侧换行设置；鉴权口径与 shell can_write 一致（节点授权 + 租约）。"""
+    node = session.get(WireLogNode, node_id)
+    if node is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "NODE_NOT_FOUND", "message": f"节点不存在: {node_id}"},
+        )
+    binding = (
+        session.query(WireLogPortBinding)
+        .filter_by(node_id=node_id, slot=int(slot))
+        .one_or_none()
+    )
+    if binding is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "BINDING_NOT_FOUND",
+                "message": f"端口不存在: node={node_id} slot={int(slot)}",
+            },
+        )
+
+    ident = _shell_nl_ident(identity)
+    node_ok, write_mode, write_reason = _shell_write_access(session, node)
+    lease_ok, lease_mode, lease_reason = _shell_lease_write_access(
+        session, binding, ident
+    )
+    can_write = bool(node_ok and lease_ok)
+    if not can_write:
+        reason = lease_reason if not lease_ok else write_reason
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "SHELL_WRITE_DENIED",
+                "message": reason or "无写权限",
+                "write_mode": lease_mode if not lease_ok else write_mode,
+            },
+        )
+
+    payload = payload or {}
+    display = str(payload.get("display_newline") or "").strip().lower()
+    enter = str(payload.get("enter_newline") or "").strip().lower()
+    if display not in _DISPLAY_NEWLINE_VALUES or enter not in _ENTER_NEWLINE_VALUES:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_NEWLINE",
+                "message": (
+                    "display_newline 须为 auto|normalize|raw；"
+                    "enter_newline 须为 cr|lf|crlf"
+                ),
+            },
+        )
+
+    _node, _binding, hub_base, token, port = _shell_nl_resolve_port(
+        session, node_id, int(slot)
+    )
+    sn = str(port.get("sn") or "").strip()
+    body = {"display_newline": display, "enter_newline": enter}
+    status, resp_body, err = _shell_nl_http(
+        "PUT", f"{hub_base}/api/ports/{sn}/params", token, payload=body
+    )
+    if status == 0:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "ENDPOINT_UNREACHABLE", "message": err or "端侧不可达"},
+        )
+    if status < 200 or status >= 300:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "ENDPOINT_REJECTED",
+                "message": err or f"端侧拒绝写入 (HTTP {status})",
+            },
+        )
+
+    # 优先用端侧回显；否则用请求值
+    out_display, out_enter = display, enter
+    if isinstance(resp_body, dict):
+        if resp_body.get("display_newline") is not None:
+            out_display = str(resp_body.get("display_newline")).strip().lower() or display
+        if resp_body.get("enter_newline") is not None:
+            out_enter = str(resp_body.get("enter_newline")).strip().lower() or enter
+        # 有的端侧把字段嵌在 port / params 下
+        nested = resp_body.get("port") or resp_body.get("params")
+        if isinstance(nested, dict):
+            if nested.get("display_newline") is not None:
+                out_display = str(nested.get("display_newline")).strip().lower() or display
+            if nested.get("enter_newline") is not None:
+                out_enter = str(nested.get("enter_newline")).strip().lower() or enter
+    if out_display not in _DISPLAY_NEWLINE_VALUES:
+        out_display = display
+    if out_enter not in _ENTER_NEWLINE_VALUES:
+        out_enter = enter
+    return {
+        "display_newline": out_display,
+        "enter_newline": out_enter,
+        "source": "endpoint",
+        "sn": sn,
+    }
 
 
 # ------------------------------------ v0.32 TCP COM 资源接入（PC 宿主 / 独立串口设备）

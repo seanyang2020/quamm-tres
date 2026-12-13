@@ -7,7 +7,7 @@
 | 层级 | 角色 |
 |------|------|
 | **deskserialhub 本机端口配置** | **权威来源**（端侧任务 t1656） |
-| TRES | 镜像 / 透传代理（接口随后补） |
+| **TRES 透传** | `GET/PUT …/shell-newline`（不落库） |
 | 浏览器 `localStorage` | **仅缓存**（离线/代理未就绪时占位） |
 
 字段与端侧严格对齐：
@@ -16,6 +16,62 @@
 - `enter_newline`: `"cr"` \| `"lf"` \| `"crlf"`，默认 `"cr"`
 
 缓存键：`tres-shell-eol:<node_id>:<slot>`，JSON 使用上述字段名（读时兼容旧键 `display` / `enter`）。
+
+## 权威链与接口
+
+权威链：**端侧 deskserialhub 端口配置 → TRES 透传 → 浏览器 localStorage 缓存**。TRES **不**在数据库存这两字段；端侧不可达时 **不**编造默认值冒充端侧，客户端退回本地缓存。
+
+开页：`App.vue` 的 `openWlShell` 给 `shell.html` 带上相对路径
+`nl_api=api/wirelog/nodes/<node_id>/ports/<slot>/shell-newline`（无 host；由 `resolveNlApiUrl` 拼 base）。
+
+鉴权与串口 shell 一致：登录会话；GET 至少 read；PUT 须节点已授权 **且** 通过 `_shell_write_access` + `_shell_lease_write_access`（与 shell `can_write` 同口径，不可放宽）。
+
+### GET `/api/wirelog/nodes/{node_id}/ports/{slot}/shell-newline`
+
+TRES：用节点 `local_token` 调端侧 `GET /api/ports`，按 binding.`com_name` 匹配端口，取 `sn` 与两字段。
+
+成功 200：
+
+```json
+{
+  "display_newline": "auto",
+  "enter_newline": "cr",
+  "source": "endpoint",
+  "sn": "USB-SN-001"
+}
+```
+
+| 情况 | 状态 | body |
+|------|------|------|
+| 未登录 | 401 | 会话失效 |
+| 节点/绑定不存在 | 404 | `NODE_NOT_FOUND` / `BINDING_NOT_FOUND` |
+| binding 无 com_name，或端侧 ports 无匹配 / 无 sn | 409 | `COM_NAME_MISSING` / `PORT_NOT_MATCHED` / `PORT_SN_MISSING` |
+| 端侧不可达 / 无 token | 503 | `{ "code": "ENDPOINT_UNREACHABLE", "message": "…" }` |
+
+客户端：503/超时/非 2xx → **静默**保持 localStorage（或默认），不把 TRES 编造值当权威。
+
+### PUT `/api/wirelog/nodes/{node_id}/ports/{slot}/shell-newline`
+
+请求体：
+
+```json
+{
+  "display_newline": "normalize",
+  "enter_newline": "lf"
+}
+```
+
+TRES：先定位 `sn`，再 `PUT /api/ports/{sn}/params`；成功回写后的值（含 `source`/`sn`）。
+
+| 情况 | 状态 |
+|------|------|
+| 未登录 | 401 |
+| 无写权（未授权 / 无租约） | 403 `SHELL_WRITE_DENIED` |
+| 枚举非法 | 400 `INVALID_NEWLINE` |
+| 端侧拒绝 | 502 `ENDPOINT_REJECTED` |
+| 端侧超时/不可达 | 503 `ENDPOINT_UNREACHABLE` |
+
+客户端：PUT 失败 hint「未保存到端侧…」，**不回滚**下拉。
 
 ## 为什么只在渲染层做归一化
 
