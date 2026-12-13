@@ -6594,14 +6594,17 @@ async function openWlShell(row) {
     || wlDetailId.value
     || (wlDetail.value && wlDetail.value.node_id)
   if (!nodeId) { ElMessage.warning('请先打开节点详情或选择带 node_id 的资源'); return }
+  const slot = String(Number((row && row.slot) || 1))
   const q = new URLSearchParams({
     node_id: nodeId,
-    slot: String(Number((row && row.slot) || 1)),
+    slot,
     name: (row && (row.com || row.com_name))
       || (wlDetail.value && wlDetail.value.display_name)
       || nodeId,
     tty: (row && (row.tty || row.com || row.com_name)) || '',
     baud: String((row && row.baud) || ''),
+    // 相对 app base；shell.html 自行拼 base，勿带 host
+    nl_api: `api/wirelog/nodes/${nodeId}/ports/${slot}/shell-newline`,
   })
   const rel = appUrl('shell.html?' + q.toString(), window.location.pathname)
   const url = new URL(rel, window.location.origin).href
