@@ -7,6 +7,7 @@
 - `app/api/wirelog_router.py` 的 shell 下行统一走 `_send_out_filtered` / `flood.feed` / `flood.flush`；**只影响显示**，上行写入与对端 TCP 原始字节不受影响，日志落盘逻辑不变。
 - `app/config.py` 新增 `shell_flood_enabled`、`shell_flood_fold_after=2`、`shell_flood_max_lines_per_sec=40.0`、`shell_flood_max_frame_bytes=8192`、`shell_flood_fold_refresh_every=100`。
 - 离线重放同量级字节，下行字节削减约 99.85%。新增 `tests/test_shell_flood.py`。
+- **1.2.20 已撤除**（策略性修复，改为保证真实数据原样可达）：删除 `shell_flood.py` / 相关配置与测试，WS 下行 `{"type":"out","data":...}` 恢复原始字节直出，不折叠、不限速、不截断帧。
 
 ## 1.2.18 — 数据维护：显示「上次清理」时间与条数
 
