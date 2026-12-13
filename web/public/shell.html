@@ -21,11 +21,14 @@
   #state.err { background: #7c2626; color: #ffd7d7; }
   #state.busy { background: #26406b; color: #d7e8ff; }
   #spacer { flex: 1 1 auto; }
-  button {
+  button, select {
     background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px;
     padding: 3px 10px; font-size: 12px; cursor: pointer;
   }
-  button:hover { background: #30363d; color: #fff; }
+  button:hover, select:hover { background: #30363d; color: #fff; }
+  select { padding-right: 4px; max-width: 9.5em; }
+  .bar-field { display: inline-flex; align-items: center; gap: 4px; color: #8b949e; }
+  .bar-field label { cursor: default; }
   #term { flex: 1 1 auto; min-height: 0; padding: 4px 6px; box-sizing: border-box; }
   #hint { flex: 0 0 auto; padding: 4px 12px; font-size: 12px; color: #8b949e; background: #161b22; border-top: 1px solid #30363d; }
   #debug {
@@ -41,6 +44,22 @@
   <span id="ep"></span>
   <span id="state" class="busy">连接中…</span>
   <span id="spacer"></span>
+  <span class="bar-field">
+    <label for="selDisplayEol">显示换行</label>
+    <select id="selDisplayEol" title="仅影响本页渲染，不改串口原始字节与落盘日志">
+      <option value="auto">自动</option>
+      <option value="normalize">全归一</option>
+      <option value="raw">原样</option>
+    </select>
+  </span>
+  <span class="bar-field">
+    <label for="selEnterEol">回车发送</label>
+    <select id="selEnterEol" title="仅映射 Enter 键发出的字节">
+      <option value="cr">CR(\r)</option>
+      <option value="lf">LF(\n)</option>
+      <option value="crlf">CRLF(\r\n)</option>
+    </select>
+  </span>
   <button id="btnReconnect" title="重新连接该路串口">重连</button>
   <button id="btnClear" title="清屏（不影响串口）">清屏</button>
   <button id="btnClose" title="断开串口连接">断开</button>
@@ -52,7 +71,16 @@
 
 <script src="vendor/xterm.js"></script>
 <script src="vendor/addon-fit.js"></script>
-<script>
+<script type="module">
+import {
+  createDisplayEolNormalizer,
+  mapEnterKey,
+  loadShellEolPrefs,
+  saveShellEolPrefs,
+  DISPLAY_LABELS,
+  ENTER_LABELS,
+} from './shellEol.js';
+
 (function () {
   // 与 web/src/appBase.js 同算法（本页不经打包器，必须内联）
   function appBase(pathname) {
@@ -86,6 +114,13 @@
   var epEl = document.getElementById('ep');
   var hintEl = document.getElementById('hint');
   var debugEl = document.getElementById('debug');
+  var selDisplay = document.getElementById('selDisplayEol');
+  var selEnter = document.getElementById('selEnterEol');
+
+  var prefs = loadShellEolPrefs(nodeId, slot, localStorage);
+  selDisplay.value = prefs.display;
+  selEnter.value = prefs.enter;
+  var eolNorm = createDisplayEolNormalizer(prefs.display);
 
   function setState(text, cls) {
     stateEl.textContent = text;
@@ -109,8 +144,9 @@
     return;
   }
 
+  // convertEol:false — 行尾由 eolNorm 在 term.write 前处理（仅渲染）
   var term = new Terminal({
-    convertEol: true,
+    convertEol: false,
     cursorBlink: true,
     fontSize: 13,
     fontFamily: 'Consolas, Menlo, "DejaVu Sans Mono", monospace',
@@ -145,14 +181,38 @@
   var canWrite = false;
   var closingByUser = false;
 
+  function writeOut(data) {
+    term.write(eolNorm.push(data));
+  }
+
   function updateHint() {
-    hintEl.textContent = canWrite
+    var dLabel = DISPLAY_LABELS[selDisplay.value] || selDisplay.value;
+    var eLabel = ENTER_LABELS[selEnter.value] || selEnter.value;
+    var modeHint = '显示换行=' + dLabel + ' · 回车发送=' + eLabel;
+    hintEl.textContent = (canWrite
       ? '可写：键盘输入直接写入串口。'
-      : '节点未授权，只读：可以看输出，不能输入。';
+      : '节点未授权，只读：可以看输出，不能输入。') + ' ' + modeHint;
   }
   updateHint();
 
+  function persistPrefs() {
+    saveShellEolPrefs(nodeId, slot, {
+      display: selDisplay.value,
+      enter: selEnter.value,
+    }, localStorage);
+    updateHint();
+  }
+
+  selDisplay.onchange = function () {
+    eolNorm.setMode(selDisplay.value);
+    persistPrefs();
+  };
+  selEnter.onchange = function () {
+    persistPrefs();
+  };
+
   // xterm Backspace 默认发 DEL(\x7f)，多数串口 shell erase=BS(\x08)（对齐 serial-bridge lsb）
+  // Enter 默认发 \r，按「回车发送」映射；其它按键原样
   term.onData(function (data) {
     if (!canWrite) {
       setState('只读，输入已忽略', 'ro');
@@ -160,6 +220,7 @@
     }
     if (!ws || ws.readyState !== 1) return;
     if (data === '\u007f') data = '\u0008';
+    else data = mapEnterKey(data, selEnter.value);
     ws.send(JSON.stringify({ type: 'data', data: data }));
   });
 
@@ -188,7 +249,7 @@
       var m;
       try { m = JSON.parse(ev.data); } catch (e) { m = { type: 'out', data: ev.data }; }
       if (m.type === 'out') {
-        term.write(m.data);
+        writeOut(m.data);
       } else if (m.type === 'status') {
         if (typeof m.can_write === 'boolean') { canWrite = m.can_write; updateHint(); }
         if (m.endpoint) epEl.textContent = m.endpoint;
