@@ -1317,6 +1317,9 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding.shell_ip = str(port.get("shell_ip") or port.get("ip")).strip()
     if "shell_reachable" in port:
         binding.shell_reachable = bool(port["shell_reachable"])
+    if port.get("link_state") is not None:
+        ls = str(port.get("link_state") or "").strip().lower() or None
+        binding.link_state = ls
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
@@ -1488,6 +1491,11 @@ def _bulk_upsert_comres_bindings(
         else:
             shell_reachable = False if is_new else bool(binding.shell_reachable)
 
+        if port.get("link_state") is not None:
+            link_state = str(port.get("link_state") or "").strip().lower() or None
+        else:
+            link_state = None if is_new else getattr(binding, "link_state", None)
+
         if port.get("probe") is not None:
             probe_json = json.dumps(port["probe"], ensure_ascii=False)[:8000]
         else:
@@ -1554,6 +1562,7 @@ def _bulk_upsert_comres_bindings(
             "shell_mac": shell_mac,
             "shell_ip": shell_ip,
             "shell_reachable": shell_reachable,
+            "link_state": link_state,
             "fingerprint_json": fingerprint_json,
             "last_checked_at": now,
             "bound_device_id": None if is_new else binding.bound_device_id,
@@ -1598,6 +1607,7 @@ def _bulk_upsert_comres_bindings(
                 "shell_mac": excluded.shell_mac,
                 "shell_ip": excluded.shell_ip,
                 "shell_reachable": excluded.shell_reachable,
+                "link_state": excluded.link_state,
                 "fingerprint_json": excluded.fingerprint_json,
                 "last_checked_at": excluded.last_checked_at,
                 "reach_ok": excluded.reach_ok,
@@ -2442,9 +2452,11 @@ def _ports_response(items: list) -> list[dict]:
             "health_state": b.health_state,
             "bound_device_id": view["bound_device_id"],
         }
-        # 有值才带 reach_ok，避免污染老契约
+        # 有值才带 reach_ok / link_state，避免污染老契约
         if b.reach_ok is not None:
             row["reach_ok"] = bool(b.reach_ok)
+        if getattr(b, "link_state", None):
+            row["link_state"] = b.link_state
         out.append(row)
     return out
 
@@ -2478,8 +2490,12 @@ def _write_reach_row(
     reach_error: str | None,
     reach_checked_at,
 ) -> None:
-    """独立短会话：单条 UPDATE reach_* + 立即 commit。异常上抛由调用方吞掉。"""
+    """独立短会话：单条 UPDATE reach_* + 立即 commit。异常上抛由调用方吞掉。
+
+    reach_ok=True 时事件驱动恢复绑定的 offline 设备。
+    """
     from app.db import SessionLocal
+    from app.domain import serial_link as serial_link_svc
 
     s = SessionLocal()
     try:
@@ -2492,6 +2508,17 @@ def _write_reach_row(
                 reach_checked_at=reach_checked_at,
             )
         )
+        if reach_ok:
+            binding = s.get(WireLogPortBinding, int(binding_id))
+            if binding is not None:
+                # 刷新 ORM 上的 reach_ok，供判活使用
+                binding.reach_ok = True
+                binding.reach_error = reach_error
+                binding.reach_checked_at = reach_checked_at
+                node = s.get(WireLogNode, binding.node_id)
+                serial_link_svc.maybe_recover_binding_device(
+                    s, binding, node, actor="system", reason="reach_ok",
+                )
         s.commit()
     except Exception:
         s.rollback()
@@ -2691,6 +2718,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
             session, node, ports_in, node.ip,
         )
         from app.domain import node_res as node_res_svc
+        from app.domain import serial_link as serial_link_svc
         for binding, port in zip(touched, ports_in):
             if isinstance(binding, dict):
                 matches.append({
@@ -2702,7 +2730,10 @@ def register(session: Session, token: str, payload: dict) -> dict:
             node_res_svc.clear_tcp_com_detached(binding)
             m = _apply_auto_match(session, binding, port, node.ip)
             matches.append(m)
-
+            serial_link_svc.maybe_recover_binding_device(
+                session, binding, node, port=port,
+                actor="system", reason="register_link_ok",
+            )
         real_bindings = [b for b in touched if not isinstance(b, dict)]
         if ports_in:
             _mark_absent_ports_offline(session, node.node_id, real_bindings)
@@ -2777,11 +2808,18 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
             touched, _probe = _bulk_upsert_comres_bindings(
                 session, node, ports_in, node.ip,
             )
+            from app.domain import serial_link as serial_link_svc
+
             for binding, port in zip(touched, ports_in):
                 if isinstance(binding, dict):
                     continue
                 # 真实租用保持；auto 占位续 TTL；未占位则匹配
                 _apply_auto_match(session, binding, port, node.ip)
+                # t1661：链路 ok 时事件驱动恢复 offline 设备（不等巡检）
+                serial_link_svc.maybe_recover_binding_device(
+                    session, binding, node, port=port,
+                    actor="system", reason="heartbeat_link_ok",
+                )
 
             real_bindings = [b for b in touched if not isinstance(b, dict)]
             _mark_absent_ports_offline(session, node.node_id, real_bindings)

@@ -41,6 +41,7 @@ def _mark_shell_online_after_tcp(node_id: str, slot: int) -> None:
     """TCP 连上后独立短事务自愈 shell_reachable（不影响 ws 主流程）。
 
     失败静默（仅 warning）；不得复用 ws 生命周期内的 session。
+    t1661：会话开始即事件驱动恢复绑定的 offline 设备。
     """
     s = SessionLocal()
     try:
@@ -51,6 +52,12 @@ def _mark_shell_online_after_tcp(node_id: str, slot: int) -> None:
         binding.shell_reachable = True
         binding.health_state = "online"
         binding.last_checked_at = utcnow()
+        from app.domain import serial_link as serial_link_svc
+
+        node = s.get(WireLogNode, node_id)
+        serial_link_svc.maybe_recover_binding_device(
+            s, binding, node, actor="system", reason="shell_session_start",
+        )
         s.commit()
     except Exception:  # noqa: BLE001 - 自愈不得打断 shell
         logger.warning(

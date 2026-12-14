@@ -197,6 +197,11 @@ _WL_REACH_COLUMNS = {
     "reach_checked_at": "DATETIME",
 }
 
+# t1661：hub 可选 link_state（字段只增；旧节点缺省 → 判活退回 reach_ok/shell）
+_WL_LINK_STATE_COLUMNS = {
+    "link_state": "VARCHAR(16)",
+}
+
 # t981：standalone 设备指纹（fp.v1 JSON，可空）
 _WL_FP_COLUMNS = {
     "fingerprint_json": "TEXT",
@@ -268,6 +273,7 @@ def migrate(session: Session) -> None:
     _ensure_columns(session, "wl_port_binding", _WL_PORT_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_COMRES_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_REACH_COLUMNS)
+    _ensure_columns(session, "wl_port_binding", _WL_LINK_STATE_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_FP_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_PROBE_STREAK_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_DETACH_COLUMNS)

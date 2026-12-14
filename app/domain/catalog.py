@@ -51,6 +51,7 @@ from app.models import (
     SerialAction,
     SerialLogCursor,
     SerialState,
+    WireLogNode,
     WireLogPortBinding,
 )
 from app.runtime_config import get_runtime_value
@@ -60,6 +61,12 @@ logger = logging.getLogger("quamm-res.catalog")
 
 # 端口健康态：这些视为不可开串口（与 COMRes 灰显口径对齐）
 _SERIAL_BAD_HEALTH = frozenset({"offline", "no_listen"})
+
+
+def _device_status_reason(session: Session, d: Device) -> str:
+    from app.domain.serial_link import device_status_reason
+
+    return device_status_reason(session, d)
 
 
 def _binding_serial_openable(b: WireLogPortBinding) -> bool:
@@ -535,6 +542,8 @@ def _public_device(
         "last_seen_at": d.last_seen_at.isoformat() if d.last_seen_at else None,
         "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
         "last_probe_error": d.last_probe_error or None,
+        # t1661：前端区分 offline 原因（ok/node_offline/endpoint_unreachable/…）
+        "status_reason": _device_status_reason(session, d),
         "share_scope": d.share_scope or "shared",
         "locked": bool(d.locked),
         # Agent 视图脱敏：不暴露占用者 / 租约细节
@@ -861,6 +870,100 @@ def _firmware_summary(session: Session, d: Device, os_result: dict | None = None
     }
 
 
+def _device_probe_serial_registered(
+    session: Session, d: Device, *, actor_email: str,
+) -> dict:
+    """source=serial：优先 hub /api/ports 缓存（TTL 600s），过期才 probe-serial。"""
+    from app.domain import serial_link, serial_probe
+
+    binding = serial_link.primary_binding_for_device(session, d.device_id)
+    if binding is None:
+        raise DomainError("NO_BINDING", f"设备 {d.device_id} 没有串口绑定，无法探测")
+
+    hub_port = serial_link.fetch_hub_port_for_binding(session, binding)
+    if hub_port is not None and serial_link.hub_probe_is_fresh(hub_port):
+        out = serial_link.apply_hub_probe_cache_to_device(
+            session, d, binding, hub_port, actor_email=actor_email,
+        )
+        session.commit()
+        return out
+
+    # 缓存过期/无记录 → 走 probe-serial（直连 TCP COM）
+    probe = serial_probe.probe_binding(
+        session, binding.node_id, binding.slot, actor=actor_email,
+    )
+    level = str(probe.get("level") or "L0")
+    reachable = level == HealthLevel.L3
+    from app.domain.serial_link import binding_link_ok
+
+    node = session.get(WireLogNode, binding.node_id)
+    link_ok = binding_link_ok(binding, node)
+    before = d.status
+    promoted, demoted = False, False
+    d.last_probe_at = utcnow()
+    if reachable:
+        d.health_level = HealthLevel.L3
+        d.consecutive_failures = 0
+        d.last_seen_at = utcnow()
+        d.last_probe_error = None
+        if before in (DeviceStatus.PENDING, DeviceStatus.OFFLINE) and not bool(d.locked):
+            d.status = (
+                DeviceStatus.OCCUPIED
+                if _has_active_lease(session, d.device_id)
+                else DeviceStatus.AVAILABLE
+            )
+            promoted = True
+        if probe.get("identity"):
+            serial_link.apply_fingerprint_fields(
+                d,
+                {"identity": probe.get("identity"), "system": probe.get("system") or {}},
+            )
+    else:
+        d.last_probe_error = f"serial_probe:{level}"[:512]
+        if link_ok:
+            # 链路 ok：不因 probe 失败打 offline
+            if (d.health_level or "") == HealthLevel.L0:
+                d.health_level = HealthLevel.L3
+            if before == DeviceStatus.OFFLINE:
+                serial_link.recover_device_if_offline(
+                    session, d.device_id, actor=actor_email, reason="probe_serial_link_ok",
+                )
+                promoted = d.status != DeviceStatus.OFFLINE
+        else:
+            d.health_level = HealthLevel.L0
+            d.consecutive_failures = (d.consecutive_failures or 0) + 1
+            if before == DeviceStatus.AVAILABLE and not _has_active_lease(session, d.device_id):
+                d.status = DeviceStatus.OFFLINE
+                demoted = True
+
+    audit.record(
+        session, actor=actor_email, action="device_probe", device_id=d.device_id,
+        detail={
+            "level": d.health_level, "promoted": promoted, "demoted": demoted,
+            "source": d.source, "manual": True, "via": "probe_serial",
+            "error": d.last_probe_error, "serial_level": level,
+        },
+    )
+    session.commit()
+    return {
+        "device_id": d.device_id,
+        "level": d.health_level,
+        "status": d.status,
+        "promoted": promoted,
+        "demoted": demoted,
+        "note": "串口主动探测（hub 缓存不可用或已过期）",
+        "consecutive_failures": d.consecutive_failures,
+        "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
+        "last_probe_error": d.last_probe_error,
+        "via": "probe_serial",
+        "serial_probe": {
+            "level": level,
+            "identity": probe.get("identity"),
+            "system": probe.get("system"),
+        },
+    }
+
+
 def device_probe_registered(
     session: Session, device_id: str, *, actor_email: str, is_admin: bool = False,
 ) -> dict:
@@ -872,6 +975,9 @@ def device_probe_registered(
     v1.2.14：健康探测达 L3 且有 IP 时，同请求内继续识别固件身份；
     L0/L1/L2 不跑固件探测。固件超时/失败只记 last_probe_error 固件分项，
     不影响健康结果与状态流转。
+
+    t1661：source=serial 先读 hub /api/ports 缓存（TTL 600s），新鲜则不占端口；
+    过期/无记录才走 probe-serial。
     """
     import time
 
@@ -881,6 +987,12 @@ def device_probe_registered(
         raise DomainError("NOT_FOUND", f"device {device_id} not found")
     if d.status == DeviceStatus.RETIRED:
         raise DomainError("FORBIDDEN", f"设备 {device_id} 已注销，无法探测")
+
+    if (d.source or "").lower() == "serial":
+        return _device_probe_serial_registered(
+            session, d, actor_email=actor_email,
+        )
+
     if not d.ip:
         raise DomainError("NO_IP", f"设备 {device_id} 没有登记 IP，无法探测")
 

@@ -1,0 +1,246 @@
+"""t1661：串口设备链路判活 / 事件驱动恢复 / 手动探测走 hub 缓存。"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+import pytest
+
+from app.constants import DeviceStatus, HealthLevel
+from app.domain import catalog, comres, patrol, serial_link, wirelog
+from app.migrations import migrate
+from app.models import Device, WireLogNode, WireLogPortBinding
+from app.utils import utcnow
+
+
+@pytest.fixture
+def session(db):
+    s = db.session()
+    migrate(s)
+    yield s
+    s.close()
+
+
+def _seed_serial_device(session, *, name="link-n", com="COM28",
+                        endpoint="tcp://127.0.0.1:20027",
+                        status=DeviceStatus.OFFLINE,
+                        health=HealthLevel.L0,
+                        reach_ok=True,
+                        shell_reachable=False,
+                        health_state="no_response",
+                        link_state=None,
+                        fails=59):
+    p = wirelog.provision_host(session, display_name=name, operator="t")
+    node = session.get(WireLogNode, p["node_id"])
+    node.status = "online"
+    node.ip = "127.0.0.1"
+    node.config_json = {
+        **(node.config_json or {}),
+        "http_port": 8787,
+        "advertise_host": "127.0.0.1",
+    }
+    node.caps_json = {**(node.caps_json or {}), "local_token": "tok-test"}
+    session.commit()
+
+    comres.register(session, p["node_token"], {
+        "node_id": p["node_id"], "local_ip": "127.0.0.1",
+        "ports": [{"com": com, "endpoint": endpoint, "health_state": health_state}],
+    })
+    b = (
+        session.query(WireLogPortBinding)
+        .filter_by(node_id=p["node_id"], com_name=com)
+        .one()
+    )
+    now = utcnow()
+    d = Device(
+        device_id="dev_link_test01",
+        display_name="北觅眼镜测",
+        model_class="QM102V",
+        owner="owner@corp.com",
+        status=status,
+        health_level=health,
+        source="serial",
+        consecutive_failures=fails,
+        last_seen_at=now - timedelta(hours=20),
+        registered_by="t",
+        register_channel="admin_web",
+        created_at=now,
+    )
+    session.add(d)
+    b.bound_device_id = d.device_id
+    b.reach_ok = reach_ok
+    b.shell_reachable = shell_reachable
+    b.health_state = health_state
+    b.link_state = link_state
+    b.last_checked_at = now
+    session.commit()
+    return p, d.device_id, b.id
+
+
+def test_probe_no_response_but_reach_ok_not_offline(session):
+    """probe=no_response 但 reach_ok → 巡检判 L3，不因 probe 结论离线。"""
+    _seed_serial_device(
+        session,
+        health_state="no_response",
+        reach_ok=True,
+        shell_reachable=False,
+        status=DeviceStatus.OFFLINE,
+        health=HealthLevel.L0,
+        fails=59,
+    )
+    run = patrol.run_patrol_round(session, device_ids=["dev_link_test01"])
+    d = session.get(Device, "dev_link_test01")
+    assert d.status == DeviceStatus.AVAILABLE, d.status
+    assert d.health_level == HealthLevel.L3
+    assert d.consecutive_failures == 0
+    assert run.l3_count >= 1
+
+    reason = serial_link.device_status_reason(session, d)
+    assert reason == serial_link.STATUS_REASON_PROBE_NO_RESPONSE
+
+
+def test_event_driven_recover_on_heartbeat_link_ok(session):
+    """心跳上报链路 ok → 立即 offline→available，不等巡检阈值。"""
+    p, device_id, _bid = _seed_serial_device(
+        session,
+        health_state="no_response",
+        reach_ok=False,
+        shell_reachable=False,
+        status=DeviceStatus.OFFLINE,
+        fails=10,
+    )
+    d = session.get(Device, device_id)
+    assert d.status == DeviceStatus.OFFLINE
+
+    # 心跳带 shell_reachable=true（链路信号），应立即恢复
+    comres.heartbeat(session, p["node_token"], {
+        "node_id": p["node_id"], "local_ip": "127.0.0.1",
+        "ports": [{
+            "com": "COM28",
+            "endpoint": "tcp://127.0.0.1:20027",
+            "health_state": "no_response",
+            "shell_reachable": True,
+        }],
+    })
+    session.expire_all()
+    d = session.get(Device, device_id)
+    assert d.status == DeviceStatus.AVAILABLE, d.status
+    assert d.consecutive_failures == 0
+
+
+def test_event_driven_recover_on_link_state_ok(session):
+    """hub 上报 link_state=ok（新鲜）→ 心跳恢复。"""
+    p, device_id, _bid = _seed_serial_device(
+        session,
+        health_state="no_response",
+        reach_ok=False,
+        shell_reachable=False,
+        status=DeviceStatus.OFFLINE,
+        link_state=None,
+    )
+    comres.heartbeat(session, p["node_token"], {
+        "node_id": p["node_id"], "local_ip": "127.0.0.1",
+        "ports": [{
+            "com": "COM28",
+            "endpoint": "tcp://127.0.0.1:20027",
+            "health_state": "no_response",
+            "link_state": "ok",
+        }],
+    })
+    session.expire_all()
+    d = session.get(Device, device_id)
+    assert d.status == DeviceStatus.AVAILABLE, d.status
+    b = (
+        session.query(WireLogPortBinding)
+        .filter_by(bound_device_id=device_id)
+        .one()
+    )
+    assert (b.link_state or "").lower() == "ok"
+
+
+def test_manual_probe_uses_hub_cache_no_port(session, monkeypatch):
+    """手动探测：hub 缓存新鲜 → via=hub_ports_cache，不调用 probe_binding。"""
+    _seed_serial_device(
+        session,
+        health_state="probed",
+        reach_ok=True,
+        status=DeviceStatus.AVAILABLE,
+        health=HealthLevel.L3,
+        fails=0,
+    )
+    import time as _time
+
+    now_ms = int(_time.time() * 1000)
+    hub_port = {
+        "com": "COM28",
+        "probe": {
+            "ts": now_ms,
+            "status": "probed",
+            "score": 0.9,
+            "fingerprint": {
+                "verdict": "ok",
+                "identity": {"mac": "aa:bb:cc:dd:ee:01", "sn": "BMG26500099"},
+                "system": {"project": "bmglass"},
+            },
+        },
+        "fingerprint": {
+            "verdict": "ok",
+            "identity": {"mac": "aa:bb:cc:dd:ee:01", "sn": "BMG26500099"},
+            "system": {"project": "bmglass"},
+        },
+    }
+
+    called = {"probe_serial": 0}
+
+    def _fake_fetch(session_, binding):
+        return hub_port
+
+    def _fake_probe_binding(*_a, **_k):
+        called["probe_serial"] += 1
+        raise AssertionError("不应占用端口走 probe-serial")
+
+    monkeypatch.setattr(serial_link, "fetch_hub_port_for_binding", _fake_fetch)
+    monkeypatch.setattr(
+        "app.domain.serial_probe.probe_binding", _fake_probe_binding,
+    )
+
+    out = catalog.device_probe_registered(
+        session, "dev_link_test01", actor_email="admin@corp.com",
+    )
+    assert out.get("via") == "hub_ports_cache"
+    assert called["probe_serial"] == 0
+    d = session.get(Device, "dev_link_test01")
+    assert d.last_probe_at is not None
+    assert d.sn == "BMG26500099" or d.probe_confidence >= 60
+    assert d.status == DeviceStatus.AVAILABLE
+
+
+def test_status_reason_on_device_info(session):
+    """/api/devices/{id} 同源 device_info 带 status_reason。"""
+    _seed_serial_device(
+        session,
+        health_state="no_response",
+        reach_ok=True,
+        status=DeviceStatus.AVAILABLE,
+        health=HealthLevel.L3,
+        fails=0,
+    )
+    info = catalog.device_info(session, "dev_link_test01", for_agent=False)
+    assert info["status_reason"] == serial_link.STATUS_REASON_PROBE_NO_RESPONSE
+    assert info["status"] == DeviceStatus.AVAILABLE
+
+
+def test_old_node_without_link_state_uses_reach_ok(session):
+    """旧节点无 link_state：仅 reach_ok 即可判活。"""
+    _seed_serial_device(
+        session,
+        health_state="no_response",
+        reach_ok=True,
+        shell_reachable=False,
+        link_state=None,
+        status=DeviceStatus.OFFLINE,
+    )
+    result = serial_link.serial_device_probe_result(
+        session, session.get(Device, "dev_link_test01"),
+    )
+    assert result.reachable_l3 is True

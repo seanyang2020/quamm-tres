@@ -777,6 +777,9 @@ class WireLogPortBinding(Base):
     reach_error: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reach_checked_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
 
+    # t1661：hub 可选上报链路态（ok/up/online）；缺省时判活退回 reach_ok/shell_reachable
+    link_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
     # t981：standalone 设备指纹（fp.v1 JSON；无上报时保留旧值）
     fingerprint_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 

@@ -206,30 +206,11 @@ def run_patrol_round(
 
 
 def _serial_device_result(session: Session, d: Device):
-    """只提供串口的设备：采信宿主上报的串口可达性，不在 TRES 侧重复连串口。
+    """只提供串口的设备：判活只认链路，不把 probe/health_state 当在线依据。
 
-    资源在人家机器上（PC 或日志机），TRES 主动去连既越权也没必要；
-    宿主每轮 heartbeat/register 上报 ports[].shell_reachable（实测能否收到回包）。
+    链路：node online 且（reach_ok / shell_reachable / link_state=ok 且新鲜）。
+    旧节点无 link_state 时退回 reach_ok/shell_reachable。不在 TRES 侧重复连串口。
     """
-    b = (
-        session.query(WireLogPortBinding)
-        .filter(WireLogPortBinding.bound_device_id == d.device_id)
-        .order_by(WireLogPortBinding.slot)
-        .first()
-    )
-    if b is None:
-        return ProbeResult(level=HealthLevel.L0, extra={"reason": "no_binding"})
-    node = session.get(WireLogNode, b.node_id)
-    if node is None or node.status != "online":
-        return ProbeResult(level=HealthLevel.L0,
-                           extra={"reason": "serial_host_not_online",
-                                  "node": b.node_id})
-    if b.shell_reachable or (b.health_state or "").lower() in ("online", "probed"):
-        return ProbeResult(
-            level=HealthLevel.L3,
-            extra={"serial_endpoint": b.endpoint, "com": b.com_name,
-                   "via": "serial_host"},
-        )
-    return ProbeResult(level=HealthLevel.L0,
-                       extra={"reason": "serial_unreachable",
-                              "com": b.com_name, "endpoint": b.endpoint})
+    from app.domain.serial_link import serial_device_probe_result
+
+    return serial_device_probe_result(session, d)
