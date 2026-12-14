@@ -29,8 +29,9 @@ task_id: TRES-1.2.22
 
 ## c. 版本/提交证据
 
-- `git log -1 --oneline`：（提交后回填）
-- `git status --short`：提交后应干净（不含无关 backup/他任务 evidence）
+- `git log -1 --oneline`：`87196b3 feat(1.2.22): channel_health 增第五态 hub_absent，端口缺失不再表现为状态未知`
+- `git status --short`：工作区仅遗留他任务 evidence / `backup/`（未纳入本提交）
+- `git show --stat HEAD`：12 files，+1052/-68
 - Gerrit：无/不适用
 
 ## d. 验证/自测
