@@ -6,6 +6,7 @@ DeviceSerialPort(role=power)，供 capabilities 产出 power item。
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 from sqlalchemy.orm import Session
@@ -27,6 +28,10 @@ from app.models import (
 )
 from app.serial_tcp import SerialBusy, SerialConfigError, parse_endpoint
 from app.utils import utcnow
+
+_log = logging.getLogger(__name__)
+# 非法 device_state 只 warning 一次（按归一前原文）
+_warned_device_states: set[str] = set()
 
 SLOT_MIN = 1
 SLOT_MAX = 16
@@ -217,6 +222,11 @@ def _inventory_row_dict(
         # 1.2.21：拆分健康语义；停更 ≠ 离线
         "channel_health": health,
         "state_age_s": age,
+        # 1.2.22：hub 设备探测态（USB 掉线 → absent）
+        "device_state": getattr(row, "device_state", None),
+        "error_code": getattr(row, "error_code", None),
+        "error": getattr(row, "error", None),
+        "probe_at": getattr(row, "probe_at", None),
     }
 
 
@@ -239,6 +249,11 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
 _FAIL_STATES = frozenset({
     "fail", "failed", "error", "offline", "unreachable", "down",
 })
+
+# hub 1.2.18：devices[].device_state；非法值归一 unknown
+_DEVICE_STATES = frozenset({"ok", "absent", "busy", "faulted", "unknown"})
+# device_state 失败类（非 absent）→ channel_health=hub_offline
+_DEVICE_FAIL_STATES = frozenset({"busy", "faulted"})
 
 # hub /api/ports power 段契约默认：周期 full 对账 600s（无上报时兜底，非离线魔法阈值）
 HUB_DEFAULT_FULL_RECONCILE_SEC = 600
@@ -318,9 +333,10 @@ def state_age_s(inv_row) -> int | None:
 def channel_health(inv_row, *, hub_cadence=None) -> str:
     """通道健康语义（与「离线」拆分）。
 
-    返回：
-      - ``unregistered``：本机未注册
-      - ``hub_offline``：仅 hub 明确上报失败类 state
+    返回（判定顺序）：
+      - ``unregistered``：本机未注册 / 行不存在
+      - ``hub_absent``：hub 明确上报 device_state=absent（USB 掉线 / 端口不存在）
+      - ``hub_offline``：hub 明确失败类 channel state，或 device_state∈{busy,faulted}
       - ``stale_unknown``：数据停更超过软阈值（含超硬上限）——未知，不等于离线
       - ``ok``：注册且非失败态，且未超软阈值（或无 updated_at）
     """
@@ -328,6 +344,11 @@ def channel_health(inv_row, *, hub_cadence=None) -> str:
         return "unregistered"
     if not bool(getattr(inv_row, "registered", True)):
         return "unregistered"
+    ds = getattr(inv_row, "device_state", None)
+    if isinstance(ds, str) and ds.strip().lower() == "absent":
+        return "hub_absent"
+    if isinstance(ds, str) and ds.strip().lower() in _DEVICE_FAIL_STATES:
+        return "hub_offline"
     if _channel_failed(getattr(inv_row, "state", None)):
         return "hub_offline"
     age = state_age_s(inv_row)
@@ -357,14 +378,16 @@ def _channel_failed(state) -> bool:
 
 
 def _channel_offline_row(row, *, hub_cadence=None) -> bool:
-    """通道「真正离线」：仅 hub 明确上报失败类 state。
+    """通道「真正不可用（online=False）」：hub_offline 或 hub_absent。
 
     数据停更不再等于离线（见 ``channel_health`` → stale_unknown）。
     state=NULL（手工通道 / 老 hub 未报状态）视为未知，不算离线。
     """
     if row is None:
         return True
-    return channel_health(row, hub_cadence=hub_cadence) == "hub_offline"
+    return channel_health(row, hub_cadence=hub_cadence) in (
+        "hub_offline", "hub_absent",
+    )
 
 
 def power_state_stale_ttl_s(hub_cadence=None) -> int:
@@ -394,19 +417,83 @@ def _channel_disabled_reason(
     *,
     hub_cadence=None,
 ) -> str | None:
-    """通道不可用原因，优先级 unregistered > offline(hub_offline) > device_missing > None。
+    """通道不可用原因，优先级 unregistered > device_absent > offline > device_missing。
 
     stale_unknown 不视为不可用（前端靠 channel_health / state_age_s 展示「状态未知」）。
     """
     health = channel_health(inv, hub_cadence=hub_cadence)
     if health == "unregistered":
         return "unregistered"
+    if health == "hub_absent":
+        return "device_absent"
     if health == "hub_offline":
         return "offline"
     if binding is not None:
         if session.get(Device, binding.device_id) is None:
             return "device_missing"
     return None
+
+
+def _normalize_device_state(raw) -> str | None:
+    """归一 hub devices[].device_state；缺省/空 → None（老 hub 兼容）；非法 → unknown。"""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text in _DEVICE_STATES:
+        return text
+    if text not in _warned_device_states:
+        _warned_device_states.add(text)
+        _log.warning("powerres: 未知 device_state=%r，归一为 unknown", raw)
+    return "unknown"
+
+
+def _parse_optional_bool(raw):
+    """三态 bool：None 保持 None，不 ``bool()`` 强转。"""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in ("", "null", "none"):
+        return None
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _parse_probe_at_ms(raw) -> int | None:
+    """hub last_probe_at_ms → int 毫秒；非法/缺省 → None。"""
+    if raw is None or raw is False:
+        return None
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
+def _clean_error_text(raw, *, max_len: int = 256) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text[:max_len]
+
+
+def _clean_error_code(raw, *, max_len: int = 64) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text[:max_len]
 
 
 def aggregate_devices(items: list[dict] | None) -> list[dict]:
@@ -481,6 +568,27 @@ def aggregate_devices(items: list[dict] | None) -> list[dict]:
             if r.get("stale") and r.get("stale_since"):
                 if stale_since is None or str(r["stale_since"]) < str(stale_since):
                     stale_since = r["stale_since"]
+        # 1.2.22：设备级探测字段（取首个非空；absent 优先）
+        device_state = None
+        error_code = None
+        error = None
+        probe_at = None
+        for r in rows:
+            ds = r.get("device_state")
+            if ds == "absent" or (device_state is None and ds):
+                device_state = ds
+            if error_code is None and r.get("error_code"):
+                error_code = r.get("error_code")
+            if error is None and r.get("error"):
+                error = r.get("error")
+            if probe_at is None and r.get("probe_at") is not None:
+                probe_at = r.get("probe_at")
+            if ds == "absent":
+                # absent 时优先保留该行的 error_code/error
+                if r.get("error_code"):
+                    error_code = r.get("error_code")
+                if r.get("error"):
+                    error = r.get("error")
         out.append({
             "node_id": key[0],
             "power_dev": key[1],
@@ -496,6 +604,10 @@ def aggregate_devices(items: list[dict] | None) -> list[dict]:
             "stale": stale_n > 0,
             "stale_channels": stale_n,
             "stale_since": stale_since,
+            "device_state": device_state,
+            "error_code": error_code,
+            "error": error,
+            "probe_at": probe_at,
             "channel_rows": rows,
         })
     return out
@@ -651,8 +763,24 @@ def _norm(v):
     return v if v is not None else None
 
 
-def _inv_changed(row, *, name, com, endpoint, state_s, location_s, driver_s,
-                 hold_ms, register, state_src_s, state_at) -> bool:
+def _inv_changed(
+    row,
+    *,
+    name,
+    com,
+    endpoint,
+    state_s,
+    location_s,
+    driver_s,
+    hold_ms,
+    register,
+    state_src_s,
+    state_at,
+    device_state_s=None,
+    error_code_s=None,
+    error_s=None,
+    probe_at_ms=None,
+) -> bool:
     """判定 upsert 是否为「实际变更」（决定是否写 change_log）。"""
     if row is None:
         return True
@@ -667,6 +795,10 @@ def _inv_changed(row, *, name, com, endpoint, state_s, location_s, driver_s,
         or bool(row.registered) != bool(register)
         or row.state_src != state_src_s
         or row.state_at != state_at
+        or getattr(row, "device_state", None) != device_state_s
+        or getattr(row, "error_code", None) != error_code_s
+        or getattr(row, "error", None) != error_s
+        or getattr(row, "probe_at", None) != probe_at_ms
     )
 
 
@@ -1033,6 +1165,38 @@ def sync_inventory(
         # PT5a：设备级 location/driver（契约 ≤64/≤32，缺省 None）
         location_s = _clean_location(raw.get("location"))
         driver_s = _clean_driver(raw.get("driver"))
+        # 1.2.22：设备级探测态（hub 1.2.18）；字段缺省完全退化
+        # online 三态透传：允许 None，禁止 bool() 强转（仅解析校验，不单独落库）
+        _ = _parse_optional_bool(raw.get("online")) if "online" in raw else None
+        device_has_state = "device_state" in raw
+        device_state_s = (
+            _normalize_device_state(raw.get("device_state"))
+            if device_has_state
+            else None
+        )
+        # 老 hub 不带 device_state 键 → 不覆盖已有列；带键则写入（含归一 unknown）
+        error_code_s = (
+            _clean_error_code(raw.get("error_code"))
+            if ("error_code" in raw or device_has_state)
+            else None
+        )
+        error_s = (
+            _clean_error_text(raw.get("error"))
+            if ("error" in raw or device_has_state)
+            else None
+        )
+        probe_at_ms = (
+            _parse_probe_at_ms(
+                raw.get("last_probe_at_ms")
+                if "last_probe_at_ms" in raw
+                else raw.get("probe_at")
+            )
+            if ("last_probe_at_ms" in raw or "probe_at" in raw or device_has_state)
+            else None
+        )
+        # probed 仅契约透传，不落库
+        if "probed" in raw:
+            _ = _parse_optional_bool(raw.get("probed"))
         channels = raw.get("channels") or []
         if not isinstance(channels, list):
             raise DomainError(
@@ -1057,6 +1221,21 @@ def sync_inventory(
             register = True if reg_raw is None else bool(reg_raw)
             state_src_s = _clean_state_src(ch_raw.get("state_src"))
             state_at = _parse_state_at(ch_raw.get("state_at"))
+            # 通道级 present / last_query_error：缺省兼容；error 可回落到通道文案
+            if "present" in ch_raw:
+                _ = _parse_optional_bool(ch_raw.get("present"))
+            ch_query_err = _clean_error_text(ch_raw.get("last_query_error"))
+            # 本通道落库用的探测字段：老 hub 不带 device_state → 保留原值
+            if device_has_state:
+                row_device_state = device_state_s
+                row_error_code = error_code_s
+                row_error = error_s or ch_query_err
+                row_probe_at = probe_at_ms
+            else:
+                row_device_state = None  # 占位；写入时跳过
+                row_error_code = None
+                row_error = ch_query_err if "last_query_error" in ch_raw else None
+                row_probe_at = None
             key = (power_dev, channel)
             seen.add(key)
             row = (
@@ -1065,6 +1244,26 @@ def sync_inventory(
                 .one_or_none()
             )
             prev_registered = bool(row.registered) if row is not None else True
+            prev_device_state = (
+                getattr(row, "device_state", None) if row is not None else None
+            )
+            # 老 hub：比较/写入时用现有列，避免把 NULL 误判为变更
+            cmp_device_state = (
+                row_device_state if device_has_state
+                else (getattr(row, "device_state", None) if row is not None else None)
+            )
+            cmp_error_code = (
+                row_error_code if device_has_state
+                else (getattr(row, "error_code", None) if row is not None else None)
+            )
+            cmp_error = (
+                row_error if (device_has_state or "last_query_error" in ch_raw)
+                else (getattr(row, "error", None) if row is not None else None)
+            )
+            cmp_probe_at = (
+                row_probe_at if device_has_state
+                else (getattr(row, "probe_at", None) if row is not None else None)
+            )
             changed = _inv_changed(
                 row,
                 name=name,
@@ -1077,6 +1276,10 @@ def sync_inventory(
                 register=register,
                 state_src_s=state_src_s,
                 state_at=state_at,
+                device_state_s=cmp_device_state,
+                error_code_s=cmp_error_code,
+                error_s=cmp_error,
+                probe_at_ms=cmp_probe_at,
             )
             if row is None:
                 row = PowerResInventory(
@@ -1096,6 +1299,13 @@ def sync_inventory(
             row.registered = register
             row.state_src = state_src_s
             row.state_at = state_at
+            if device_has_state:
+                row.device_state = row_device_state
+                row.error_code = row_error_code
+                row.error = row_error
+                row.probe_at = row_probe_at
+            elif "last_query_error" in ch_raw:
+                row.error = row_error
             row.updated_at = now
             upserted += 1
 
@@ -1104,11 +1314,44 @@ def sync_inventory(
                 from app.domain import node_res as node_res_svc
                 node_res_svc.clear_powercom_detached(row)
 
-            if changed:
-                _merge_change_row(
-                    session, now, node_id, power_dev, channel, "upsert",
-                    _change_event_payload(node_id, power_dev, channel, "upsert"),
+            # 1.2.22：device_state 翻转事件 + absent∧state=on 冲突
+            flip_event = None
+            if device_has_state:
+                if prev_device_state == "absent" and row_device_state == "ok":
+                    flip_event = "power_device_recover"
+                elif prev_device_state == "ok" and row_device_state == "absent":
+                    flip_event = "power_device_lost"
+            conflict = (
+                device_has_state
+                and row_device_state == "absent"
+                and (state_s or "").strip().lower() == "on"
+            )
+
+            if changed or flip_event or conflict:
+                payload = _change_event_payload(
+                    node_id, power_dev, channel, "upsert", flip_event,
                 )
+                if flip_event:
+                    payload["device_state"] = row_device_state
+                    if row_error_code:
+                        payload["error_code"] = row_error_code
+                _merge_change_row(
+                    session, now, node_id, power_dev, channel, "upsert", payload,
+                )
+                if conflict:
+                    # 冲突单独落一行，避免与 flip 事件在 1s 窗口内互相覆盖
+                    c_payload = _change_event_payload(
+                        node_id, power_dev, channel, "upsert", "power_state_conflict",
+                    )
+                    c_payload["device_state"] = row_device_state
+                    c_payload["state"] = state_s
+                    if row_error_code:
+                        c_payload["error_code"] = row_error_code
+                    session.add(
+                        _new_change_row(
+                            now, node_id, power_dev, channel, "upsert", c_payload,
+                        )
+                    )
 
             # 注册状态翻转：disable / restore binding（行不删，slot 不漂移）
             if not register and prev_registered:
@@ -1310,7 +1553,7 @@ def bind(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
-    # 绑定前置：仅 unregistered / hub_offline 拒绝；stale_unknown 允许并回执 state_stale。
+    # 绑定前置：unregistered / hub_absent / hub_offline 拒绝；stale_unknown 允许并回执 state_stale。
     inv_row = (
         session.query(PowerResInventory)
         .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
@@ -1330,6 +1573,30 @@ def bind(
                 "channel_health": health,
             },
         )
+    if health == "hub_absent":
+        ds = getattr(inv_row, "device_state", None) if inv_row is not None else None
+        ec = getattr(inv_row, "error_code", None) if inv_row is not None else None
+        err = getattr(inv_row, "error", None) if inv_row is not None else None
+        ec_s = ec or "COM_NOT_FOUND"
+        err_s = err or "端口不存在"
+        raise DomainError(
+            "POWERRES_BIND_DEVICE_ABSENT",
+            (
+                f"通道 {power_dev} CH{channel} 所在设备缺失"
+                f"（hub 上报 {ec_s}：{err_s}），请检查 USB 连接后重试"
+            ),
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "device_absent",
+                "channel_health": health,
+                "device_state": ds,
+                "error_code": ec,
+                "error": err,
+                "state_age_s": state_age_s(inv_row),
+            },
+        )
     if health == "hub_offline":
         raise DomainError(
             "POWERRES_BIND_CHANNEL_OFFLINE",
@@ -1340,6 +1607,14 @@ def bind(
                 "channel": channel,
                 "disabled_reason": "offline",
                 "channel_health": health,
+                "device_state": (
+                    getattr(inv_row, "device_state", None)
+                    if inv_row is not None else None
+                ),
+                "error_code": (
+                    getattr(inv_row, "error_code", None)
+                    if inv_row is not None else None
+                ),
                 "state_age_s": state_age_s(inv_row),
                 "last_reported_at": (
                     inv_row.updated_at.isoformat()
@@ -1597,8 +1872,8 @@ def channel_action(
         .one_or_none()
     )
     cadence = node_hub_cadence(session, node_id)
-    # 不可用原因细分（unregistered > device_missing > hub_offline）；
-    # stale_unknown → 先向通道端点发 status 探测，有回包才继续，无回包 UNREACHABLE。
+    # 不可用原因细分（unregistered > device_absent > device_missing > hub_offline）；
+    # hub_absent 直接拒绝、不 probe；stale_unknown → 端点探测后细分错误码。
     disabled_reason = _channel_disabled_reason(
         session, inv, binding, hub_cadence=cadence,
     )
@@ -1611,6 +1886,42 @@ def channel_action(
                 "power_dev": power_dev,
                 "channel": channel,
                 "disabled_reason": "unregistered",
+            },
+        )
+    if disabled_reason == "device_absent":
+        ec = getattr(inv, "error_code", None)
+        err = getattr(inv, "error", None)
+        audit.record(
+            session,
+            actor=by,
+            action=audit_action,
+            detail={
+                **detail_base,
+                "result": "failed",
+                "error_code": "POWERRES_CHANNEL_DEVICE_ABSENT",
+                "disabled_reason": "device_absent",
+                "channel_health": "hub_absent",
+                "device_state": getattr(inv, "device_state", None),
+                "hub_error_code": ec,
+            },
+        )
+        session.commit()
+        raise DomainError(
+            "POWERRES_CHANNEL_DEVICE_ABSENT",
+            (
+                f"通道 {power_dev} CH{channel} 所在设备缺失"
+                f"（hub 上报 {ec or 'COM_NOT_FOUND'}：{err or '端口不存在'}），"
+                f"请检查 USB 连接后重试"
+            ),
+            {
+                "node_id": node_id,
+                "power_dev": power_dev,
+                "channel": channel,
+                "disabled_reason": "device_absent",
+                "channel_health": "hub_absent",
+                "device_state": getattr(inv, "device_state", None),
+                "error_code": ec,
+                "error": err,
             },
         )
     if disabled_reason == "device_missing":
@@ -1626,6 +1937,12 @@ def channel_action(
         )
     health = channel_health(inv, hub_cadence=cadence)
     if health == "hub_offline":
+        hub_ec = getattr(inv, "error_code", None)
+        offline_msg = (
+            f"通道 {power_dev} CH{channel} 离线（state={inv.state!r}"
+            + (f", error_code={hub_ec}" if hub_ec else "")
+            + "），拒绝电源动作"
+        )
         audit.record(
             session,
             actor=by,
@@ -1636,26 +1953,44 @@ def channel_action(
                 "error_code": "POWERRES_CHANNEL_OFFLINE",
                 "disabled_reason": "offline",
                 "channel_health": health,
+                "device_state": getattr(inv, "device_state", None),
+                "hub_error_code": hub_ec,
             },
         )
         session.commit()
         raise DomainError(
             "POWERRES_CHANNEL_OFFLINE",
-            f"通道 {power_dev} CH{channel} 离线（state={inv.state!r}），拒绝电源动作",
+            offline_msg,
             {
                 "node_id": node_id,
                 "power_dev": power_dev,
                 "channel": channel,
                 "disabled_reason": "offline",
                 "channel_health": health,
+                "device_state": getattr(inv, "device_state", None),
+                "error_code": hub_ec,
                 "state_age_s": state_age_s(inv),
             },
         )
     if health == "stale_unknown":
-        probed_ok, probed_state = _probe_channel_status(
+        probed_ok, probed_state, probe_fail_code = _probe_channel_status(
             endpoint, channel, timeout_s=CHANNEL_STATUS_PROBE_TIMEOUT_S,
         )
         if not probed_ok:
+            fail_code = probe_fail_code or "POWERRES_CHANNEL_UNREACHABLE"
+            if fail_code == "POWERRES_CHANNEL_ENDPOINT_UNREACHABLE":
+                fail_msg = (
+                    f"通道 {power_dev} CH{channel} 端点不可达（TCP 连接失败）"
+                )
+            elif fail_code == "POWERRES_CHANNEL_NO_REPLY":
+                fail_msg = (
+                    f"通道 {power_dev} CH{channel} 端点无回包（已连通）"
+                )
+            else:
+                fail_code = "POWERRES_CHANNEL_UNREACHABLE"
+                fail_msg = (
+                    f"通道 {power_dev} CH{channel} 端点不可达（hub 未回包）"
+                )
             audit.record(
                 session,
                 actor=by,
@@ -1663,15 +1998,15 @@ def channel_action(
                 detail={
                     **detail_base,
                     "result": "failed",
-                    "error_code": "POWERRES_CHANNEL_UNREACHABLE",
+                    "error_code": fail_code,
                     "channel_health": health,
                     "state_age_s": state_age_s(inv),
                 },
             )
             session.commit()
             raise DomainError(
-                "POWERRES_CHANNEL_UNREACHABLE",
-                f"通道 {power_dev} CH{channel} 端点不可达（hub 未回包）",
+                fail_code,
+                fail_msg,
                 {
                     "node_id": node_id,
                     "power_dev": power_dev,
@@ -1962,11 +2297,14 @@ def _probe_channel_status(
     channel: int,
     *,
     timeout_s: float = CHANNEL_STATUS_PROBE_TIMEOUT_S,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, str | None]:
     """向 hub 通道端点发 status/query 帧做真实可达校验。
 
-    返回 ``(reachable, probed_state)``：有回包 → True（state 可能解析失败仍算可达）；
-    无回包 / 传输失败 → False。绝不靠猜测。
+    返回 ``(reachable, probed_state, fail_code)``：
+      - 有回包 → ``(True, state|None, None)``（state 解析失败仍算可达）；
+      - TCP 连不上 → ``(False, None, POWERRES_CHANNEL_ENDPOINT_UNREACHABLE)``；
+      - 连上但无回包 → ``(False, None, POWERRES_CHANNEL_NO_REPLY)``；
+      - 其它 → ``(False, None, POWERRES_CHANNEL_UNREACHABLE)``（兜底别名）。
     """
     steps = [{
         "data": _relay_frame_hex(channel, _CHANNEL_OP["power_query"]),
@@ -1984,12 +2322,24 @@ def _probe_channel_status(
             hard_timeout_s=max(0.5, float(timeout_s) + 0.5),
         )
     except Exception:  # noqa: BLE001 — 探测失败一律视为不可达
-        return False, None
+        return False, None, "POWERRES_CHANNEL_UNREACHABLE"
     if not getattr(r, "ok", False):
-        return False, None
+        code = getattr(r, "error_code", None) or ""
+        if code == "SERIAL_CONNECT":
+            return False, None, "POWERRES_CHANNEL_ENDPOINT_UNREACHABLE"
+        if code in ("SERIAL_TIMEOUT", "SERIAL_WRITE"):
+            return False, None, "POWERRES_CHANNEL_NO_REPLY"
+        err = getattr(r, "error", None) or ""
+        if "未匹配" in str(err) or "timeout" in str(err).lower():
+            return False, None, "POWERRES_CHANNEL_NO_REPLY"
+        return False, None, "POWERRES_CHANNEL_UNREACHABLE"
     # ok=True 表示 expect 已匹配（有回包）；state 解析失败仍算可达，保留原 state。
     tail = getattr(r, "response_tail", "") or ""
-    return True, _parse_query_state(tail, channel) if str(tail).strip() else None
+    return (
+        True,
+        _parse_query_state(tail, channel) if str(tail).strip() else None,
+        None,
+    )
 
 
 def _parse_query_state(response: str, channel: int) -> str | None:

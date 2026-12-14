@@ -161,7 +161,7 @@ def test_stale_action_probe_ok_updates_and_allows(session, monkeypatch):
 
 
 def test_stale_action_probe_fail_unreachable(session, monkeypatch):
-    """停更 + 无回包 → POWERRES_CHANNEL_UNREACHABLE。"""
+    """停更 + 无回包（SERIAL_TIMEOUT）→ POWERRES_CHANNEL_NO_REPLY（1.2.22 细分）。"""
     node = wirelog.provision_host(session, display_name="ch-probe-fail", operator="t")
     nid = node["node_id"]
     _add_device(session)
@@ -187,8 +187,8 @@ def test_stale_action_probe_fail_unreachable(session, monkeypatch):
     with pytest.raises(DomainError) as ei:
         powerres.channel_action(
             session, nid, "relay1", 2, "power_on", by="web:a@x")
-    assert ei.value.code == "POWERRES_CHANNEL_UNREACHABLE"
-    assert "不可达" in ei.value.message
+    assert ei.value.code == "POWERRES_CHANNEL_NO_REPLY"
+    assert "无回包" in ei.value.message
 
 
 def test_channel_thresholds_prefer_hub_cadence():

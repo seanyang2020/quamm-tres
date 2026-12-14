@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.22 — 电源通道：设备缺失第五态 hub_absent
+
+- **上游契约（hub 1.2.18）**：`devices[]` 增 `device_state` / `error` / `error_code` / `probed` / `last_probe_at_ms` / `sn`，`online` 三态可空；`channels[]` 增 `present` / `last_query_error`。字段缺省完全退化为 1.2.21 行为。
+- **数据层**：`PowerResInventory` 增 `device_state` / `error_code` / `error` / `probe_at`（毫秒）；迁移幂等 ALTER，历史行 NULL=未知。
+- **channel_health 五态**：`unregistered` → `hub_absent`（`device_state=absent`，优先于 offline）→ `hub_offline`（失败类 state 或 busy/faulted）→ `stale_unknown` → `ok`。
+- **bind**：`hub_absent` → `POWERRES_BIND_DEVICE_ABSENT`（文案含 error_code/error）；`stale_unknown` 仍放行（防回归）。
+- **动作闸门**：`hub_absent` → `POWERRES_CHANNEL_DEVICE_ABSENT`（不 probe）；busy/faulted 走 `POWERRES_CHANNEL_OFFLINE` 且 message 带 error_code；stale 探测细分 `ENDPOINT_UNREACHABLE` / `NO_REPLY`（保留 `UNREACHABLE` 兜底）。
+- **事件**：`absent↔ok` → `power_device_lost` / `power_device_recover`；`absent`∧`state=on` → `power_state_conflict`。
+- 测试：`tests/test_powerres_device_absent.py`。
+
 ## 1.2.21 — 电源通道：停更 ≠ 离线（channel_health）
 
 - **根因**：`_channel_offline_row` 把 hub 明确失败态与「sync 数据停更」混为一谈（默认 2×30s=60s 即判离线），网络抖动时 `bind` / 电源动作被拒，文案还写「离线」；与 hub 周期 full 对账 600s 矛盾。

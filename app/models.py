@@ -917,6 +917,12 @@ class PowerResInventory(Base):
     state_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
 
+    # 1.2.22：hub 设备探测态（USB 掉线 → absent）；老 hub / 历史行 NULL=未知
+    device_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    probe_at: Mapped[int | None] = mapped_column(Integer, nullable=True)  # hub epoch ms
+
     # 1.2.0：节点本地 detach（通道级）；重启不丢
     detached_by_node: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False

@@ -453,6 +453,11 @@ _POWERRES_INV_COLUMNS = {
     "detached_by_node": "BOOLEAN NOT NULL DEFAULT 0",
     "detached_at": "DATETIME",
     "detached_reason": "VARCHAR(256)",
+    # 1.2.22：hub 设备探测态（USB 掉线 → absent）；NULL=未知/老 hub
+    "device_state": "TEXT",
+    "error_code": "TEXT",
+    "error": "TEXT",
+    "probe_at": "INTEGER",
 }
 
 # 1.2.21：hub power sync 节拍（channel_health 软/硬阈值）

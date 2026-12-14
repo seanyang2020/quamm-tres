@@ -297,6 +297,11 @@ def _load_context(session: Session, device_ids: list[str]) -> dict[str, Any]:
                     inv, hub_cadence=cad,
                 ),
                 "state_age_s": powerres_domain.state_age_s(inv),
+                # 1.2.22：设备缺失态透出
+                "device_state": getattr(inv, "device_state", None),
+                "error_code": getattr(inv, "error_code", None),
+                "error": getattr(inv, "error", None),
+                "probe_at": getattr(inv, "probe_at", None),
             }
     else:
         powerres_health = {}
@@ -761,6 +766,10 @@ def _build_power_or_mode_item(
         binding_view = _powerres_binding_view(powerres_binding, node)
     ch_health = None
     state_age = None
+    device_state = None
+    error_code = None
+    error = None
+    probe_at = None
     if kind == KIND_POWER and powerres_binding is not None:
         hk = (
             powerres_binding.node_id,
@@ -770,6 +779,10 @@ def _build_power_or_mode_item(
         info = (powerres_health or {}).get(hk) or {}
         ch_health = info.get("channel_health")
         state_age = info.get("state_age_s")
+        device_state = info.get("device_state")
+        error_code = info.get("error_code")
+        error = info.get("error")
+        probe_at = info.get("probe_at")
     return {
         "id": cap_id,
         "kind": kind,
@@ -796,6 +809,10 @@ def _build_power_or_mode_item(
         ),
         "channel_health": ch_health,
         "state_age_s": state_age,
+        "device_state": device_state,
+        "error_code": error_code,
+        "error": error,
+        "probe_at": probe_at,
     }
 
 
