@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.23 — 电源通道：设备未接在界面上说得清楚，时间不再差 8 小时
+
+- **根因 1（时区）**：`_inventory_row_dict` 用裸 `isoformat()` 输出 `updated_at` / `stale_since`，SQLite 取回是 naive datetime，浏览器 `Date.parse` 按本地时区解析 → 「陈旧 5 分钟」显示成 481 分钟（8 小时偏移）。新增 `_utc_iso_z()` 统一输出带 `Z` 的 UTC ISO8601，覆盖 inventory / stale_since / bind 回执。
+- **根因 2（前端不认新字段）**：`powerresDevices.js` 只按 `state` 判活且 `FAIL_STATES` 不含 `off`，`state=off` 被算作在线 → 顶表「在线 4/4」；`App.vue` 的 `prStateTag` / `prBlockedReason` 未映射 `device_absent` → 落到「已绑定」。
+- **改法**：聚合层优先信任后端结论（`device_state=absent` → 缺失；`online` 布尔归口；其次 `channel_health`；最后回退 `state`，`off`/`absent` 不算在线）；新增 `absent_n`，顶表摘要改为「在线 N/M」「在线 N/M · 缺失 K」「缺失 K/M」（全缺失不再写「在线 0/4」）。
+- **界面文案**：通道状态列主文案改为中文健康标签（在线 / **设备未接** / 设备离线 / 未注册 / 待确认），`state` 原文降为次要小字；`device_absent` 时显示后端 `error`（如「COM14 不存在」），不再拼「状态陈旧 N 分钟（设备侧读取失败）· name / COM」长句；`stale_unknown` 才提示「N 分钟未更新」。
+- **动作按钮**：`device_absent` 时「绑定」置灰并带原因 tooltip（后端 `POWERRES_BIND_DEVICE_ABSENT` 前置拦截）。
+- 测试：`tests/test_powerres_timezone_iso.py`（Z 后缀 / aware 转换 / stale_since 带 Z）。
+
 ## 1.2.22 — 电源通道：设备缺失第五态 hub_absent
 
 - **上游契约（hub 1.2.18）**：`devices[]` 增 `device_state` / `error` / `error_code` / `probed` / `last_probe_at_ms` / `sn`，`online` 三态可空；`channels[]` 增 `present` / `last_query_error`。字段缺省完全退化为 1.2.21 行为。

@@ -3,19 +3,57 @@
  */
 
 const FAIL_STATES = new Set([
-  'fail', 'failed', 'error', 'offline', 'unreachable', 'down',
+  'fail', 'failed', 'error', 'offline', 'unreachable', 'down', 'off', 'absent',
 ])
 
-function channelOnline(state) {
+function channelOnlineFromState(state) {
   if (state == null) return false
   const text = String(state).trim().toLowerCase()
   if (!text) return false
   return !FAIL_STATES.has(text)
 }
 
-function channelFailed(state) {
-  if (state == null) return false
-  return FAIL_STATES.has(String(state).trim().toLowerCase())
+/**
+ * 通道是否在线：优先信任后端结论。
+ * 1) device_state=absent → 不在线
+ * 2) typeof online === 'boolean' → 以它为准
+ * 3) channel_health 有值 → 仅 ok 算在线
+ * 4) 回退 state；off/absent 归为不在线
+ */
+function channelOnline(rowOrState) {
+  if (rowOrState != null && typeof rowOrState === 'object') {
+    const row = rowOrState
+    if (String(row.device_state || '').trim().toLowerCase() === 'absent') return false
+    if (typeof row.online === 'boolean') return row.online
+    const health = row.channel_health != null ? String(row.channel_health).trim() : ''
+    if (health) return health === 'ok'
+    return channelOnlineFromState(row.state)
+  }
+  return channelOnlineFromState(rowOrState)
+}
+
+function channelFailed(rowOrState) {
+  if (rowOrState != null && typeof rowOrState === 'object') {
+    const row = rowOrState
+    if (String(row.device_state || '').trim().toLowerCase() === 'absent') return false
+    if (typeof row.online === 'boolean') return !row.online && !isChannelAbsent(row)
+    const health = row.channel_health != null ? String(row.channel_health).trim() : ''
+    if (health) return health === 'hub_offline'
+    return FAIL_STATES.has(String(row.state || '').trim().toLowerCase())
+      && !['off', 'absent'].includes(String(row.state || '').trim().toLowerCase())
+  }
+  if (rowOrState == null) return false
+  const text = String(rowOrState).trim().toLowerCase()
+  if (text === 'off' || text === 'absent') return false
+  return FAIL_STATES.has(text)
+}
+
+function isChannelAbsent(row) {
+  if (!row || typeof row !== 'object') return false
+  if (String(row.device_state || '').trim().toLowerCase() === 'absent') return true
+  if (String(row.channel_health || '').trim() === 'hub_absent') return true
+  if (String(row.disabled_reason || '').trim() === 'device_absent') return true
+  return false
 }
 
 function rowBound(row) {
@@ -52,15 +90,36 @@ export function aggregateDevices(items) {
     const channels = rows.length
     let onlineN = 0
     let failN = 0
+    let absentN = 0
     let boundN = 0
     let location = null
     let driver = null
     let name = null
     let com = null
+    let device_state = null
+    let error_code = null
+    let error = null
+    let stale = false
+    let stale_since = null
     for (const r of rows) {
-      if (channelOnline(r.state)) onlineN += 1
-      if (channelFailed(r.state)) failN += 1
+      const absent = isChannelAbsent(r)
+      if (absent) {
+        absentN += 1
+        device_state = 'absent'
+        if (r.error_code) error_code = r.error_code
+        if (r.error) error = r.error
+      } else if (channelOnline(r)) {
+        onlineN += 1
+      } else if (channelFailed(r)) {
+        failN += 1
+      }
       if (rowBound(r)) boundN += 1
+      if (r.stale) {
+        stale = true
+        if (r.stale_since && (stale_since == null || String(r.stale_since) < String(stale_since))) {
+          stale_since = r.stale_since
+        }
+      }
       if (!location && r.location != null && String(r.location).trim()) {
         location = String(r.location).trim()
       }
@@ -73,10 +132,15 @@ export function aggregateDevices(items) {
       if (!com && r.com != null && String(r.com).trim()) {
         com = String(r.com).trim()
       }
+      if (device_state == null && r.device_state) device_state = r.device_state
+      if (error_code == null && r.error_code) error_code = r.error_code
+      if (error == null && r.error) error = r.error
     }
     let status = 'unknown'
-    if (failN && onlineN) status = 'partial'
-    else if (failN) status = 'failed'
+    if (absentN === channels && channels > 0) status = 'absent'
+    else if ((failN || absentN) && onlineN) status = 'partial'
+    else if (failN && !absentN) status = 'failed'
+    else if (absentN) status = 'partial'
     else if (onlineN === channels && channels > 0) status = 'online'
     else if (onlineN) status = 'partial'
     out.push({
@@ -87,10 +151,18 @@ export function aggregateDevices(items) {
       driver,
       com,
       channels,
+      online_n: onlineN,
+      absent_n: absentN,
       online_channels: onlineN,
       failed_channels: failN,
       bound_channels: boundN,
       status,
+      stale,
+      stale_since,
+      device_state,
+      error_code,
+      error,
+      disabled_reason: absentN === channels && channels > 0 ? 'device_absent' : null,
       channel_rows: rows,
     })
   }
@@ -112,3 +184,5 @@ export function filterDeviceOverview(devices, keyword) {
     return hay.includes(q)
   })
 }
+
+export { channelOnline, channelFailed, isChannelAbsent }

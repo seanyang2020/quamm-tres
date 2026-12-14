@@ -3585,12 +3585,35 @@ function prDeviceStatusMeta(status) {
   if (status === 'online') return { type: 'success', label: '在线' }
   if (status === 'partial') return { type: 'warning', label: '部分在线' }
   if (status === 'failed') return { type: 'danger', label: '失败' }
+  if (status === 'absent') return { type: 'danger', label: '设备未接' }
   return { type: 'info', label: '未知' }
 }
 
-/** 1.2.4：电源状态陈旧文案（设备侧读取失败 / 心跳停更） */
+/** 通道健康中文标签（主文案）；state 原文仅作次要信息 */
+function prChannelHealthMeta(row) {
+  const h = row && row.channel_health
+  if (h === 'ok') return { text: '在线', type: 'success' }
+  if (h === 'hub_absent') return { text: '设备未接', type: 'danger' }
+  if (h === 'hub_offline') return { text: '设备离线', type: 'danger' }
+  if (h === 'unregistered') return { text: '未注册', type: 'info' }
+  if (h === 'stale_unknown') return { text: '待确认', type: 'warning' }
+  return { text: '—', type: 'info' }
+}
+
+/** 插线板行摘要：在线 N/M，缺失时追加计数（全缺失只报缺失，不写「在线 0/4」） */
+function prOnlineSummary(row) {
+  if (!row) return '—'
+  const total = Number(row.channels || 0)
+  const absent = Number(row.absent_n || 0)
+  const onlineN = Number(row.online_n != null ? row.online_n : (row.online_channels || 0))
+  if (total > 0 && absent >= total) return `缺失 ${absent}/${total}`
+  if (absent > 0) return `在线 ${onlineN}/${total} · 缺失 ${absent}`
+  return `在线 ${onlineN}/${total}`
+}
+
+/** 1.2.4：电源状态陈旧分钟数（依赖 updated_at/stale_since 带 Z） */
 function prStaleMinutes(row) {
-  if (!row || !row.stale) return null
+  if (!row) return null
   const since = row.stale_since || row.updated_at
   if (!since) return null
   const t = Date.parse(since)
@@ -3599,11 +3622,22 @@ function prStaleMinutes(row) {
 }
 
 function prStaleAlertText(row) {
-  const mins = prStaleMinutes(row)
-  if (mins == null) return ''
-  const name = (row && (row.name || row.power_dev)) || '电源设备'
-  const com = row && row.com ? ` / ${row.com}` : ''
-  return `状态陈旧 ${mins} 分钟（设备侧读取失败）· ${name}${com}`
+  if (!row) return ''
+  const absent = row.disabled_reason === 'device_absent'
+    || String(row.device_state || '').toLowerCase() === 'absent'
+    || row.channel_health === 'hub_absent'
+  if (absent) {
+    const err = row.error != null ? String(row.error).trim() : ''
+    return err || ''
+  }
+  if (row.channel_health === 'stale_unknown') {
+    const err = row.error != null ? String(row.error).trim() : ''
+    if (err) return ''
+    const mins = prStaleMinutes(row)
+    if (mins == null) return ''
+    return `${mins} 分钟未更新`
+  }
+  return ''
 }
 
 function prNodeDisplayName(nodeId) {
@@ -5322,6 +5356,10 @@ function prBlockedReason(row) {
   if (r === 'unregistered') return '未注册（本机使用中），不可远端操作'
   if (r === 'offline') return '通道离线，动作不可用'
   if (r === 'device_missing') return '绑定设备已删除，请重新绑定'
+  if (r === 'device_absent') {
+    const err = row && row.error != null ? String(row.error).trim() : ''
+    return `电源设备未接（${err || '端口未找到'}），动作不可用`
+  }
   return ''
 }
 
@@ -5330,6 +5368,7 @@ function prStateTag(row) {
   if (r === 'unregistered') return { text: '未注册（本机使用中）', type: 'info' }
   if (r === 'offline') return { text: '离线', type: 'info' }
   if (r === 'device_missing') return { text: '绑定设备已删除', type: 'danger' }
+  if (r === 'device_absent') return { text: '设备未接', type: 'danger' }
   if (!prRowBound(row)) return { text: '未绑定', type: 'info' }
   if (prRowLease(row)) return { text: prLeaseText(row), type: 'warning' }
   if (!prBindingEnabled(row)) return { text: '停用', type: 'info' }
@@ -9816,16 +9855,14 @@ const legendRole = [
                 <el-table-column label="通道数" width="80">
                   <template #default="{ row }">{{ row.channels }}</template>
                 </el-table-column>
-                <el-table-column label="在线状态" width="200">
+                <el-table-column label="在线状态" width="220">
                   <template #default="{ row }">
-                    <el-tag size="small" :type="prDeviceStatusMeta(row.status).type">
-                      {{ prDeviceStatusMeta(row.status).label }}
+                    <el-tag size="small" :type="prDeviceStatusMeta(row.status).type"
+                            :title="row.error || undefined">
+                      {{ prOnlineSummary(row) }}
                     </el-tag>
-                    <span class="comres-muted" style="margin-left:4px;font-size:11px">
-                      {{ row.online_channels }}/{{ row.channels }}
-                    </span>
-                    <div v-if="row.stale" style="margin-top:4px">
-                      <el-tag size="small" type="warning" effect="plain"
+                    <div v-if="prStaleAlertText(row)" style="margin-top:4px">
+                      <el-tag size="small" :type="row.disabled_reason === 'device_absent' || row.device_state === 'absent' ? 'danger' : 'warning'" effect="plain"
                               :title="prStaleAlertText(row)">
                         {{ prStaleAlertText(row) }}
                       </el-tag>
@@ -9876,15 +9913,21 @@ const legendRole = [
                 <el-table-column label="状态" width="220">
                   <template #default="{ row }">
                     <div style="display:flex;flex-direction:column;gap:2px;line-height:1.3">
-                      <span>{{ row.state || '—' }}</span>
+                      <el-tag size="small" :type="prChannelHealthMeta(row).type"
+                              :title="row.state ? ('state=' + row.state) : undefined">
+                        {{ prChannelHealthMeta(row).text }}
+                      </el-tag>
                       <span class="comres-muted" style="font-size:11px">
                         <el-tag size="small" :type="prStateSrcTag(row).type" effect="plain"
                                 style="margin-right:4px">{{ prStateSrcTag(row).text }}</el-tag>
                         <span v-if="prStateAgeText(row)">{{ prStateAgeText(row) }}</span>
                         <el-tag v-if="prStateStaleMark(row)" size="small" type="info"
                                 style="margin-left:4px">待确认</el-tag>
+                        <span v-if="row.state" style="margin-left:4px">{{ row.state }}</span>
                       </span>
-                      <el-tag v-if="row.stale" size="small" type="warning" effect="plain"
+                      <el-tag v-if="prStaleAlertText(row)" size="small"
+                              :type="row.disabled_reason === 'device_absent' || row.channel_health === 'hub_absent' ? 'danger' : 'warning'"
+                              effect="plain"
                               style="align-self:flex-start;max-width:100%;white-space:normal;height:auto"
                               :title="prStaleAlertText(row)">
                         {{ prStaleAlertText(row) }}
@@ -10029,15 +10072,21 @@ const legendRole = [
                 <el-table-column label="当前状态" min-width="220">
                   <template #default="{ row }">
                     <div style="display:flex;flex-direction:column;gap:2px;line-height:1.3">
-                      <span>{{ row.state || '—' }}</span>
+                      <el-tag size="small" :type="prChannelHealthMeta(row).type"
+                              :title="row.state ? ('state=' + row.state) : undefined">
+                        {{ prChannelHealthMeta(row).text }}
+                      </el-tag>
                       <span class="comres-muted" style="font-size:11px">
                         <el-tag size="small" :type="prStateSrcTag(row).type" effect="plain"
                                 style="margin-right:4px">{{ prStateSrcTag(row).text }}</el-tag>
                         <span v-if="prStateAgeText(row)">{{ prStateAgeText(row) }}</span>
                         <el-tag v-if="prStateStaleMark(row)" size="small" type="info"
                                 style="margin-left:4px">待确认</el-tag>
+                        <span v-if="row.state" style="margin-left:4px">{{ row.state }}</span>
                       </span>
-                      <el-tag v-if="row.stale" size="small" type="warning" effect="plain"
+                      <el-tag v-if="prStaleAlertText(row)" size="small"
+                              :type="row.disabled_reason === 'device_absent' || row.channel_health === 'hub_absent' ? 'danger' : 'warning'"
+                              effect="plain"
                               style="align-self:flex-start;max-width:100%;white-space:normal;height:auto"
                               :title="prStaleAlertText(row)">
                         {{ prStaleAlertText(row) }}
@@ -10129,7 +10178,13 @@ const legendRole = [
                                    :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
                                    @click="doPrCompensateOn(row)">补偿开</el-button>
                       </span>
-                      <el-button v-if="!prRowBound(row) && me.role === 'admin'" size="small" type="primary" link
+                      <el-tooltip v-if="!prRowBound(row) && me.role === 'admin' && prBlockedReason(row)"
+                                  :content="prBlockedReason(row)" placement="top">
+                        <span style="display:inline-flex">
+                          <el-button size="small" type="primary" link disabled>绑定</el-button>
+                        </span>
+                      </el-tooltip>
+                      <el-button v-else-if="!prRowBound(row) && me.role === 'admin'" size="small" type="primary" link
                                  :disabled="!row.endpoint" @click="openPrBind(row)">绑定</el-button>
                       <el-button v-else-if="me.role === 'admin'" size="small" type="danger" link
                                  :disabled="prIsActionBusy(row)" @click="doPrUnbind(row)">解绑</el-button>

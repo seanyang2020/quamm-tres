@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,39 @@ from app.models import (
 )
 from app.serial_tcp import SerialBusy, SerialConfigError, parse_endpoint
 from app.utils import utcnow
+
+
+def _utc_iso_z(value) -> str | None:
+    """把 naive/aware datetime 统一输出为带 Z 的 UTC ISO8601。
+
+    SQLite 取回多为 naive UTC；裸 isoformat() 无时区后缀时，前端 Date.parse
+    会按本地时区解析，导致「陈旧 N 分钟」被加上时区偏移。
+    例：2026-12-14T10:48:47.110636Z（可保留毫秒）。
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z") or text.endswith("z"):
+            return text[:-1] + "Z"
+        # 已带显式偏移则规范到 UTC Z
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError:
+            return text if text.endswith("Z") else (text + "Z")
+        value = parsed
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    text = value.isoformat()
+    if text.endswith("+00:00"):
+        return text[:-6] + "Z"
+    if text.endswith("Z"):
+        return text
+    return text + "Z"
 
 _log = logging.getLogger(__name__)
 # 非法 device_state 只 warning 一次（按归一前原文）
@@ -215,10 +249,10 @@ def _inventory_row_dict(
         ),
         "state_src": row.state_src,
         "state_at": row.state_at,
-        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        "updated_at": _utc_iso_z(row.updated_at),
         # 1.2.4：超过软阈值未更新 → 前端「状态陈旧」告警
         "stale": bool(stale),
-        "stale_since": stale_since,
+        "stale_since": _utc_iso_z(stale_since) if stale_since else None,
         # 1.2.21：拆分健康语义；停更 ≠ 离线
         "channel_health": health,
         "state_age_s": age,
@@ -407,7 +441,7 @@ def _channel_stale_info(row, *, hub_cadence=None) -> tuple[bool, str | None]:
     elapsed = (utcnow() - row.updated_at).total_seconds()
     if elapsed <= soft:
         return False, None
-    return True, row.updated_at.isoformat()
+    return True, _utc_iso_z(row.updated_at)
 
 
 def _channel_disabled_reason(
@@ -1617,7 +1651,7 @@ def bind(
                 ),
                 "state_age_s": state_age_s(inv_row),
                 "last_reported_at": (
-                    inv_row.updated_at.isoformat()
+                    _utc_iso_z(inv_row.updated_at)
                     if inv_row is not None and inv_row.updated_at
                     else None
                 ),
