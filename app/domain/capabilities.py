@@ -19,6 +19,7 @@ from app.models import (
     Device,
     DeviceSerialPort,
     PowerResBinding,
+    PowerResInventory,
     SerialAction,
     SerialState,
     Setting,
@@ -269,6 +270,37 @@ def _load_context(session: Session, device_ids: list[str]) -> dict[str, Any]:
     for pr in powerres_rows:
         powerres.setdefault(pr.device_id, []).append(pr)
 
+    # 1.2.21：能力卡透出 channel_health / state_age_s（字段只增）
+    powerres_inv: dict[tuple[str, str, int], PowerResInventory] = {}
+    if powerres_rows:
+        from app.domain import powerres as powerres_domain
+
+        inv_keys = {(pr.node_id, pr.power_dev, int(pr.channel)) for pr in powerres_rows}
+        node_ids_pr = {k[0] for k in inv_keys}
+        inv_rows = (
+            session.query(PowerResInventory)
+            .filter(PowerResInventory.node_id.in_(node_ids_pr))
+            .all()
+        )
+        cadence_by_node = {
+            nid: powerres_domain.node_hub_cadence(session, nid) for nid in node_ids_pr
+        }
+        for inv in inv_rows:
+            key = (inv.node_id, inv.power_dev, int(inv.channel))
+            if key in inv_keys:
+                powerres_inv[key] = inv
+        powerres_health: dict[tuple[str, str, int], dict] = {}
+        for key, inv in powerres_inv.items():
+            cad = cadence_by_node.get(key[0])
+            powerres_health[key] = {
+                "channel_health": powerres_domain.channel_health(
+                    inv, hub_cadence=cad,
+                ),
+                "state_age_s": powerres_domain.state_age_s(inv),
+            }
+    else:
+        powerres_health = {}
+
     node_ids = (
         {b.node_id for b in bindings_rows}
         | {b.node_id for b in all_bound}
@@ -292,6 +324,7 @@ def _load_context(session: Session, device_ids: list[str]) -> dict[str, Any]:
         "shared_peers": shared_peers,
         "all_bound": all_bound,
         "powerres": powerres,
+        "powerres_health": powerres_health,
     }
 
 
@@ -349,6 +382,7 @@ def _items_for_device(ctx: dict, device: Device) -> list[dict]:
             shared_keys=ctx["shared_keys"],
             shared_peers=ctx["shared_peers"],
             powerres=ctx.get("powerres", {}).get(device.device_id, []),
+            powerres_health=ctx.get("powerres_health") or {},
         )
     )
     return items
@@ -428,10 +462,12 @@ def _serial_items(
     shared_keys: set[str],
     shared_peers: dict[str, list[dict]],
     powerres: list[PowerResBinding] | None = None,
+    powerres_health: dict | None = None,
 ) -> list[dict]:
     items: list[dict] = []
     matched_bindings: set[int] = set()
     powerres_rows = powerres or []
+    health_map = powerres_health or {}
 
     # 1) declared ports → serial.io（跳过 power/mode）+ power/mode
     for port in ports:
@@ -471,6 +507,7 @@ def _serial_items(
                     shared_keys=shared_keys,
                     shared_peers=shared_peers,
                     powerres_binding=pr_binding,
+                    powerres_health=health_map,
                 )
             )
         elif role == "mode" and port.enabled:
@@ -629,6 +666,7 @@ def _build_power_or_mode_item(
     shared_keys: set[str],
     shared_peers: dict[str, list[dict]],
     powerres_binding: PowerResBinding | None = None,
+    powerres_health: dict | None = None,
 ) -> dict:
     # cap_id 以 slot 为键：换 device 导致 slot 重分配时 key 会变（评审边界 5），
     # 不另做稳定化；action 路由仍按当前 id。
@@ -721,6 +759,17 @@ def _build_power_or_mode_item(
     binding_view = _binding_view(binding, node, shared_keys, shared_with=shared_with)
     if binding_view is None and powerres_binding is not None:
         binding_view = _powerres_binding_view(powerres_binding, node)
+    ch_health = None
+    state_age = None
+    if kind == KIND_POWER and powerres_binding is not None:
+        hk = (
+            powerres_binding.node_id,
+            powerres_binding.power_dev,
+            int(powerres_binding.channel),
+        )
+        info = (powerres_health or {}).get(hk) or {}
+        ch_health = info.get("channel_health")
+        state_age = info.get("state_age_s")
     return {
         "id": cap_id,
         "kind": kind,
@@ -745,6 +794,8 @@ def _build_power_or_mode_item(
                 if powerres_binding and powerres_binding.updated_at else None
             )
         ),
+        "channel_health": ch_health,
+        "state_age_s": state_age,
     }
 
 

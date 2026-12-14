@@ -6,7 +6,6 @@ from datetime import timedelta
 import pytest
 
 from app.constants import DeviceStatus, HealthLevel
-from app.config import settings as powerres_settings
 from app.domain import powerres
 from app.domain import powerres_lease
 from app.domain import wirelog
@@ -415,7 +414,7 @@ def test_t10_unregistered_reasons(session, fast_exec):
         device_id="dev_ls").count() == ports_before
 
 
-# ---- T11: 通道离线 → CHANNEL_OFFLINE -----------------------------------------
+# ---- T11: hub 明确离线 → CHANNEL_OFFLINE；停更 ≠ 离线 -------------------------
 
 def test_t11_offline_channel(session, fast_exec):
     node = _add_node(session)
@@ -435,12 +434,14 @@ def test_t11_offline_channel(session, fast_exec):
     row3 = [i for i in listing if i["channel"] == 3][0]
     assert row3["online"] is False
     assert row3["disabled_reason"] == "offline"
+    assert row3["channel_health"] == "hub_offline"
 
     with pytest.raises(DomainError) as ei:
         powerres.bind(
             session, nid, "relay1", 3, "tcp://127.0.0.1:9903",
             device_id="dev_ls")
     assert ei.value.code == "POWERRES_BIND_CHANNEL_OFFLINE"
+    assert "hub 报离线" in ei.value.message
     assert ei.value.detail["last_reported_at"] is not None
 
     with pytest.raises(DomainError) as ei:
@@ -448,21 +449,23 @@ def test_t11_offline_channel(session, fast_exec):
             session, nid, "relay1", 3, "power_on", by="web:a@x")
     assert ei.value.code == "POWERRES_CHANNEL_OFFLINE"
 
-    # sync 停更超过 2×心跳周期 → 同样视为离线
+    # sync 停更超过软阈值 → stale_unknown，不再等于离线；动作走 status 探测
     inv2 = session.query(PowerResInventory).filter_by(
         node_id=nid, power_dev="relay1", channel=3).one()
     inv2.state = "on"
     inv2.updated_at = utcnow() - timedelta(
-        seconds=2 * powerres_settings.powerres_sync_heartbeat_s + 5)
+        seconds=powerres.power_state_stale_ttl_s() + 5)
     session.commit()
     listing = powerres.list_inventory(session, nid)
     row3 = [i for i in listing if i["channel"] == 3][0]
-    assert row3["online"] is False
-    assert row3["disabled_reason"] == "offline"
-    with pytest.raises(DomainError) as ei:
-        powerres.channel_action(
-            session, nid, "relay1", 3, "power_on", by="web:a@x")
-    assert ei.value.code == "POWERRES_CHANNEL_OFFLINE"
+    assert row3["online"] is True
+    assert row3["disabled_reason"] is None
+    assert row3["channel_health"] == "stale_unknown"
+    # fast_exec：探测有回包 → 动作放行
+    powerres_lease.acquire(session, nid, "relay1", 3, "web:a@x")
+    out = powerres.channel_action(
+        session, nid, "relay1", 3, "power_on", by="web:a@x")
+    assert out["result"] == "ok"
 
 
 # ---- T12: 绑定设备已删 → device_missing，可重绑 ------------------------------
@@ -500,7 +503,7 @@ def test_t12_device_missing_rebind(session, fast_exec):
     assert out["binding"]["slot"] == old_slot
 
 
-# ---- T13: 离线不等于解注册：binding 保留，恢复后可用 -------------------------
+# ---- T13: 停更不等于解注册：binding 保留；探测可达则动作可用 -------------------
 
 def test_t13_offline_keeps_binding_recover(session, fast_exec):
     node = _add_node(session)
@@ -510,23 +513,25 @@ def test_t13_offline_keeps_binding_recover(session, fast_exec):
     _bind(session, nid, "dev_ls")
     powerres_lease.acquire(session, nid, "relay1", 2, "web:a@x")
 
-    # 离线（sync 停更）：binding 保留、enabled 不变，动作拒绝
+    # sync 停更：binding 保留、enabled 不变；stale_unknown + 探测有回包 → 动作放行
     inv = session.query(PowerResInventory).filter_by(
         node_id=nid, power_dev="relay1", channel=2).one()
     inv.updated_at = utcnow() - timedelta(
-        seconds=2 * powerres_settings.powerres_sync_heartbeat_s + 5)
+        seconds=powerres.power_state_stale_ttl_s() + 5)
     session.commit()
 
     b = session.query(PowerResBinding).filter_by(
         node_id=nid, power_dev="relay1", channel=2).one()
-    assert b.enabled is True, "离线不等于解注册，enabled 不应翻转"
+    assert b.enabled is True, "停更不等于解注册，enabled 不应翻转"
 
-    with pytest.raises(DomainError) as ei:
-        powerres.channel_action(
-            session, nid, "relay1", 2, "power_on", by="web:a@x")
-    assert ei.value.code == "POWERRES_CHANNEL_OFFLINE"
+    out = powerres.channel_action(
+        session, nid, "relay1", 2, "power_on", by="web:a@x")
+    assert out["result"] == "ok"
+    # 探测成功应刷新 updated_at
+    session.refresh(inv)
+    assert (utcnow() - inv.updated_at).total_seconds() < 5
 
-    # 恢复在线（sync 刷新）→ 动作可用（仍走租约：holder 本人）
+    # 恢复新鲜后仍可用（仍走租约：holder 本人）
     inv.updated_at = utcnow()
     session.commit()
     out = powerres.channel_action(

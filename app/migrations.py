@@ -291,6 +291,8 @@ def migrate(session: Session) -> None:
         _ensure_columns(session, "flash_job", _FLASH_JOB_SOURCE_COLUMNS)
     _ensure_powerres_tables(session)
     _ensure_columns(session, "power_res_inventory", _POWERRES_INV_COLUMNS)
+    if "power_res_node_cap" in inspect(session.get_bind()).get_table_names():
+        _ensure_columns(session, "power_res_node_cap", _POWERRES_NODE_CAP_COLUMNS)
     _prune_powerres_change_logs(session)
     # 0.54.48：先收敛多绑 + 刷新 label，再建 device 唯一索引（失败可降级）
     _dedupe_powerres_bindings(session)
@@ -451,6 +453,13 @@ _POWERRES_INV_COLUMNS = {
     "detached_by_node": "BOOLEAN NOT NULL DEFAULT 0",
     "detached_at": "DATETIME",
     "detached_reason": "VARCHAR(256)",
+}
+
+# 1.2.21：hub power sync 节拍（channel_health 软/硬阈值）
+_POWERRES_NODE_CAP_COLUMNS = {
+    "sync_mode": "VARCHAR(16)",
+    "full_reconcile_sec": "INTEGER",
+    "sync_heartbeat_s": "INTEGER",
 }
 
 

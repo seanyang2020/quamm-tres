@@ -166,15 +166,22 @@ def _inventory_row_dict(
     row: PowerResInventory,
     bindings: dict,
     leases: dict,
+    *,
+    hub_cadence=None,
 ) -> dict:
     """把 inventory 行渲染成与 GET /inventory 完全同构的完整行 dict（含 lease/binding 快照）。
 
     0.54.44：/changes 复用本构造，保证增量 patch 不会擦掉 bound/lease 等 join 字段。
     """
+    cadence = hub_cadence if hub_cadence is not None else node_hub_cadence(
+        session, row.node_id,
+    )
     bound = bindings.get((row.power_dev, row.channel))
     lease = leases.get((row.power_dev, row.channel))
-    reason = _channel_disabled_reason(session, row, bound)
-    stale, stale_since = _channel_stale_info(row)
+    reason = _channel_disabled_reason(session, row, bound, hub_cadence=cadence)
+    stale, stale_since = _channel_stale_info(row, hub_cadence=cadence)
+    health = channel_health(row, hub_cadence=cadence)
+    age = state_age_s(row)
     return {
         "node_id": row.node_id,
         "power_dev": row.power_dev,
@@ -187,7 +194,7 @@ def _inventory_row_dict(
         "driver": row.driver,
         "restart_hold_ms": row.restart_hold_ms,
         "registered": bool(row.registered),
-        "online": not _channel_offline_row(row),
+        "online": not _channel_offline_row(row, hub_cadence=cadence),
         "disabled_reason": reason,
         "bound": bound is not None,
         "bound_slot": bound.slot if bound else None,
@@ -204,9 +211,12 @@ def _inventory_row_dict(
         "state_src": row.state_src,
         "state_at": row.state_at,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-        # 1.2.4：超过 3×heartbeat 未更新 → 前端「状态陈旧」告警
+        # 1.2.4：超过软阈值未更新 → 前端「状态陈旧」告警
         "stale": bool(stale),
         "stale_since": stale_since,
+        # 1.2.21：拆分健康语义；停更 ≠ 离线
+        "channel_health": health,
+        "state_age_s": age,
     }
 
 
@@ -219,12 +229,114 @@ def list_inventory(session: Session, node_id: str) -> list[dict]:
         .all()
     )
     bindings, leases = _load_inventory_context(session, node_id)
-    return [_inventory_row_dict(session, row, bindings, leases) for row in inv_rows]
+    cadence = node_hub_cadence(session, node_id)
+    return [
+        _inventory_row_dict(session, row, bindings, leases, hub_cadence=cadence)
+        for row in inv_rows
+    ]
 
 
 _FAIL_STATES = frozenset({
     "fail", "failed", "error", "offline", "unreachable", "down",
 })
+
+# hub /api/ports power 段契约默认：周期 full 对账 600s（无上报时兜底，非离线魔法阈值）
+HUB_DEFAULT_FULL_RECONCILE_SEC = 600
+# 软/硬阈值公式地板与垫量（相对 hub 心跳与 full_reconcile_sec，不用作「离线」判定）
+CHANNEL_HEALTH_SOFT_FLOOR_S = 90
+CHANNEL_HEALTH_HARD_PAD_S = 60
+# stale_unknown 动作闸门：向 hub 通道端点发 status/query 的可达探测超时
+CHANNEL_STATUS_PROBE_TIMEOUT_S = 3.0
+
+
+def _positive_int(value, default: int) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return max(1, int(default))
+    return v if v > 0 else max(1, int(default))
+
+
+def resolve_hub_cadence(hub_cadence=None) -> dict:
+    """归一 hub 电源同步节拍：优先调用方/节点上报，缺省用 settings + hub 契约默认。"""
+    c = hub_cadence if isinstance(hub_cadence, dict) else {}
+    hb = _positive_int(
+        c.get("heartbeat_s", c.get("sync_heartbeat_s")),
+        settings.powerres_sync_heartbeat_s,
+    )
+    full = _positive_int(
+        c.get("full_reconcile_sec"),
+        HUB_DEFAULT_FULL_RECONCILE_SEC,
+    )
+    sync_mode = str(c.get("sync_mode") or "full").strip().lower() or "full"
+    return {
+        "sync_mode": sync_mode,
+        "heartbeat_s": hb,
+        "full_reconcile_sec": full,
+    }
+
+
+def channel_thresholds(hub_cadence=None) -> tuple[int, int]:
+    """软阈值 / 硬阈值（秒）。
+
+    软 = max(3×hb, 90s)；硬 = max(full_reconcile_sec + 2×hb, 软 + 60s)。
+    """
+    c = resolve_hub_cadence(hub_cadence)
+    hb = int(c["heartbeat_s"])
+    soft = max(3 * hb, CHANNEL_HEALTH_SOFT_FLOOR_S)
+    hard = max(
+        int(c["full_reconcile_sec"]) + 2 * hb,
+        soft + CHANNEL_HEALTH_HARD_PAD_S,
+    )
+    return soft, hard
+
+
+def node_hub_cadence(session: Session | None, node_id: str | None) -> dict:
+    """从 PowerResNodeCap 读节点上报的 sync 节拍；无则走默认。"""
+    if session is None or not node_id:
+        return resolve_hub_cadence(None)
+    row = session.get(PowerResNodeCap, str(node_id))
+    if row is None:
+        return resolve_hub_cadence(None)
+    raw = {}
+    if getattr(row, "sync_mode", None):
+        raw["sync_mode"] = row.sync_mode
+    if getattr(row, "full_reconcile_sec", None) is not None:
+        raw["full_reconcile_sec"] = row.full_reconcile_sec
+    if getattr(row, "sync_heartbeat_s", None) is not None:
+        raw["heartbeat_s"] = row.sync_heartbeat_s
+    return resolve_hub_cadence(raw or None)
+
+
+def state_age_s(inv_row) -> int | None:
+    """距 inventory.updated_at 的秒数；无时间戳 → None。"""
+    if inv_row is None or getattr(inv_row, "updated_at", None) is None:
+        return None
+    return max(0, int((utcnow() - inv_row.updated_at).total_seconds()))
+
+
+def channel_health(inv_row, *, hub_cadence=None) -> str:
+    """通道健康语义（与「离线」拆分）。
+
+    返回：
+      - ``unregistered``：本机未注册
+      - ``hub_offline``：仅 hub 明确上报失败类 state
+      - ``stale_unknown``：数据停更超过软阈值（含超硬上限）——未知，不等于离线
+      - ``ok``：注册且非失败态，且未超软阈值（或无 updated_at）
+    """
+    if inv_row is None:
+        return "unregistered"
+    if not bool(getattr(inv_row, "registered", True)):
+        return "unregistered"
+    if _channel_failed(getattr(inv_row, "state", None)):
+        return "hub_offline"
+    age = state_age_s(inv_row)
+    if age is None:
+        return "ok"
+    soft, _hard = channel_thresholds(hub_cadence)
+    if age > soft:
+        return "stale_unknown"
+    return "ok"
 
 
 def _channel_online(state) -> bool:
@@ -244,36 +356,33 @@ def _channel_failed(state) -> bool:
     return text in _FAIL_STATES
 
 
-def _channel_offline_row(row) -> bool:
-    """0.54.42b：通道离线 = hub 上报 state 为失败类，或 sync 停更超过 2×心跳周期。
+def _channel_offline_row(row, *, hub_cadence=None) -> bool:
+    """通道「真正离线」：仅 hub 明确上报失败类 state。
 
+    数据停更不再等于离线（见 ``channel_health`` → stale_unknown）。
     state=NULL（手工通道 / 老 hub 未报状态）视为未知，不算离线。
     """
     if row is None:
         return True
-    if _channel_failed(row.state):
-        return True
-    if row.updated_at is None:
-        return False
-    stale_s = max(1, int(settings.powerres_sync_heartbeat_s)) * 2
-    elapsed = (utcnow() - row.updated_at).total_seconds()
-    return elapsed > stale_s
+    return channel_health(row, hub_cadence=hub_cadence) == "hub_offline"
 
 
-def power_state_stale_ttl_s() -> int:
-    """1.2.4：电源状态陈旧阈值 = 3 × hub power sync 心跳间隔。"""
-    return max(1, int(settings.powerres_sync_heartbeat_s)) * 3
+def power_state_stale_ttl_s(hub_cadence=None) -> int:
+    """电源状态陈旧软阈值（秒）= channel_thresholds 软阈值。"""
+    soft, _hard = channel_thresholds(hub_cadence)
+    return soft
 
 
-def _channel_stale_info(row) -> tuple[bool, str | None]:
-    """超过 3×heartbeat 未更新 → (stale=True, stale_since ISO)。
+def _channel_stale_info(row, *, hub_cadence=None) -> tuple[bool, str | None]:
+    """超过软阈值未更新 → (stale=True, stale_since ISO)。
 
     无 updated_at 不判陈旧（与 offline 口径区分：手工通道可能长期不刷）。
     """
     if row is None or row.updated_at is None:
         return False, None
+    soft, _hard = channel_thresholds(hub_cadence)
     elapsed = (utcnow() - row.updated_at).total_seconds()
-    if elapsed <= power_state_stale_ttl_s():
+    if elapsed <= soft:
         return False, None
     return True, row.updated_at.isoformat()
 
@@ -282,11 +391,17 @@ def _channel_disabled_reason(
     session: Session,
     inv,
     binding,
+    *,
+    hub_cadence=None,
 ) -> str | None:
-    """通道不可用原因，优先级 unregistered > offline > device_missing > None。"""
-    if inv is not None and not bool(inv.registered):
+    """通道不可用原因，优先级 unregistered > offline(hub_offline) > device_missing > None。
+
+    stale_unknown 不视为不可用（前端靠 channel_health / state_age_s 展示「状态未知」）。
+    """
+    health = channel_health(inv, hub_cadence=hub_cadence)
+    if health == "unregistered":
         return "unregistered"
-    if _channel_offline_row(inv):
+    if health == "hub_offline":
         return "offline"
     if binding is not None:
         if session.get(Device, binding.device_id) is None:
@@ -672,6 +787,48 @@ def _set_node_cap(session: Session, node_id: str, declared: bool) -> bool:
     return bool(declared)
 
 
+def _set_node_hub_cadence(
+    session: Session,
+    node_id: str,
+    *,
+    sync_mode=None,
+    full_reconcile_sec=None,
+    sync_heartbeat_s=None,
+) -> None:
+    """落库 hub 上报的 power sync 节拍；全空则不动。"""
+    has_any = (
+        sync_mode is not None
+        or full_reconcile_sec is not None
+        or sync_heartbeat_s is not None
+    )
+    if not has_any:
+        return
+    row = session.get(PowerResNodeCap, node_id)
+    if row is None:
+        row = PowerResNodeCap(
+            node_id=node_id,
+            incremental_declared=False,
+            updated_at=utcnow(),
+        )
+        session.add(row)
+    if sync_mode is not None:
+        text = str(sync_mode).strip().lower()
+        row.sync_mode = text or None
+    if full_reconcile_sec is not None:
+        try:
+            v = int(full_reconcile_sec)
+            row.full_reconcile_sec = v if v > 0 else None
+        except (TypeError, ValueError):
+            pass
+    if sync_heartbeat_s is not None:
+        try:
+            v = int(sync_heartbeat_s)
+            row.sync_heartbeat_s = v if v > 0 else None
+        except (TypeError, ValueError):
+            pass
+    row.updated_at = utcnow()
+
+
 def _prune_node_change_log(session: Session, node_id: str, keep: int) -> int:
     ids = [
         r[0]
@@ -791,6 +948,7 @@ def changes(session: Session, node_id: str, since) -> dict:
             final_present[key] = None
 
     bindings, leases = _load_inventory_context(session, node_id)
+    cadence = node_hub_cadence(session, node_id)
     channels: list[dict] = []
     for key in sorted(final_present.keys()):
         pd, ch = key
@@ -800,7 +958,11 @@ def changes(session: Session, node_id: str, since) -> dict:
             .one_or_none()
         )
         if row is not None:
-            channels.append(_inventory_row_dict(session, row, bindings, leases))
+            channels.append(
+                _inventory_row_dict(
+                    session, row, bindings, leases, hub_cadence=cadence,
+                )
+            )
 
     removed = [
         {"node_id": node_id, "power_dev": pd, "channel": ch}
@@ -823,6 +985,9 @@ def sync_inventory(
     removed: list | None = None,
     revision: int | None = None,
     incremental_declared: bool | None = None,
+    sync_mode: str | None = None,
+    full_reconcile_sec: int | None = None,
+    sync_heartbeat_s: int | None = None,
 ) -> dict:
     """节点侧覆盖写 inventory。
 
@@ -1010,6 +1175,15 @@ def sync_inventory(
     else:
         declared = _get_node_cap(session, node_id)
 
+    # 1.2.21：落库 hub power 段 sync 节拍（缺省字段不动历史）
+    _set_node_hub_cadence(
+        session,
+        node_id,
+        sync_mode=sync_mode,
+        full_reconcile_sec=full_reconcile_sec,
+        sync_heartbeat_s=sync_heartbeat_s,
+    )
+
     session.commit()
 
     prune_change_log(session, node_id, keep=_CHANGE_LOG_KEEP)
@@ -1136,14 +1310,15 @@ def bind(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
-    # 0.54.42b：绑定前置校验——只允许「已注册且在线」的通道新建/换绑。
-    # 已存在 binding 保留（离线/未注册只禁用），此处挡的是写操作本身。
+    # 绑定前置：仅 unregistered / hub_offline 拒绝；stale_unknown 允许并回执 state_stale。
     inv_row = (
         session.query(PowerResInventory)
         .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
         .one_or_none()
     )
-    if inv_row is None or not bool(inv_row.registered):
+    cadence = node_hub_cadence(session, node_id)
+    health = channel_health(inv_row, hub_cadence=cadence)
+    if health == "unregistered":
         raise DomainError(
             "POWERRES_BIND_UNREGISTERED",
             f"通道 {power_dev} CH{channel} 本机未注册，禁止绑定",
@@ -1152,19 +1327,24 @@ def bind(
                 "power_dev": power_dev,
                 "channel": channel,
                 "disabled_reason": "unregistered",
+                "channel_health": health,
             },
         )
-    if _channel_offline_row(inv_row):
+    if health == "hub_offline":
         raise DomainError(
             "POWERRES_BIND_CHANNEL_OFFLINE",
-            f"通道 {power_dev} CH{channel} 离线，禁止绑定",
+            f"通道 {power_dev} CH{channel} hub 报离线，禁止绑定",
             {
                 "node_id": node_id,
                 "power_dev": power_dev,
                 "channel": channel,
                 "disabled_reason": "offline",
+                "channel_health": health,
+                "state_age_s": state_age_s(inv_row),
                 "last_reported_at": (
-                    inv_row.updated_at.isoformat() if inv_row.updated_at else None
+                    inv_row.updated_at.isoformat()
+                    if inv_row is not None and inv_row.updated_at
+                    else None
                 ),
             },
         )
@@ -1261,6 +1441,7 @@ def bind(
     # 0.54.46（P1-6）：绑定创建/变更事件（1s 窗口内自动合并）
     record_change_event(session, node_id, power_dev, channel, "binding", "create")
     session.commit()
+    age = state_age_s(inv_row)
     return {
         "binding": _binding_dict(binding),
         "port": {
@@ -1272,6 +1453,9 @@ def bind(
             "label": port.label,
             "enabled": bool(port.enabled),
         },
+        "channel_health": health,
+        "state_stale": health == "stale_unknown",
+        "state_age_s": age,
     }
 
 
@@ -1412,9 +1596,12 @@ def channel_action(
         .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
         .one_or_none()
     )
-    # 0.54.42b：不可用原因细分（unregistered > device_missing > offline），不再用
-    # 含糊的 POWER_DISABLED 掩盖；detail 带 node_id/power_dev/channel/disabled_reason。
-    disabled_reason = _channel_disabled_reason(session, inv, binding)
+    cadence = node_hub_cadence(session, node_id)
+    # 不可用原因细分（unregistered > device_missing > hub_offline）；
+    # stale_unknown → 先向通道端点发 status 探测，有回包才继续，无回包 UNREACHABLE。
+    disabled_reason = _channel_disabled_reason(
+        session, inv, binding, hub_cadence=cadence,
+    )
     if disabled_reason == "unregistered":
         _reject(
             "POWERRES_UNREGISTERED",
@@ -1437,7 +1624,8 @@ def channel_action(
                 "disabled_reason": "device_missing",
             },
         )
-    if disabled_reason == "offline":
+    health = channel_health(inv, hub_cadence=cadence)
+    if health == "hub_offline":
         audit.record(
             session,
             actor=by,
@@ -1447,6 +1635,7 @@ def channel_action(
                 "result": "failed",
                 "error_code": "POWERRES_CHANNEL_OFFLINE",
                 "disabled_reason": "offline",
+                "channel_health": health,
             },
         )
         session.commit()
@@ -1458,8 +1647,69 @@ def channel_action(
                 "power_dev": power_dev,
                 "channel": channel,
                 "disabled_reason": "offline",
+                "channel_health": health,
+                "state_age_s": state_age_s(inv),
             },
         )
+    if health == "stale_unknown":
+        probed_ok, probed_state = _probe_channel_status(
+            endpoint, channel, timeout_s=CHANNEL_STATUS_PROBE_TIMEOUT_S,
+        )
+        if not probed_ok:
+            audit.record(
+                session,
+                actor=by,
+                action=audit_action,
+                detail={
+                    **detail_base,
+                    "result": "failed",
+                    "error_code": "POWERRES_CHANNEL_UNREACHABLE",
+                    "channel_health": health,
+                    "state_age_s": state_age_s(inv),
+                },
+            )
+            session.commit()
+            raise DomainError(
+                "POWERRES_CHANNEL_UNREACHABLE",
+                f"通道 {power_dev} CH{channel} 端点不可达（hub 未回包）",
+                {
+                    "node_id": node_id,
+                    "power_dev": power_dev,
+                    "channel": channel,
+                    "channel_health": health,
+                    "state_age_s": state_age_s(inv),
+                },
+            )
+        if probed_state is not None:
+            inv.state = probed_state
+        inv.updated_at = utcnow()
+        if _channel_failed(inv.state):
+            audit.record(
+                session,
+                actor=by,
+                action=audit_action,
+                detail={
+                    **detail_base,
+                    "result": "failed",
+                    "error_code": "POWERRES_CHANNEL_OFFLINE",
+                    "disabled_reason": "offline",
+                    "channel_health": "hub_offline",
+                    "probed_state": inv.state,
+                },
+            )
+            session.commit()
+            raise DomainError(
+                "POWERRES_CHANNEL_OFFLINE",
+                f"通道 {power_dev} CH{channel} 离线（state={inv.state!r}），拒绝电源动作",
+                {
+                    "node_id": node_id,
+                    "power_dev": power_dev,
+                    "channel": channel,
+                    "disabled_reason": "offline",
+                    "channel_health": "hub_offline",
+                    "state_age_s": state_age_s(inv),
+                },
+            )
 
     # 兜底：binding 被人工置 disabled（无上述三种原因）→ 维持原错误码
     if binding is not None and not bool(binding.enabled):
@@ -1705,6 +1955,41 @@ def channel_action(
     finally:
         if acquired:
             serial_tcp.release(hold_key, by)
+
+
+def _probe_channel_status(
+    endpoint: str,
+    channel: int,
+    *,
+    timeout_s: float = CHANNEL_STATUS_PROBE_TIMEOUT_S,
+) -> tuple[bool, str | None]:
+    """向 hub 通道端点发 status/query 帧做真实可达校验。
+
+    返回 ``(reachable, probed_state)``：有回包 → True（state 可能解析失败仍算可达）；
+    无回包 / 传输失败 → False。绝不靠猜测。
+    """
+    steps = [{
+        "data": _relay_frame_hex(channel, _CHANNEL_OP["power_query"]),
+        "encoding": "hex",
+        "expect_mode": "regex",
+        "expect": r".+",
+        "timeout_ms": max(100, int(float(timeout_s) * 1000)),
+    }]
+    try:
+        r = serial_tcp.execute_steps(
+            ("tcp", endpoint),
+            steps,
+            default_encoding="hex",
+            baudrate=115200,
+            hard_timeout_s=max(0.5, float(timeout_s) + 0.5),
+        )
+    except Exception:  # noqa: BLE001 — 探测失败一律视为不可达
+        return False, None
+    if not getattr(r, "ok", False):
+        return False, None
+    # ok=True 表示 expect 已匹配（有回包）；state 解析失败仍算可达，保留原 state。
+    tail = getattr(r, "response_tail", "") or ""
+    return True, _parse_query_state(tail, channel) if str(tail).strip() else None
 
 
 def _parse_query_state(response: str, channel: int) -> str | None:

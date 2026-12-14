@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.21 — 电源通道：停更 ≠ 离线（channel_health）
+
+- **根因**：`_channel_offline_row` 把 hub 明确失败态与「sync 数据停更」混为一谈（默认 2×30s=60s 即判离线），网络抖动时 `bind` / 电源动作被拒，文案还写「离线」；与 hub 周期 full 对账 600s 矛盾。
+- **语义拆分**：新增 `channel_health` → `ok` / `stale_unknown` / `hub_offline` / `unregistered`；软阈值 `max(3×hb, 90s)`、硬阈值 `max(full_reconcile_sec+2×hb, 软+60s)`，优先用节点上报的 `sync_mode` / `full_reconcile_sec` / 心跳。
+- **bind**：仅 `hub_offline` / `unregistered` 拒绝；`stale_unknown` 放行并回执 `state_stale` + `state_age_s`；离线文案改为「hub 报离线」。
+- **动作闸门**：`hub_offline` 仍 `POWERRES_CHANNEL_OFFLINE`；`stale_unknown` 先向通道端点发 status/query（3s）——有回包则刷新 inventory 并继续，无回包 → `POWERRES_CHANNEL_UNREACHABLE`。
+- **API 字段只增**：inventory / changes / 设备能力卡透出 `channel_health`、`state_age_s`。
+- 测试：`tests/test_powerres_channel_health.py`；全量 831 passed。
+
 ## 1.2.20 — 串口终端换行/回车可配置 + 撤除下行洪水保护
 
 - **显示换行三档**：`shell.html` 关闭 `convertEol`，改流式归一化（可处理 CRLF 跨 chunk）：`auto`（默认，等价旧行为：裸 LF→CRLF、裸 CR 保持）、`normalize`（CR/LF/CRLF 一律 CRLF）、`raw`（透传）。只影响渲染，不改后端字节与落盘日志。

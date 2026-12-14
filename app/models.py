@@ -991,6 +991,9 @@ class PowerResNodeCap(Base):
 
     hub 0.4.68+ 首次 full sync 时带能力位（payload ``incremental`` / ``mode``），
     TRES 落库记录，供能力探测与灰度判断；老 hub 不写、保持缺省 False。
+
+    1.2.21：可选落库 hub power 段上报的 sync 节拍（sync_mode /
+    full_reconcile_sec / sync_heartbeat_s），供 channel_health 软硬阈值使用。
     """
 
     __tablename__ = "power_res_node_cap"
@@ -1001,6 +1004,9 @@ class PowerResNodeCap(Base):
     incremental_declared: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False
     )
+    sync_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    full_reconcile_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sync_heartbeat_s: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
 
 

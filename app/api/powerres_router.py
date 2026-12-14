@@ -279,6 +279,8 @@ def sync(
             incremental_declared = True
         else:
             incremental_declared = None
+        # hub /api/ports power 段亦可带 sync_mode / full_reconcile_sec / 心跳
+        cadence = payload.get("power") if isinstance(payload.get("power"), dict) else {}
         return powerres.sync_inventory(
             session,
             node_id,
@@ -287,6 +289,25 @@ def sync(
             removed=payload.get("removed"),
             revision=payload.get("revision"),
             incremental_declared=incremental_declared,
+            sync_mode=(
+                payload.get("sync_mode")
+                if payload.get("sync_mode") is not None
+                else cadence.get("sync_mode")
+            ),
+            full_reconcile_sec=(
+                payload.get("full_reconcile_sec")
+                if payload.get("full_reconcile_sec") is not None
+                else cadence.get("full_reconcile_sec")
+            ),
+            sync_heartbeat_s=(
+                payload.get("sync_heartbeat_s")
+                if payload.get("sync_heartbeat_s") is not None
+                else (
+                    cadence.get("sync_heartbeat_s")
+                    if cadence.get("sync_heartbeat_s") is not None
+                    else cadence.get("heartbeat_s")
+                )
+            ),
         )
 
     return _domain_http(_run)
