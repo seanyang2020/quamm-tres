@@ -4161,13 +4161,6 @@ function leaseCapTags(row) {
   push('serial', '串口')
   push('power', '电源')
   push('mode', '模式')
-  if (s.counts && typeof s.counts === 'object') {
-    const c = s.counts
-    const bits = []
-    if (c.available) bits.push('可' + c.available)
-    if (c.degraded) bits.push('降' + c.degraded)
-    if (bits.length) tags.push({ key: 'counts', label: bits.join('/') })
-  }
   return tags
 }
 
@@ -8658,10 +8651,10 @@ const legendRole = [
         <el-tabs v-model="schedulingTab">
           <el-tab-pane label="占用" name="leases">
         <el-table :data="leases" border size="small">
-          <el-table-column label="租约" width="96">
+          <el-table-column label="租约" width="120">
             <template #default="{ row }">
               <el-tooltip :content="row.lease_id || '-'" placement="top" :disabled="!row.lease_id">
-                <span class="sched-lease-id">{{ leaseIdShort(row.lease_id) }}</span>
+                <span class="sched-lease-id">{{ row.lease_id || '-' }}</span>
               </el-tooltip>
             </template>
           </el-table-column>
@@ -8752,7 +8745,7 @@ const legendRole = [
           <el-table-column label="来源" width="68">
             <template #default="{ row }">{{ leaseOriginLabel(row.origin) }}</template>
           </el-table-column>
-          <el-table-column label="到期" width="148">
+          <el-table-column label="到期" width="116">
             <template #default="{ row }">
               <el-tooltip :content="leaseExpireTip(row.expires_at)" placement="top">
                 <span>{{ leaseExpireShort(row.expires_at) }}</span>
@@ -8764,14 +8757,14 @@ const legendRole = [
               <el-tag size="small" :type="leaseStateTagType(row.state)">{{ row.state }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="208" fixed="right">
+          <el-table-column label="操作" width="190" fixed="right">
             <template #default="{ row }">
               <div class="sched-lease-ops">
                 <template v-if="isMyLeaseRow(row)">
                   <el-tooltip :content="leaseMaxTip() + ' · 到期 ' + formatLocal(row.expires_at)" placement="top">
-                    <el-button size="small" type="primary" plain :loading="leaseRenewBusy" @click="renewLeaseById(row.lease_id)">续租</el-button>
+                    <el-button size="small" type="primary" link :loading="leaseRenewBusy" @click="renewLeaseById(row.lease_id)">续租</el-button>
                   </el-tooltip>
-                  <el-button size="small" plain @click="releaseLeaseById(row.lease_id)">释放</el-button>
+                  <el-button size="small" type="primary" link @click="releaseLeaseById(row.lease_id)">释放</el-button>
                 </template>
                 <el-button
                   v-if="me && me.role === 'admin'"
