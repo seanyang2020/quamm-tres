@@ -8769,9 +8769,7 @@ const legendRole = [
               <div class="sched-lease-ops">
                 <template v-if="isMyLeaseRow(row)">
                   <el-tooltip :content="leaseMaxTip() + ' · 到期 ' + formatLocal(row.expires_at)" placement="top">
-                    <el-button size="small" type="primary" plain :loading="leaseRenewBusy" @click="renewLeaseById(row.lease_id)">
-                      续租 +30 分
-                    </el-button>
+                    <el-button size="small" type="primary" plain :loading="leaseRenewBusy" @click="renewLeaseById(row.lease_id)">续租</el-button>
                   </el-tooltip>
                   <el-button size="small" plain @click="releaseLeaseById(row.lease_id)">释放</el-button>
                 </template>
