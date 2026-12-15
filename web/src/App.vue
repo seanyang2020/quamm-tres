@@ -3851,6 +3851,50 @@ function leaseOriginLabel(origin) {
   return o ? o : '—'
 }
 
+/** 租约 ID 短显：末 8 位，前置半角省略号 */
+function leaseIdShort(id) {
+  const s = String(id || '')
+  if (!s) return '-'
+  return s.length > 8 ? ('…' + s.slice(-8)) : s
+}
+
+/** 占用表到期短格式 MM-DD HH:mm */
+function leaseExpireShort(iso) {
+  if (!iso) return '-'
+  const d = parseUtcDate(iso)
+  if (!d) return String(iso)
+  const pad = (n) => String(n).padStart(2, '0')
+  return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+}
+
+/** 占用表到期 tooltip：完整本地时间 + 剩余分钟 */
+function leaseExpireTip(iso) {
+  void leaseNowMs.value
+  const full = formatLocal(iso)
+  if (!iso) return full
+  const d = parseUtcDate(iso)
+  if (!d) return full
+  const mins = Math.floor((d.getTime() - Date.now()) / 60000)
+  const remain = mins <= 0 ? '已到期' : ('剩余 ' + mins + ' 分钟')
+  return full + ' · ' + remain
+}
+
+function leaseStateTagType(state) {
+  const s = String(state || '').toUpperCase()
+  if (s === 'GRANTED') return 'success'
+  if (s === 'EXPIRING') return 'warning'
+  return 'info'
+}
+
+/** 申请人：name 空→仅邮箱；name≈email→仅一行姓名样式；否则两行 */
+function leaseApplicantMode(row) {
+  const name = String((row && row.name) || '').trim()
+  const email = String((row && row.email) || '').trim()
+  if (!name) return { mode: 'email', email }
+  if (name.toLowerCase() === email.toLowerCase()) return { mode: 'name', name }
+  return { mode: 'both', name, email }
+}
+
 function deviceLeaseBanner() {
   const d = devicePage.value
   if (!d) return null
@@ -8613,9 +8657,15 @@ const legendRole = [
         <h2>资源调度</h2>
         <el-tabs v-model="schedulingTab">
           <el-tab-pane label="占用" name="leases">
-        <el-table :data="leases" border>
-          <el-table-column prop="lease_id" label="租约" width="140" />
-          <el-table-column label="设备" min-width="320">
+        <el-table :data="leases" border size="small">
+          <el-table-column label="租约" width="96">
+            <template #default="{ row }">
+              <el-tooltip :content="row.lease_id || '-'" placement="top" :disabled="!row.lease_id">
+                <span class="sched-lease-id">{{ leaseIdShort(row.lease_id) }}</span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="设备" min-width="280">
             <template #default="{ row }">
               <div class="sched-dev">
                 <div class="sched-dev-r1">
@@ -8624,8 +8674,6 @@ const legendRole = [
                            class="sched-dev-id"
                            @click="enterDevicePage(row.device_id)">{{ row.device_id }}</el-link>
                   <span v-else class="sched-dev-id">-</span>
-                </div>
-                <div class="sched-dev-r2">
                   <el-tooltip :content="row.display_name || '未命名设备'" placement="top" :disabled="!(row.display_name)">
                     <span class="sched-dev-name">{{ row.display_name || '未命名设备' }}</span>
                   </el-tooltip>
@@ -8659,16 +8707,64 @@ const legendRole = [
               </div>
             </template>
           </el-table-column>
-          <el-table-column prop="email" label="申请人邮箱" width="200" />
-          <el-table-column prop="name" label="申请人姓名" width="140" />
-          <el-table-column prop="purpose" label="用途" />
-          <el-table-column prop="agent_label" label="Agent" width="140" />
-          <el-table-column label="来源" width="90">
+          <el-table-column label="申请人" width="170">
+            <template #default="{ row }">
+              <template v-if="leaseApplicantMode(row).mode === 'both'">
+                <el-tooltip :content="String(row.name || '').trim()" placement="top">
+                  <div class="sched-applicant-name">{{ String(row.name || '').trim() }}</div>
+                </el-tooltip>
+                <el-tooltip :content="String(row.email || '').trim()" placement="top">
+                  <div class="sched-applicant-email">{{ String(row.email || '').trim() }}</div>
+                </el-tooltip>
+              </template>
+              <el-tooltip
+                v-else-if="leaseApplicantMode(row).mode === 'name'"
+                :content="String(row.name || '').trim()"
+                placement="top"
+              >
+                <div class="sched-applicant-name">{{ String(row.name || '').trim() }}</div>
+              </el-tooltip>
+              <el-tooltip
+                v-else
+                :content="String(row.email || '').trim() || '-'"
+                placement="top"
+                :disabled="!String(row.email || '').trim()"
+              >
+                <div class="sched-applicant-email">{{ String(row.email || '').trim() || '-' }}</div>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="用途" min-width="240">
+            <template #default="{ row }">
+              <el-tooltip v-if="row.purpose" :content="row.purpose" placement="top">
+                <div class="sched-purpose">{{ row.purpose }}</div>
+              </el-tooltip>
+              <span v-else>-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="Agent" width="120">
+            <template #default="{ row }">
+              <el-tooltip :content="row.agent_label || '-'" placement="top" :disabled="!row.agent_label">
+                <span class="sched-ellipsis">{{ row.agent_label || '-' }}</span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源" width="68">
             <template #default="{ row }">{{ leaseOriginLabel(row.origin) }}</template>
           </el-table-column>
-          <el-table-column label="到期" width="200"><template #default="{ row }">{{ formatLocal(row.expires_at) }}</template></el-table-column>
-          <el-table-column prop="state" label="状态" width="100" />
-          <el-table-column label="操作" width="260" fixed="right">
+          <el-table-column label="到期" width="148">
+            <template #default="{ row }">
+              <el-tooltip :content="leaseExpireTip(row.expires_at)" placement="top">
+                <span>{{ leaseExpireShort(row.expires_at) }}</span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="84">
+            <template #default="{ row }">
+              <el-tag size="small" :type="leaseStateTagType(row.state)">{{ row.state }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="208" fixed="right">
             <template #default="{ row }">
               <div class="sched-lease-ops">
                 <template v-if="isMyLeaseRow(row)">
@@ -12234,14 +12330,14 @@ const legendRole = [
   background: #0f1115; color: #d7dbe7; border-radius: 8px;
   white-space: pre-wrap; word-break: break-all; font-size: 12px;
 }
-.sched-dev { line-height: 1.45; min-width: 0; }
+.sched-dev { line-height: 1.35; min-width: 0; }
 .sched-dev-r1, .sched-dev-r2, .sched-dev-r3 {
   display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;
 }
 .sched-dev-r2 { margin-top: 2px; }
-.sched-dev-r3 { margin-top: 4px; }
+.sched-dev-r3 { margin-top: 2px; }
 .sched-dev-name {
-  color: #303133; font-weight: 600; max-width: 180px;
+  color: #303133; font-weight: 600; max-width: 160px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom;
 }
 .sched-dev-ip { color: #909399; font-size: 12px; white-space: nowrap; }
@@ -12253,5 +12349,19 @@ const legendRole = [
 .sched-health-dot--ok { background: #67c23a; }
 .sched-health-dot--warn { background: #e6a23c; }
 .sched-health-dot--bad { background: #f56c6c; }
-.sched-lease-ops { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.sched-lease-ops { display: flex; flex-wrap: nowrap; gap: 4px; align-items: center; }
+.sched-lease-id { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.sched-applicant-name {
+  color: #303133; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sched-applicant-email {
+  color: #909399; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sched-purpose {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; word-break: break-word; line-height: 1.35;
+}
+.sched-ellipsis {
+  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+}
 </style>
