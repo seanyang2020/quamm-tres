@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.domain import serial_link as link_status
 from app.constants import (
     DeviceStatus,
     HealthLevel,
@@ -59,55 +60,31 @@ from app.utils import new_device_id, new_flash_id, new_form_id, utcnow
 
 logger = logging.getLogger("quamm-res.catalog")
 
-# 端口健康态：这些视为不可开串口（与 COMRes 灰显口径对齐）
-_SERIAL_BAD_HEALTH = frozenset({"offline", "no_listen"})
+def _batch_serial_links(session: Session, device_ids: list[str]) -> dict:
+    grouped = {did: [] for did in device_ids}
+    if not grouped:
+        return grouped
+    rows = (session.query(WireLogPortBinding, WireLogNode)
+            .outerjoin(WireLogNode, WireLogNode.node_id == WireLogPortBinding.node_id)
+            .filter(WireLogPortBinding.bound_device_id.in_(device_ids))
+            .order_by(WireLogPortBinding.slot).all())
+    for binding, node in rows:
+        if link_status.current_binding(binding):
+            grouped[binding.bound_device_id].append((binding, node))
+    return grouped
 
 
-def _device_status_reason(session: Session, d: Device) -> str:
-    from app.domain.serial_link import device_status_reason
-
-    return device_status_reason(session, d)
-
-
-def _binding_serial_openable(b: WireLogPortBinding) -> bool:
-    """单路 binding 是否视为可用串口（只读派生，供列表灰显）。
-
-    条件：endpoint 非空，且 health 非 offline/no_listen，且 reach_ok 不是 False
-    （reach_ok 为 None=未测 → 仍视为可用）。
-    """
-    if not (b.endpoint or "").strip():
-        return False
-    if (b.health_state or "") in _SERIAL_BAD_HEALTH:
-        return False
-    if b.reach_ok is False:
-        return False
-    return True
-
-
-def _batch_serial_stats(
-    session: Session, device_ids: list[str],
-) -> dict[str, tuple[bool, int]]:
-    """批量计算设备串口派生：device_id → (serial_openable, serial_ports)。"""
-    if not device_ids:
-        return {}
-    rows = (
-        session.query(WireLogPortBinding)
-        .filter(WireLogPortBinding.bound_device_id.in_(device_ids))
-        .all()
+def _serial_lost(device, rows):
+    return link_status.serial_required(device) and not any(
+        link_status.binding_link_ok(b, n) for b, n in rows
     )
-    ports: dict[str, int] = {}
-    openable: dict[str, bool] = {}
-    for b in rows:
-        did = b.bound_device_id
-        if not did:
-            continue
-        ports[did] = ports.get(did, 0) + 1
-        if _binding_serial_openable(b):
-            openable[did] = True
-    return {
-        did: (bool(openable.get(did)), int(ports.get(did, 0)))
-        for did in device_ids
-    }
+
+
+def _visible_status(device, lost):
+    if lost and not device.locked and device.status == DeviceStatus.AVAILABLE:
+        return DeviceStatus.OFFLINE
+    return device.status
+
 
 FORM_TTL_MINUTES = 30
 
@@ -330,7 +307,7 @@ def list_products(session: Session, keyword: str | None = None, only_available: 
             stats[d.model_class] = {"total": 0, "available": 0, "occupied": 0, "leased": 0, "queued": 0}
         st = stats[d.model_class]
         st["total"] += 1
-        if is_claimable(
+        if not d.locked and link_status.can_apply(session, d) and is_claimable(
             d.status, d.health_level, get_runtime_value(session, "allow_apply_when_suspect")
         ):
             st["available"] += 1
@@ -496,7 +473,7 @@ def _public_device(
     session: Session,
     for_agent: bool = True,
     holder_email: str | None = None,
-    serial_stats: tuple[bool, int] | None = None,
+    serial_rows: list | None = None,
     capabilities_summary: dict | None = None,
     lease_info: dict | None = None,
     viewer_email: str | None = None,
@@ -504,7 +481,7 @@ def _public_device(
 ) -> dict:
     """设备公开视图；for_agent=True 时脱敏（不给占用人身份，见 11 §7.5）。
 
-    serial_stats: 可选预计算 (serial_openable, serial_ports)，列表接口批量传入避免 N+1。
+    serial_rows: 预加载的绑定和节点，列表接口批量传入避免 N+1。
     capabilities_summary: 可选预计算能力摘要（由 build_summaries 批量生成）。
     lease_info: Web 视图活跃租约扁平字段（holder_email/lease_id/...）；detail 与 list 同源。
     viewer_email: 当前登录者，用于 lease_is_mine。
@@ -513,10 +490,10 @@ def _public_device(
     allow_suspect = bool(get_runtime_value(session, "allow_apply_when_suspect"))
     from app.domain import consistency
 
-    if serial_stats is None:
-        stats_map = _batch_serial_stats(session, [d.device_id])
-        serial_stats = stats_map.get(d.device_id, (False, 0))
-
+    if serial_rows is None:
+        serial_rows = link_status.links(session, d.device_id)
+    openable = any(link_status.binding_link_ok(b, n) for b, n in serial_rows)
+    lost = link_status.serial_required(d) and not openable
     li = lease_info or {}
     # 兼容旧调用只传 holder_email
     resolved_holder = holder_email if holder_email is not None else li.get("holder_email")
@@ -532,9 +509,9 @@ def _public_device(
         "device_id": d.device_id,
         "display_name": d.display_name,
         "model_class": d.model_class,
-        "status": d.status,
-        "health_level": d.health_level,
-        "claimable": bool(not d.locked)
+        "status": _visible_status(d, lost),
+        "health_level": HealthLevel.L0 if lost else d.health_level,
+        "claimable": bool(not d.locked and not lost)
         and is_claimable(d.status, d.health_level, allow_suspect),
         "adb_address": d.adb_address,
         "position_code": d.position_code,
@@ -543,7 +520,7 @@ def _public_device(
         "last_probe_at": d.last_probe_at.isoformat() if d.last_probe_at else None,
         "last_probe_error": d.last_probe_error or None,
         # t1661：前端区分 offline 原因（ok/node_offline/endpoint_unreachable/…）
-        "status_reason": _device_status_reason(session, d),
+        "status_reason": link_status.device_status_reason(session, d, serial_rows),
         "share_scope": d.share_scope or "shared",
         "locked": bool(d.locked),
         # Agent 视图脱敏：不暴露占用者 / 租约细节
@@ -554,8 +531,8 @@ def _public_device(
         "lease_origin": None if for_agent else lease_origin,
         "lease_is_mine": False if for_agent else lease_is_mine,
         # 只读派生：设备中心「串口」按钮灰显用；不落库
-        "serial_openable": bool(serial_stats[0]),
-        "serial_ports": int(serial_stats[1]),
+        "serial_openable": openable,
+        "serial_ports": len(serial_rows),
         # source / simulated：UI 与 AI 识别模拟设备；claimable 口径本 P0 不动
         "source": d.source,
         "simulated": bool(d.simulated),
@@ -651,11 +628,18 @@ def list_devices(
     if model_class:
         q = q.filter(Device.model_class == model_class)
     if status:
-        q = q.filter(Device.status == status)
+        if status == DeviceStatus.OFFLINE:
+            q = q.filter(Device.status.in_([DeviceStatus.OFFLINE, DeviceStatus.AVAILABLE]))
+        else:
+            q = q.filter(Device.status == status)
     else:
         # 默认不展示已注销（retired）/已忽略（ignored）设备；显式传 status 仍可查询
         q = q.filter(Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
     devices = q.order_by(Device.device_id).all()
+    serial_map = _batch_serial_links(session, [d.device_id for d in devices])
+    if status:
+        devices = [d for d in devices if _visible_status(
+            d, _serial_lost(d, serial_map[d.device_id])) == status]
     if claimable_only:
         # 只把"当前真正可申请"的设备返回给 Agent，避免拿到连不上的机器。
         # 与 _public_device 同口径：status/health/locked + 排除 ADB/MAC 重复登记（0.54.35 / 1.1.1）。
@@ -665,7 +649,7 @@ def list_devices(
         devices = [
             d for d in devices
             if is_claimable(d.status, d.health_level, allow_suspect)
-            and not d.locked
+            and not d.locked and not _serial_lost(d, serial_map[d.device_id])
             and d.device_id not in dup_ids
         ]
     devices = devices[:limit]
@@ -673,7 +657,6 @@ def list_devices(
     if not for_agent:
         # Web 视图：活跃租约扁平字段（list/detail 同源，不再用 owner 代理）
         lease_map = _batch_active_leases(session)
-    serial_map = _batch_serial_stats(session, [d.device_id for d in devices])
     # v1.2.15：基线表一次查出，避免列表 N+1
     baseline_index = None
     try:
@@ -690,7 +673,7 @@ def list_devices(
             holder_email=(lease_map.get(d.device_id) or {}).get("holder_email"),
             lease_info=lease_map.get(d.device_id),
             viewer_email=viewer_email,
-            serial_stats=serial_map.get(d.device_id, (False, 0)),
+            serial_rows=serial_map[d.device_id],
             baseline_index=baseline_index,
         )
         for d in devices

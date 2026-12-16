@@ -36,6 +36,7 @@ STATUS_REASON_PROBE_NO_RESPONSE = "probe_no_response"
 
 _STATUS_REASONS = frozenset({
     STATUS_REASON_OK,
+    "no_binding", "link_unknown",
     STATUS_REASON_NODE_OFFLINE,
     STATUS_REASON_ENDPOINT_UNREACHABLE,
     STATUS_REASON_PROBE_FAILED,
@@ -79,7 +80,7 @@ def _parse_ts(value: Any) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is not None:
-        dt = dt.replace(tzinfo=None)
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
 
 
@@ -88,44 +89,93 @@ def _is_fresh(checked_at: datetime | None, *, window_s: int | None = None) -> bo
         return False
     win = int(window_s if window_s is not None else link_freshness_window_s())
     age = (utcnow() - checked_at).total_seconds()
-    return age <= win
+    return -5 <= age <= win
 
 
-def binding_link_ok(
-    binding: WireLogPortBinding,
-    node: WireLogNode | None,
-    *,
-    port: dict | None = None,
-) -> bool:
-    """链路是否可达（不计 probe/health_state）。
+def current_binding(binding):
+    from app.domain.node_res import is_tcp_com_detached
+    return (binding.health_state or "").lower() not in ("offline", "superseded") and not is_tcp_com_detached(binding)
 
-    兼容旧节点：无 link_state 时仅看 reach_ok / shell_reachable。
-    """
-    if node is None or (node.status or "").lower() != "online":
+
+def binding_link_ok(binding, node, *, port=None):
+    from app.domain.comres_prune import node_effectively_online
+    if (not node_effectively_online(node) or not current_binding(binding)
+            or not (binding.endpoint or "").strip() or binding.health_state in ("no_listen", "stale")):
         return False
-    if binding.reach_ok is True:
-        return True
-    if bool(binding.shell_reachable):
-        return True
-
-    link_state = None
-    if port and port.get("link_state") is not None:
-        link_state = str(port.get("link_state") or "").strip().lower()
-    elif getattr(binding, "link_state", None):
-        link_state = str(binding.link_state or "").strip().lower()
-    if link_state in ("ok", "up", "online"):
-        # 新鲜窗口：优先 port 上报时间，否则 binding.last_checked_at
-        checked = None
-        if port:
-            checked = (
-                _parse_ts(port.get("link_checked_at"))
-                or _parse_ts(port.get("checked_at"))
-            )
-        if checked is None:
-            checked = binding.last_checked_at
-        if _is_fresh(checked):
+    port = port or {}
+    state = str(port.get("link_state") or binding.link_state or "").lower()
+    checked = binding.link_checked_at or _parse_ts(port.get("link_checked_at")) or binding.last_checked_at
+    reach_at = binding.reach_checked_at
+    if binding.reach_ok is not None and reach_at and (not checked or reach_at >= checked):
+        return bool(binding.reach_ok)
+    if _is_fresh(checked):
+        if state in ("down", "failed", "offline", "error", "fail"):
+            return False
+        if state in ("ok", "up", "online") or binding.shell_reachable:
             return True
-    return False
+    return binding.reach_ok is True
+
+
+def links(session, device_id):
+    rows = (session.query(WireLogPortBinding, WireLogNode)
+            .outerjoin(WireLogNode, WireLogNode.node_id == WireLogPortBinding.node_id)
+            .filter(WireLogPortBinding.bound_device_id == device_id)
+            .order_by(WireLogPortBinding.slot).all())
+    return [(b, n) for b, n in rows if current_binding(b)]
+
+
+def best_link(rows):
+    from app.domain.comres_prune import node_effectively_online
+
+    def rank(pair):
+        b, n = pair
+        if binding_link_ok(b, n):
+            return 0
+        if not node_effectively_online(n):
+            return 1
+        if b.reach_ok is False or b.health_state == "no_listen" or b.link_state:
+            return 2
+        return 3
+
+    return min(rows, key=rank, default=(None, None))
+
+
+def serial_required(device):
+    origin = device.register_channel == "comres_tcp" or "comres_origin" in (_json_obj(device.eng_config) or {})
+    if device.source != "serial" and not origin:
+        return False
+    return not (device.ip and device.last_probe_at and _is_fresh(device.last_probe_at)
+                and (_json_obj(device.eng_config) or {}).get("adb_verified_at")
+                == device.last_probe_at.isoformat())
+
+
+def can_apply(session, device):
+    return not serial_required(device) or any(
+        binding_link_ok(b, n) for b, n in links(session, device.device_id)
+    )
+
+
+def reconcile_devices(session, ids):
+    session.flush()
+    for did in set(ids) - {None}:
+        d = session.get(Device, did)
+        if not d or not serial_required(d) or d.status not in (
+                DeviceStatus.AVAILABLE, DeviceStatus.OCCUPIED, DeviceStatus.OFFLINE):
+            continue
+        if can_apply(session, d):
+            recover_device_if_offline(session, did)
+            d.health_level = HealthLevel.L3
+        else:
+            d.health_level = HealthLevel.L0
+            if d.status == DeviceStatus.AVAILABLE and not d.locked:
+                if _has_active_lease(session, did):
+                    d.status = DeviceStatus.OCCUPIED
+                else:
+                    from app.domain.notices import notify_device_offline
+                    d.status = DeviceStatus.OFFLINE
+                    notify_device_offline(session, d, d.owner)
+                    audit.record(session, actor="system", action="serial_offline",
+                                 device_id=did, detail={"reason": device_status_reason(session, d)})
 
 
 def serial_device_probe_result(
@@ -135,16 +185,12 @@ def serial_device_probe_result(
 
     probe/health_state 不进入判活分支。
     """
-    binding = (
-        session.query(WireLogPortBinding)
-        .filter(WireLogPortBinding.bound_device_id == device.device_id)
-        .order_by(WireLogPortBinding.slot)
-        .first()
-    )
+    rows = links(session, device.device_id)
+    binding, node = best_link(rows)
     if binding is None:
         return ProbeResult(level=HealthLevel.L0, extra={"reason": "no_binding"})
-    node = session.get(WireLogNode, binding.node_id)
-    if node is None or (node.status or "").lower() != "online":
+    from app.domain.comres_prune import node_effectively_online
+    if not node_effectively_online(node):
         return ProbeResult(
             level=HealthLevel.L0,
             extra={"reason": "serial_host_not_online", "node": binding.node_id},
@@ -248,15 +294,14 @@ def maybe_recover_binding_device(
     )
 
 
-def device_status_reason(session: Session, device: Device) -> str:
+def device_status_reason(session: Session, device: Device, rows=None) -> str:
     """设备详情 status_reason 枚举。"""
-    binding = (
-        session.query(WireLogPortBinding)
-        .filter(WireLogPortBinding.bound_device_id == device.device_id)
-        .order_by(WireLogPortBinding.slot)
-        .first()
-    )
+    if rows is None:
+        rows = links(session, device.device_id)
+    binding, node = best_link(rows)
     if binding is None:
+        if serial_required(device):
+            return "no_binding"
         # 非串口 / 未挂串口：offline → endpoint_unreachable，其余 ok
         if device.status == DeviceStatus.OFFLINE:
             return STATUS_REASON_ENDPOINT_UNREACHABLE
@@ -267,10 +312,12 @@ def device_status_reason(session: Session, device: Device) -> str:
             return STATUS_REASON_PROBE_FAILED
         return STATUS_REASON_OK
 
-    node = session.get(WireLogNode, binding.node_id)
-    if node is None or (node.status or "").lower() != "online":
+    from app.domain.comres_prune import node_effectively_online
+    if not node_effectively_online(node):
         return STATUS_REASON_NODE_OFFLINE
     if not binding_link_ok(binding, node):
+        if binding.reach_ok is None and not binding.link_state and binding.health_state != "no_listen":
+            return "link_unknown"
         return STATUS_REASON_ENDPOINT_UNREACHABLE
 
     hs = (binding.health_state or "").lower()

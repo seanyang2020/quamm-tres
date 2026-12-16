@@ -311,6 +311,9 @@ def prune_maintenance(session: Session, *, dry_run: bool = False,
     now = utcnow()
     applied = []
     actor = actor or "prune"
+    affected = {d for d, in session.query(WireLogPortBinding.bound_device_id).filter(
+        WireLogPortBinding.node_id.in_([item["node_id"] for item in plan["stale"] + plan["orphan_nodes"]])
+    )}
 
     # 1) online 超时 → offline + ports stale
     for item in plan["stale"]:
@@ -414,6 +417,8 @@ def prune_maintenance(session: Session, *, dry_run: bool = False,
             "device_ids": [r["device_id"] for r in stale_ph.get("retired") or []],
         })
 
+    from app.domain.serial_link import reconcile_devices
+    reconcile_devices(session, affected)
     record_last_run(session, actor=actor, plan=plan, applied_count=len(applied))
     session.commit()
     return {

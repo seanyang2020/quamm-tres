@@ -622,7 +622,13 @@ def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False)
         device_id = device.device_id
     if session.get(Device, device_id) is None:
         raise DomainError("WL_DEVICE_NOT_FOUND", "目标设备不存在")
+    from app.domain.serial_link import reconcile_devices
+    old = binding.bound_device_id
+    binding.auto_device_id = None
     binding.bound_device_id = device_id
+    if (binding.allocated_by or "").startswith("auto:"):
+        binding.allocated_by = binding.allocated_at = binding.allocated_expire = None
+    reconcile_devices(session, [old, device_id])
     _audit(session, node_id, "bind_port", actor=actor,
            detail={"slot": slot, "device": device_id})
     session.commit()
@@ -1283,7 +1289,9 @@ def detach_binding(session, node_id, slot, actor=None):
     """解绑：把该路串口从设备上摘下来（设备本体不删）。"""
     binding = _get_binding_or_raise(session, node_id, slot)
     old = binding.bound_device_id
-    binding.bound_device_id = None
+    binding.auto_device_id = binding.bound_device_id = None
+    from app.domain.serial_link import reconcile_devices
+    reconcile_devices(session, [old])
     _audit(session, node_id, "detach_serial_slot", actor=actor,
            detail={"slot": slot, "detached_device_id": old})
     session.commit()

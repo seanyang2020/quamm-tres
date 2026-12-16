@@ -354,7 +354,11 @@ def test_build_summaries_batch_no_n_plus_1(session):
 
 def test_capabilities_flag_off(session):
     _add_device(session, "dev_flag")
+    from app.models import WireLogNode
     p = _add_node(session, "flag-n")
+    node = session.get(WireLogNode, p["node_id"])
+    node.status = "online"
+    node.last_heartbeat_at = utcnow()
     _add_binding(session, node_id=p["node_id"], device_id="dev_flag")
     session.add(Setting(key="capabilities_v1", value="false", updated_at=utcnow()))
     session.commit()

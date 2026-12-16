@@ -407,3 +407,50 @@ def test_batch_swap_and_unknown(session, monkeypatch, method, reverse):
     assert report(update, [None, a.sn]) == [None, a.device_id]
     assert report(update, [a.sn, a.sn]) == [None, None]
     assert session.query(Device).count() == 2
+
+
+def test_expired_auto_move_and_live_cross_node_conflict(session, monkeypatch):
+    from datetime import timedelta
+    from app.models import WireLogNode
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *a: (True, None))
+    hosts = [_prov(session, f"host{i}") for i in range(2)]
+    d = _seed_device(session, sn="BMG26500099")
+
+    def report(i, com):
+        host = hosts[i]
+        ip = f"10.9.0.{i + 1}"
+        comres.register(session, host["node_token"], {
+            "node_id": host["node_id"], "local_ip": ip,
+            "ports": [{"com": f"COM{com}", "endpoint": f"tcp://{ip}:{9400 + com}",
+                       "identity_state": "fresh", "fingerprint": {"identity": {"sn": d.sn}}}],
+        })
+        session.expire_all()
+        return session.query(WireLogPortBinding).filter_by(
+            node_id=host["node_id"], com_name=f"COM{com}").one()
+
+    first = report(0, 3)
+    assert first.bound_device_id == d.device_id
+    assert report(1, 4).bound_device_id is None
+    first.allocated_expire = utcnow() - timedelta(seconds=1)
+    session.get(WireLogNode, first.node_id).status = "offline"
+    session.commit()
+    comres.expire_allocations(session)
+    assert first.allocated_by is None
+    assert report(0, 16).bound_device_id == d.device_id
+    assert first.bound_device_id is None
+    assert session.query(Device).count() == 1
+
+
+def test_conflicting_strong_keys_do_not_fill_or_create(session):
+    host = _prov(session)
+    a = _seed_device(session, sn="BMG26500099")
+    b = _seed_device(session, mac="a0:ac:78:a0:d7:50")
+    comres.register(session, host["node_token"], {
+        "node_id": host["node_id"], "local_ip": "10.9.0.1",
+        "ports": [{"com": "COM3", "endpoint": "tcp://10.9.0.1:9403",
+                   "identity_state": "fresh",
+                   "fingerprint": {"identity": {"sn": a.sn, "mac": b.mac}}}],
+    })
+    assert session.query(WireLogPortBinding).one().bound_device_id is None
+    assert not a.mac and not b.sn
+    assert session.query(Device).count() == 2

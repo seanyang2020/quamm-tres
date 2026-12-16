@@ -41,7 +41,8 @@ def _persist_eng_config(device, result) -> None:
     eng_config = extra.get("eng_config") or {}
     if not build_info and not eng_config:
         return
-    payload = {}
+    from app.domain.serial_link import _json_obj
+    payload = _json_obj(device.eng_config) or {}
     if build_info:
         payload["build_info"] = build_info
     if eng_config:
@@ -90,7 +91,9 @@ def run_patrol_round(
             .filter(WireLogPortBinding.bound_device_id == d.device_id)
             .first()
         ) is not None
-        if d.source == "serial" or has_serial:
+        from app.domain import serial_link
+        adb_ok = False
+        if serial_link.serial_required(d) or d.source == "serial" or has_serial:
             result = None
             if d.ip:
                 adb = RealXosProber().probe(
@@ -98,6 +101,7 @@ def run_patrol_round(
                     timeout=settings.probe_timeout_seconds,
                 )
                 if adb.reachable_l3:
+                    adb_ok = True
                     result = adb
             if result is None:
                 result = _serial_device_result(session, d)
@@ -144,6 +148,11 @@ def run_patrol_round(
         if probed_project:
             d.project_name = probed_project
         _persist_eng_config(d, result)
+        if adb_ok:
+            import json
+            data = serial_link._json_obj(d.eng_config) or {}
+            data["adb_verified_at"] = d.last_probe_at.isoformat()
+            d.eng_config = json.dumps(data, ensure_ascii=False)
 
         if result.reachable_l3:
             d.health_level = HealthLevel.L3
@@ -152,10 +161,10 @@ def run_patrol_round(
             d.consecutive_failures = 0
             d.last_seen_at = utcnow()
             d.last_probe_error = None  # 成功清空失败原因
-            if d.status == DeviceStatus.PENDING:
+            if d.status == DeviceStatus.PENDING and not d.locked and not serial_link.serial_required(d):
                 d.status = DeviceStatus.AVAILABLE  # 转正（10 §5）
                 audit.record(session, actor="system", action="auto_promote", device_id=d.device_id)
-            elif was_offline:
+            elif was_offline and not d.locked:
                 if _has_active_lease(session, d.device_id):
                     d.status = DeviceStatus.OCCUPIED
                 else:
@@ -170,8 +179,8 @@ def run_patrol_round(
             err = getattr(result, "error", None) or (result.extra or {}).get("error")
             d.last_probe_error = (str(err).strip()[:512] if err else None)
             # knock 已在 probe_device 内统一处理；此处不再二次 knock_recover。
-            if d.status in (DeviceStatus.AVAILABLE, DeviceStatus.OFFLINE):
-                if d.consecutive_failures < int(get_runtime_value(session, "patrol_fail_threshold")):
+            if not d.locked and d.status in (DeviceStatus.AVAILABLE, DeviceStatus.OFFLINE):
+                if not serial_link.serial_required(d) and d.consecutive_failures < int(get_runtime_value(session, "patrol_fail_threshold")):
                     suspect += 1
                 else:
                     if d.status != DeviceStatus.OFFLINE:

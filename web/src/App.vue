@@ -8639,6 +8639,7 @@ const legendRole = [
                 </el-descriptions-item>
                 <el-descriptions-item label="最近在线">{{ devicePage.last_seen_at ? formatLocal(devicePage.last_seen_at) : '—' }}</el-descriptions-item>
                 <el-descriptions-item label="串口可用">{{ devicePage.serial_openable ? '是' : '否' }}（{{ devicePage.serial_ports || 0 }}）</el-descriptions-item>
+                <el-descriptions-item v-if="devicePage.status_reason && devicePage.status_reason !== 'ok'" label="状态原因">{{ ({ no_binding: "未绑定串口", node_offline: "串口节点离线", link_unknown: "链路尚未验证", endpoint_unreachable: "端点不可达", probe_no_response: "探测无响应", probe_failed: "探测失败" })[devicePage.status_reason] || devicePage.status_reason }}</el-descriptions-item>
                 <el-descriptions-item label="电源绑定">{{ (devicePowerBindings || []).length }} 路</el-descriptions-item>
               </el-descriptions>
             </el-card>

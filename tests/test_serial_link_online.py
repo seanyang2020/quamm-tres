@@ -244,3 +244,65 @@ def test_old_node_without_link_state_uses_reach_ok(session):
         session, session.get(Device, "dev_link_test01"),
     )
     assert result.reachable_l3 is True
+
+
+def test_multi_link_stale_heartbeat_and_detach(session):
+    from app.domain import serial
+    host, did, bid = _seed_serial_device(session, reach_ok=False,
+                                        status=DeviceStatus.AVAILABLE)
+    node = session.get(WireLogNode, host["node_id"])
+    d = session.get(Device, did)
+    first = session.get(WireLogPortBinding, bid)
+    first.slot = 1
+    session.flush()
+    other = WireLogPortBinding(node_id=node.node_id, slot=2, com_name="COM2",
+                               endpoint="tcp://127.0.0.1:20002", bound_device_id=did,
+                               health_state="online", reach_ok=True)
+    session.add(other)
+    session.commit()
+    assert serial_link.serial_device_probe_result(session, d).reachable_l3
+    assert serial.caps(session, did)["log"]["slot"] == 2
+    node.last_heartbeat_at = utcnow() - timedelta(days=1)
+    session.flush()
+    assert not serial_link.can_apply(session, d)
+    assert catalog.device_info(session, did)["status_reason"] == "node_offline"
+    node.last_heartbeat_at = utcnow()
+    wirelog.detach_binding(session, node.node_id, 2)
+    assert d.status == DeviceStatus.OFFLINE
+    wirelog.detach_binding(session, node.node_id, 1)
+    assert catalog.device_info(session, did)["status_reason"] == "no_binding"
+    assert not serial.caps(session, did)["log"]["available"]
+
+
+def test_late_reach_does_not_recover_replaced_port(session):
+    _, did, bid = _seed_serial_device(session, reach_ok=False, status=DeviceStatus.OFFLINE)
+    binding = session.get(WireLogPortBinding, bid)
+    snapshot, = comres._reach_probe_snapshots([binding])
+    binding.last_checked_at = utcnow() + timedelta(seconds=1)
+    session.commit()
+    assert comres._write_reach_row(bid, reach_ok=True, reach_error=None,
+                                   reach_checked_at=utcnow(), snapshot=snapshot) is False
+    session.expire_all()
+    assert not binding.reach_ok
+    assert session.get(Device, did).status == DeviceStatus.OFFLINE
+
+
+def test_stale_status_filter_empty_heartbeat_and_adb(session):
+    host, did, bid = _seed_serial_device(session, reach_ok=True,
+                                        status=DeviceStatus.AVAILABLE, health=HealthLevel.L3)
+    node = session.get(WireLogNode, host["node_id"])
+    node.last_heartbeat_at = utcnow() - timedelta(days=1)
+    session.commit()
+    assert not catalog.list_devices(session, status="available")
+    assert catalog.list_devices(session, status="offline")[0]["device_id"] == did
+    assert not catalog.list_devices(session, claimable_only=True)
+    comres.heartbeat(session, host["node_token"], {"node_id": host["node_id"], "ports": []})
+    assert session.get(WireLogPortBinding, bid).bound_device_id == did
+    d = session.get(Device, did)
+    d.ip = "127.0.0.1"
+    d.last_probe_at = utcnow()
+    d.eng_config = json.dumps({"adb_verified_at": d.last_probe_at.isoformat()})
+    session.get(WireLogPortBinding, bid).reach_ok = False
+    session.flush()
+    assert serial_link.can_apply(session, d)
+    assert not catalog.device_info(session, did)["serial_openable"]

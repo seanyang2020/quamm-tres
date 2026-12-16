@@ -8,7 +8,7 @@ from app import web_auth
 from app.constants import DeviceStatus, HealthLevel
 from app.domain import catalog, wirelog
 from app.migrations import migrate
-from app.models import Credential, Device, Principal, WireLogPortBinding
+from app.models import Credential, Device, Principal, WireLogNode, WireLogPortBinding
 from app.utils import utcnow
 
 
@@ -66,7 +66,11 @@ def _add_device(session, device_id: str, *, name: str | None = None) -> Device:
 
 
 def _add_node(session, name: str = "so-n"):
-    return wirelog.provision_host(session, display_name=name, operator="t")
+    host = wirelog.provision_host(session, display_name=name, operator="t")
+    node = session.get(WireLogNode, host["node_id"])
+    node.status = "online"
+    node.last_heartbeat_at = utcnow()
+    return host
 
 
 def _add_binding(
@@ -117,7 +121,7 @@ def test_serial_openable_false_when_health_offline(session):
     rows = catalog.list_devices(session, for_agent=False)
     row = next(r for r in rows if r["device_id"] == "dev_off")
     assert row["serial_openable"] is False
-    assert row["serial_ports"] == 1
+    assert row["serial_ports"] == 0
 
 
 def test_serial_openable_false_when_reach_ok_false(session):
@@ -143,8 +147,8 @@ def test_serial_openable_false_when_unbound(session):
     assert row["serial_ports"] == 0
 
 
-def test_serial_openable_true_when_reach_untested(session):
-    """reach_ok=None（未测）且 health 正常 → 视为可用。"""
+def test_serial_openable_false_when_reach_untested(session):
+    """reach_ok=None（未测）且无其它成功证据 → 不可用。"""
     _add_device(session, "dev_ut")
     p = _add_node(session, "ut-n")
     _add_binding(session, node_id=p["node_id"], device_id="dev_ut",
@@ -153,7 +157,7 @@ def test_serial_openable_true_when_reach_untested(session):
 
     rows = catalog.list_devices(session, for_agent=False)
     row = next(r for r in rows if r["device_id"] == "dev_ut")
-    assert row["serial_openable"] is True
+    assert row["serial_openable"] is False
     assert row["serial_ports"] == 1
 
 

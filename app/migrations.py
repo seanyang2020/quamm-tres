@@ -200,6 +200,8 @@ _WL_REACH_COLUMNS = {
 # t1661：hub 可选 link_state（字段只增；旧节点缺省 → 判活退回 reach_ok/shell）
 _WL_LINK_STATE_COLUMNS = {
     "link_state": "VARCHAR(16)",
+    "link_checked_at": "DATETIME",
+    "auto_device_id": "VARCHAR(32)",
 }
 
 # t981：standalone 设备指纹（fp.v1 JSON，可空）

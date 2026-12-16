@@ -704,6 +704,12 @@ def _is_auto_allocation(binding: WireLogPortBinding) -> bool:
     return bool(binding.allocated_by) and str(binding.allocated_by).startswith("auto:")
 
 
+def _automatic_relation(binding):
+    return _is_auto_allocation(binding) or bool(
+        binding.bound_device_id and binding.auto_device_id == binding.bound_device_id
+    )
+
+
 def _is_allocated(binding: WireLogPortBinding, now=None) -> bool:
     """真实租用占用：非 auto:* 且 marker 未过期。
 
@@ -758,6 +764,8 @@ def _clear_allocation(binding: WireLogPortBinding) -> dict:
         ),
         "kept_bound_device_id": binding.bound_device_id,
     }
+    if _is_auto_allocation(binding):
+        binding.auto_device_id = binding.bound_device_id
     binding.allocated_by = None
     binding.allocated_at = None
     binding.allocated_expire = None
@@ -819,6 +827,8 @@ def expire_allocations(session: Session) -> list[dict]:
             released.append({"node_id": b.node_id, "com_key": b.com_key, **detail})
 
     if released:
+        from app.domain.serial_link import reconcile_devices
+        reconcile_devices(session, [r["was_device_id"] for r in released])
         session.commit()
     return released
 
@@ -831,6 +841,8 @@ def _mark_allocated(binding: WireLogPortBinding, by: str, ttl_s: int | None = No
         ttl = AUTO_ALLOCATED_TTL_S
     else:
         ttl = ALLOCATED_TTL_S
+    if by.startswith("auto:"):
+        binding.auto_device_id = binding.bound_device_id
     binding.allocated_by = by
     binding.allocated_at = now
     binding.allocated_expire = now + timedelta(seconds=ttl)
@@ -1323,14 +1335,15 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding.shell_mac = str(port.get("shell_mac") or port.get("mac")).strip().lower()
     if port.get("shell_ip") or port.get("ip"):
         binding.shell_ip = str(port.get("shell_ip") or port.get("ip")).strip()
-    if "shell_reachable" in port:
-        binding.shell_reachable = bool(port["shell_reachable"])
+    binding.shell_reachable = bool(port.get("shell_reachable"))
+    binding.link_state = None
     if port.get("link_state") is not None:
         ls = str(port.get("link_state") or "").strip().lower() or None
         binding.link_state = ls
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
+    binding.link_checked_at = _link_timestamp(port, binding.last_checked_at)
 
     # 新建或 endpoint/tcp_port 变化 → 需要即时探测；变化时先清旧 reach_*，避免残留
     endpoint_changed = (
@@ -1344,6 +1357,14 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding.reach_error = None
         binding.reach_checked_at = None
     return binding, needs_probe
+
+
+def _link_timestamp(port, now):
+    from app.domain.serial_link import _parse_ts
+    if "link_checked_at" not in port:
+        return now
+    stamp = _parse_ts(port["link_checked_at"])
+    return min(stamp, now) if stamp else datetime.min
 
 
 def _bulk_upsert_comres_bindings(
@@ -1497,12 +1518,12 @@ def _bulk_upsert_comres_bindings(
         if "shell_reachable" in port:
             shell_reachable = bool(port["shell_reachable"])
         else:
-            shell_reachable = False if is_new else bool(binding.shell_reachable)
+            shell_reachable = False
 
         if port.get("link_state") is not None:
             link_state = str(port.get("link_state") or "").strip().lower() or None
         else:
-            link_state = None if is_new else getattr(binding, "link_state", None)
+            link_state = None
 
         if port.get("probe") is not None:
             probe_json = json.dumps(port["probe"], ensure_ascii=False)[:8000]
@@ -1571,6 +1592,7 @@ def _bulk_upsert_comres_bindings(
             "shell_ip": shell_ip,
             "shell_reachable": shell_reachable,
             "link_state": link_state,
+            "link_checked_at": _link_timestamp(port, now),
             "fingerprint_json": fingerprint_json,
             "last_checked_at": now,
             "bound_device_id": None if is_new else binding.bound_device_id,
@@ -1616,6 +1638,7 @@ def _bulk_upsert_comres_bindings(
                 "shell_ip": excluded.shell_ip,
                 "shell_reachable": excluded.shell_reachable,
                 "link_state": excluded.link_state,
+                "link_checked_at": excluded.link_checked_at,
                 "fingerprint_json": excluded.fingerprint_json,
                 "last_checked_at": excluded.last_checked_at,
                 "reach_ok": excluded.reach_ok,
@@ -1810,7 +1833,7 @@ def _fill_device_missing(session: Session, device: Device, port: dict) -> list[s
     sn, mac, ip = _port_identity(port)
     filled = []
     if sn and not device.sn and not _sn_taken_by_other(session, sn, device):
-        device.sn = _sn_variants(sn)[-1]
+        device.sn = sn if _fp_identity(port).get("sn") else _sn_variants(sn)[-1]
         filled.append("sn")
     if mac and not device.mac:
         device.mac = mac
@@ -1860,7 +1883,8 @@ def _create_device_from_port(session: Session, port: dict,
         if existed_mac is not None:
             return existed_mac
     if sn:
-        existed = _device_by_sn(session, sn)
+        existed = (session.query(Device).filter_by(sn=sn).first()
+                   if _fp_identity(port).get("sn") else _device_by_sn(session, sn))
         if existed is not None:
             return existed
     now = utcnow()
@@ -1920,6 +1944,9 @@ def _binding_identity_drifted(session, binding: WireLogPortBinding,
     dev = session.get(Device, binding.bound_device_id)
     if dev is None:
         return False
+    observed_sn = _fp_identity(port).get("sn")
+    if observed_sn and observed_sn != dev.sn:
+        return True
     mac = (port.get("mac") or port.get("shell_mac") or "").strip()
     if not mac:
         ident = _fp_identity(port)
@@ -2171,9 +2198,16 @@ def _plan_identity_batch(session, node, touched, ports):
         seen.add(b.id)
         if not p.get("identity_state") and not _fp_identity(p).get("sn"):
             continue
+        protected = (is_tcp_com_detached(b) or _is_allocated(b)
+                     or (b.bound_device_id and not _automatic_relation(b)))
+        if p.get("identity_state") == "unknown" or (
+                protected and _binding_identity_drifted(session, b, p)):
+            b.fingerprint_json = b.shell_mac = b.shell_ip = b.probe_json = None
+            b.probe_fail_streak = 0
+            b.reach_ok = b.reach_error = b.reach_checked_at = None
         if is_tcp_com_detached(b) or _is_allocated(b):
             continue
-        if b.bound_device_id and not _is_auto_allocation(b):
+        if b.bound_device_id and not _automatic_relation(b):
             p["_decision"] = "manual"
             continue
         sn, mac, _ = _port_identity(p)
@@ -2181,8 +2215,16 @@ def _plan_identity_batch(session, node, touched, ports):
         observations[b.id] = (b, p, sn, key)
     if not observations:
         return
+    session.flush()
+    sns = {sn for _, _, sn, _ in observations.values() if sn}
+    keys = {key for _, _, _, key in observations.values() if key}
+    candidates = Device.sn.in_(sns)
+    if keys:
+        mac_ids = [did for did, mac in session.query(Device.device_id, Device.mac)
+                   .filter(Device.mac.isnot(None)) if is_usable_mac(mac) and mac_match_key(mac) in keys]
+        candidates = candidates | Device.device_id.in_(mac_ids)
     devices = (session.query(Device)
-               .filter(Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
+               .filter(candidates, Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
                .order_by(Device.device_id).with_for_update().populate_existing().all())
     counts = Counter((i, value) for _, _, *keys in observations.values()
                      for i, value in enumerate(keys) if value)
@@ -2198,6 +2240,10 @@ def _plan_identity_batch(session, node, touched, ports):
                 or (sn and sn in (usb, usb.split(":")[-1]))
                 or (hits and sn and hits[0].sn and hits[0].sn != sn)):
             p["_decision"] = "conflict"
+            continue
+        if hits and (_tombstoned_identity(session, mac=_port_identity(p)[1], sn=sn)
+                     or _tombstoned_port(session, node.node_id, usb, b.com_name)):
+            p["_decision"] = "tombstoned"
             continue
         if hits:
             d = hits[0]
@@ -2219,7 +2265,7 @@ def _plan_identity_batch(session, node, touched, ports):
                 continue
             absent = (h.node_id == node.node_id and h.id not in seen
                       and not any(isinstance(x, dict) for x in touched))
-            if (not _is_auto_allocation(h) or is_tcp_com_detached(h)
+            if (not _automatic_relation(h) or _is_allocated(h) or is_tcp_com_detached(h)
                     or not (absent or h.health_state == "offline" or h.id in observations)):
                 p["_decision"] = "conflict"
 
@@ -2228,21 +2274,26 @@ def _plan_identity_batch(session, node, touched, ports):
         if decision or (b.bound_device_id and b.bound_device_id != targets.get(bid)):
             _audit(session, b.node_id, "comres_identity_change", result=decision or "move",
                    detail={"com": b.com_name, "previous": b.bound_device_id, "sn": sn})
-            b.bound_device_id = b.allocated_by = b.allocated_expire = None
+            b.auto_device_id = b.bound_device_id = None
+            b.allocated_by = b.allocated_expire = b.allocated_at = None
             b.probe_fail_streak = 0
             b.reach_ok = b.reach_checked_at = b.reach_error = None
             b.shell_ip = b.shell_mac = None
             b.shell_reachable = bool(p.get("shell_reachable"))
             b.link_state = p.get("link_state")
             if decision:
-                b.fingerprint_json = None
+                b.fingerprint_json = b.probe_json = None
             else:
                 _backfill_shell_from_identity(b, p.get("fingerprint") or {})
         if not decision and bid in targets:
             for h in holders:
                 if h.id not in observations and h.bound_device_id == targets[bid]:
-                    h.bound_device_id = h.allocated_by = h.allocated_expire = None
-                    h.fingerprint_json = h.shell_mac = h.shell_ip = None
+                    h.auto_device_id = h.bound_device_id = h.allocated_by = h.allocated_expire = None
+                    h.fingerprint_json = h.shell_mac = h.shell_ip = h.probe_json = None
+                    h.allocated_at = h.reach_ok = h.reach_checked_at = h.reach_error = None
+                    h.shell_reachable = False
+                    h.link_state = None
+                    h.probe_fail_streak = 0
     session.flush()
 
 
@@ -2271,6 +2322,9 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "bound": True,
         }
 
+    if binding.bound_device_id and not _automatic_relation(binding):
+        return {"basis": "manual", "device_id": binding.bound_device_id,
+                "allocated": False, "bound": True}
     decision = port.pop("_decision", None)
     target = port.pop("_target", None)
     if decision:
@@ -2298,7 +2352,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
                            "streak": streak, "health_state": binding.health_state})
         elif binding.bound_device_id:
             prev_unbind_id = binding.bound_device_id
-            binding.bound_device_id = None
+            binding.auto_device_id = binding.bound_device_id = None
             binding.allocated_by = None
             binding.allocated_expire = None
             binding.probe_fail_streak = 0
@@ -2372,7 +2426,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             # 上报方明确区分了「适配器SN」，但这次没拿到设备身份：不造设备、不保留旧占位
             if prev_device_id:
                 # 先解绑再 retire：占位设备只有在没有任何端口引用时才可 retired
-                binding.bound_device_id = None
+                binding.auto_device_id = binding.bound_device_id = None
                 binding.allocated_by = None
                 binding.allocated_expire = None
                 session.flush()
@@ -2577,6 +2631,9 @@ def _reach_probe_snapshots(
             continue
         out.append({
             "id": int(b.id),
+            "generation": b.last_checked_at,
+            "prior_reach": b.reach_checked_at,
+            "device": b.bound_device_id,
             "com": b.com_name,
             "slot": b.slot,
             "endpoint": ep,
@@ -2586,13 +2643,23 @@ def _reach_probe_snapshots(
     return out
 
 
+def _reach_guard(snap):
+    if not snap or "generation" not in snap:
+        return ()
+    b = WireLogPortBinding
+    return (b.reach_checked_at == snap.get("prior_reach"),
+            b.endpoint == snap["endpoint"], b.last_checked_at == snap["generation"],
+            b.bound_device_id == snap["device"], b.health_state != "offline")
+
+
 def _write_reach_row(
     binding_id: int,
     *,
     reach_ok: bool,
     reach_error: str | None,
     reach_checked_at,
-) -> None:
+    snapshot=None,
+) -> bool | None:
     """独立短会话：单条 UPDATE reach_* + 立即 commit。异常上抛由调用方吞掉。
 
     reach_ok=True 时事件驱动恢复绑定的 offline 设备。
@@ -2602,15 +2669,20 @@ def _write_reach_row(
 
     s = SessionLocal()
     try:
-        s.execute(
+        result = s.execute(
             update(WireLogPortBinding)
             .where(WireLogPortBinding.id == int(binding_id))
+            .where(*_reach_guard(snapshot))
             .values(
                 reach_ok=bool(reach_ok),
                 reach_error=reach_error,
                 reach_checked_at=reach_checked_at,
             )
         )
+        if not result.rowcount:
+            return False
+        if snapshot:
+            serial_link_svc.reconcile_devices(s, [snapshot.get("device")])
         if reach_ok:
             binding = s.get(WireLogPortBinding, int(binding_id))
             if binding is not None:
@@ -2679,12 +2751,13 @@ def _probe_bindings_for_register(
         ep = str(snap["endpoint"])
         reach_err = None if ok else (err or "error")
         try:
-            _write_reach_row(
+            if _write_reach_row(
                 int(snap["id"]),
                 reach_ok=ok,
                 reach_error=reach_err,
-                reach_checked_at=now,
-            )
+                reach_checked_at=now, snapshot=snap,
+            ) is False:
+                continue
         except Exception as exc:  # noqa: BLE001
             _LOG.debug(
                 "register reach writeback failed id=%s: %s", snap.get("id"), exc,
@@ -2788,6 +2861,11 @@ def _mark_absent_ports_offline(session: Session, node_id: str,
     return offlined
 
 
+def _node_devices(session, node_id):
+    return {did for did, in session.query(WireLogPortBinding.bound_device_id)
+            .filter_by(node_id=node_id) if did}
+
+
 def register(session: Session, token: str, payload: dict) -> dict:
     """节点注册 + 端口上报（全量 upsert）。响应带回 allocated。
 
@@ -2812,6 +2890,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
     node.last_heartbeat_at = now
     node.status = "online"
 
+    affected = _node_devices(session, node.node_id)
     ports_in = validate_comres_ports(
         payload.get("ports") or [], local_ip=node.ip,
     )
@@ -2833,8 +2912,6 @@ def register(session: Session, token: str, payload: dict) -> dict:
                     "reason": binding.get("reason"),
                 })
                 continue
-            # 1.2.0：节点重新 register 上报该口 → 清除资源级 detached
-            node_res_svc.clear_tcp_com_detached(binding)
             m = _apply_auto_match(session, binding, port, node.ip)
             matches.append(m)
             serial_link_svc.maybe_recover_binding_device(
@@ -2847,8 +2924,13 @@ def register(session: Session, token: str, payload: dict) -> dict:
 
         # 1.2.4：先落库 commit，再在事务外探测；探测/写回失败不阻断 register
         session.flush()
+        for binding in real_bindings:
+            if binding.bound_device_id and binding.reach_ok is None and binding not in probe_candidates:
+                probe_candidates.append(binding)
         probe_snap = _reach_probe_snapshots(probe_candidates)
 
+        if ports_in:
+            serial_link_svc.reconcile_devices(session, affected | {b.bound_device_id for b in real_bindings})
         version_policy = resolve_version_policy(session, node, payload)
         _audit(session, node.node_id, "comres_register", actor=node.ip,
                detail={"ports": len(real_bindings), "matches": matches,
@@ -2865,9 +2947,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
         info = by_id.get(b.id) if b.id is not None else None
         if not info:
             continue
-        b.reach_ok = info["reach_ok"]
-        b.reach_error = info["reach_error"]
-        b.reach_checked_at = info["reach_checked_at"]
+        session.expire(b)
 
     resp = {
         "ok": True,
@@ -2907,6 +2987,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     node.last_heartbeat_at = now
     node.status = "online"
 
+    affected = _node_devices(session, node.node_id)
     ports_in = validate_comres_ports(
         payload.get("ports") or [], local_ip=node.ip,
     )
@@ -2936,6 +3017,8 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
             touched = (session.query(WireLogPortBinding)
                        .filter_by(node_id=node.node_id).all())
 
+        if ports_in:
+            serial_link_svc.reconcile_devices(session, affected | {b.bound_device_id for b in real_bindings})
         version_policy = resolve_version_policy(session, node, payload)
         session.commit()
     except IntegrityError as exc:
@@ -2967,6 +3050,7 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
         else:
             raise DomainError("COMRES_NO_PORTS", "unregister 需要 ports[] 或 com/endpoint")
 
+    affected = _node_devices(session, node.node_id)
     removed = []
     for port in ports:
         ep = port.get("endpoint")
@@ -2986,6 +3070,8 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
         })
         session.delete(binding)
 
+    from app.domain.serial_link import reconcile_devices
+    reconcile_devices(session, affected)
     _audit(session, node.node_id, "comres_unregister", actor=node.ip,
            detail={"removed": removed, "requested": len(ports)})
     session.commit()
@@ -3224,6 +3310,9 @@ def _reach_targets_snapshot(
             continue
         out.append({
             "id": int(b.id),
+            "generation": b.last_checked_at,
+            "prior_reach": b.reach_checked_at,
+            "device": b.bound_device_id,
             "node_id": b.node_id,
             "slot": b.slot,
             "com": b.com_name,
@@ -3240,7 +3329,16 @@ def _bulk_write_reach(mappings: list[dict]) -> None:
 
     s = SessionLocal()
     try:
-        s.bulk_update_mappings(WireLogPortBinding, mappings)
+        from app.domain.serial_link import reconcile_devices
+        affected = set()
+        for row in mappings:
+            snap = row.get("snapshot")
+            result = s.execute(update(WireLogPortBinding)
+                .where(WireLogPortBinding.id == row["id"], *_reach_guard(snap))
+                .values(**{k: v for k, v in row.items() if k.startswith("reach_")}))
+            if result.rowcount and snap:
+                affected.add(snap.get("device"))
+        reconcile_devices(s, affected)
         s.commit()
     except Exception:
         s.rollback()
@@ -3273,7 +3371,7 @@ def probe_reach(session: Session, node_id: str | None = None,
         ok, err = _tcp_probe(ep, timeout)
         reach_err = None if ok else (err or "error")
         mappings.append({
-            "id": snap["id"],
+            "id": snap["id"], "snapshot": snap,
             "reach_ok": bool(ok),
             "reach_error": reach_err,
             "reach_checked_at": now,

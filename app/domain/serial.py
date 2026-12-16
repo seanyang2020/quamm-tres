@@ -356,6 +356,11 @@ def caps(session: Session, device_id: str) -> dict:
     state = session.get(SerialState, device_id)
 
     log_port = next((p for p in ports if p["role"] == "log" and p["enabled"]), None)
+    from app.domain import serial_link
+    rows = serial_link.links(session, device_id)
+    if rows or serial_link.serial_required(session.get(Device, device_id)):
+        active = next((b for b, n in rows if serial_link.binding_link_ok(b, n)), None)
+        log_port = {"slot": active.slot, "endpoint": active.endpoint} if active else None
     power_ports = [p for p in ports if p["role"] == "power" and p["enabled"]]
     mode_ports = [p for p in ports if p["role"] == "mode" and p["enabled"]]
 

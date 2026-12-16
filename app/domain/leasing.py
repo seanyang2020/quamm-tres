@@ -308,6 +308,7 @@ def _find_available(
     - device 为 None 且 had_candidates=True：有设备但版本全不满足（NO_COMPATIBLE_DEVICE）
     - verdict 为命中的版本判定（UNKNOWN_VERSION / PATCH_BEHIND / OK）
     """
+    from app.domain.serial_link import can_apply
     # 与 res_list_devices / dashboard 同一口径：available 且可申请。
     # suspect（L1/L2）默认不可申请，只有 allow_apply_when_suspect=True 才放行；
     # L0 无论开关如何都不进候选。
@@ -334,7 +335,7 @@ def _find_available(
     from app.domain import consistency as _consistency
     candidates = [
         d for d in candidates
-        if not _consistency.find_adb_duplicate_ids(session, d)
+        if can_apply(session, d) and not _consistency.find_adb_duplicate_ids(session, d)
     ]
     if not candidates:
         return None, False, None
@@ -411,6 +412,11 @@ def _offer_to(session: Session, device: Device, entry: QueueEntry) -> Lease:
 
 def _wake_queue(session: Session, device: Device) -> None:
     """设备空闲后，只向队首发 offer；无人排队则转 available。"""
+    from app.domain.serial_link import can_apply
+    if not can_apply(session, device):
+        device.status = DeviceStatus.OFFLINE
+        device.health_level = HealthLevel.L0
+        return
     head = find_head(session, "device", device.device_id)
     if head is None and device.model_class:
         head = find_head(session, "product", device.model_class)
@@ -679,6 +685,9 @@ def web_apply(
             {"active": active, "quota": principal.quota},
         )
 
+    from app.domain.serial_link import can_apply
+    if not can_apply(session, device):
+        raise DomainError("DEVICE_NOT_READY", "无有效串口链路")
     if not (
         device.status == DeviceStatus.AVAILABLE
         and device.health_level == HealthLevel.L3
