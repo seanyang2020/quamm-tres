@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+指纹卡显示注册 SN。注册和心跳按批处理板卡身份互换，区分自动绑定与占用期限。统一串口链路判活、设备详情和申请检查。
+
 ## 1.2.23 — 电源通道：设备未接在界面上说得清楚，时间不再差 8 小时
 
 - **根因 1（时区）**：`_inventory_row_dict` 用裸 `isoformat()` 输出 `updated_at` / `stale_since`，SQLite 取回是 naive datetime，浏览器 `Date.parse` 按本地时区解析 → 「陈旧 5 分钟」显示成 481 分钟（8 小时偏移）。新增 `_utc_iso_z()` 统一输出带 `Z` 的 UTC ISO8601，覆盖 inventory / stale_since / bind 回执。
