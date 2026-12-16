@@ -564,6 +564,14 @@ def validate_comres_ports(ports_in, *, local_ip: str | None = None) -> list:
     for i, port in enumerate(ports_in):
         if not isinstance(port, dict):
             raise DomainError("COMRES_BAD_PORT", f"ports[{i}] 必须为对象")
+        port.pop("_decision", None)
+        port.pop("_target", None)
+        if port.get("identity_state") not in (None, "fresh", "unknown"):
+            raise DomainError("COMRES_BAD_PORT", "identity_state 无效")
+        if port.get("identity_state") == "unknown":
+            for field in ("sn", "mac", "ip", "fingerprint", "shell_mac", "shell_ip"):
+                port.pop(field, None)
+
 
         if port.get("slot") is not None:
             try:
@@ -2150,6 +2158,94 @@ def retire_stale_placeholders(
     }
 
 
+def _plan_identity_batch(session, node, touched, ports):
+    """在同一事务中先解析全批身份，再释放可移动的自动关系。"""
+    from collections import Counter
+    from app.domain.node_res import is_tcp_com_detached
+
+    observations = {}
+    seen = set()
+    for b, p in zip(touched, ports):
+        if isinstance(b, dict):
+            continue
+        seen.add(b.id)
+        if not p.get("identity_state") and not _fp_identity(p).get("sn"):
+            continue
+        if is_tcp_com_detached(b) or _is_allocated(b):
+            continue
+        if b.bound_device_id and not _is_auto_allocation(b):
+            p["_decision"] = "manual"
+            continue
+        sn, mac, _ = _port_identity(p)
+        key = mac_match_key(mac) if is_usable_mac(mac) else None
+        observations[b.id] = (b, p, sn, key)
+    if not observations:
+        return
+    devices = (session.query(Device)
+               .filter(Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
+               .order_by(Device.device_id).with_for_update().populate_existing().all())
+    counts = Counter((i, value) for _, _, *keys in observations.values()
+                     for i, value in enumerate(keys) if value)
+    targets = {}
+    for bid, (b, p, sn, key) in observations.items():
+        if p.get("identity_state") == "unknown" or not (sn or key):
+            p["_decision"] = "unknown"
+            continue
+        hits = [d for d in devices if (sn and d.sn == sn) or
+                (key and is_usable_mac(d.mac) and mac_match_key(d.mac) == key)]
+        usb = str(p.get("usb_serial") or "")
+        if (len(hits) > 1 or counts[0, sn] > 1 or counts[1, key] > 1
+                or (sn and sn in (usb, usb.split(":")[-1]))
+                or (hits and sn and hits[0].sn and hits[0].sn != sn)):
+            p["_decision"] = "conflict"
+            continue
+        if hits:
+            d = hits[0]
+            targets[bid] = d.device_id
+            p["_target"] = (d, "fp_sn" if sn and sn == d.sn else "fp_mac")
+        else:
+            p["_target"] = (None, "miss")
+
+    holders = (session.query(WireLogPortBinding)
+               .filter(WireLogPortBinding.bound_device_id.in_(set(targets.values())))
+               .with_for_update().all())
+    duplicates = Counter(targets.values())
+    for bid, target in targets.items():
+        _, p, _, _ = observations[bid]
+        if duplicates[target] > 1:
+            p["_decision"] = "conflict"
+        for h in holders:
+            if h.id == bid or h.bound_device_id != target:
+                continue
+            absent = (h.node_id == node.node_id and h.id not in seen
+                      and not any(isinstance(x, dict) for x in touched))
+            if (not _is_auto_allocation(h) or is_tcp_com_detached(h)
+                    or not (absent or h.health_state == "offline" or h.id in observations)):
+                p["_decision"] = "conflict"
+
+    for bid, (b, p, sn, key) in observations.items():
+        decision = p.get("_decision")
+        if decision or (b.bound_device_id and b.bound_device_id != targets.get(bid)):
+            _audit(session, b.node_id, "comres_identity_change", result=decision or "move",
+                   detail={"com": b.com_name, "previous": b.bound_device_id, "sn": sn})
+            b.bound_device_id = b.allocated_by = b.allocated_expire = None
+            b.probe_fail_streak = 0
+            b.reach_ok = b.reach_checked_at = b.reach_error = None
+            b.shell_ip = b.shell_mac = None
+            b.shell_reachable = bool(p.get("shell_reachable"))
+            b.link_state = p.get("link_state")
+            if decision:
+                b.fingerprint_json = None
+            else:
+                _backfill_shell_from_identity(b, p.get("fingerprint") or {})
+        if not decision and bid in targets:
+            for h in holders:
+                if h.id not in observations and h.bound_device_id == targets[bid]:
+                    h.bound_device_id = h.allocated_by = h.allocated_expire = None
+                    h.fingerprint_json = h.shell_mac = h.shell_ip = None
+    session.flush()
+
+
 def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
                       local_ip: str | None) -> dict:
     """匹配 / 自动建档 / 冲突进池；命中或建档则绑定并标记 auto:* 占位。
@@ -2174,6 +2270,12 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "allocated": True,
             "bound": True,
         }
+
+    decision = port.pop("_decision", None)
+    target = port.pop("_target", None)
+    if decision:
+        return {"basis": decision, "device_id": binding.bound_device_id,
+                "allocated": False, "bound": bool(binding.bound_device_id)}
 
     # t1203：探测失败连续计数；probed 归零；其余状态（online/offline/skipped/
     # pending/unknown/None）不动计数。达到阈值且不满足唯一串口例外 → 自动解绑。
@@ -2219,7 +2321,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
     # 必须重新匹配，否则一次弱身份（只剩适配器 SN）会把错误绑定锁死到 TTL 结束。
     # 已绑 retired 设备时禁止 keep_bound，强制重匹配（否则 drift=false 会短路）。
     prev_device_id = binding.bound_device_id
-    drifted = _binding_identity_drifted(session, binding, port)
+    drifted = target is not None or _binding_identity_drifted(session, binding, port)
     prev_retired = False
     if prev_device_id:
         prev_dev = session.get(Device, prev_device_id)
@@ -2250,7 +2352,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "bound": True,
         }
 
-    device, basis = _match_device(session, port, local_ip)
+    device, basis = target or _match_device(session, port, local_ip)
 
     def _keep_prev(why: str) -> dict:
         """重新匹配没结果/冲突时，保住原绑定，别把在用端口踢成未绑定。"""
@@ -2361,7 +2463,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
                     "allocated": False, "bound": True}
 
     # 已存在（含 reused_retired）：回填缺失字段
-    filled = _fill_device_missing(session, device, port)
+    filled = []
 
     # 冲突：该 device 已被其它端口绑定 → 本端口进池，不覆盖
     other = _other_binding_for_device(session, device.device_id, binding.id)
@@ -2385,6 +2487,7 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "conflict_device_id": device.device_id,
         }
 
+    filled = _fill_device_missing(session, device, port)
     # 本端口已绑同一 device，或尚未绑定：幂等绑定 + auto 占位
     binding.bound_device_id = device.device_id
     if prev_device_id and prev_device_id != device.device_id:
@@ -2719,6 +2822,10 @@ def register(session: Session, token: str, payload: dict) -> dict:
         )
         from app.domain import node_res as node_res_svc
         from app.domain import serial_link as serial_link_svc
+        for item in touched:
+            if not isinstance(item, dict):
+                node_res_svc.clear_tcp_com_detached(item)
+        _plan_identity_batch(session, node, touched, ports_in)
         for binding, port in zip(touched, ports_in):
             if isinstance(binding, dict):
                 matches.append({
@@ -2810,6 +2917,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
             )
             from app.domain import serial_link as serial_link_svc
 
+            _plan_identity_batch(session, node, touched, ports_in)
             for binding, port in zip(touched, ports_in):
                 if isinstance(binding, dict):
                     continue

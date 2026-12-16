@@ -380,3 +380,30 @@ def test_register_empty_fingerprint_on_fresh_port_stays_null(session):
          .filter_by(node_id=p["node_id"], com_name="COM-EMP2").one())
     assert b.fingerprint_json is None
 
+
+
+@pytest.mark.parametrize("method", ["register", "heartbeat"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_batch_swap_and_unknown(session, monkeypatch, method, reverse):
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *a: (True, None))
+    host = _prov(session)
+    a, b = [_seed_device(session, sn=n) for n in ("BMG26500099", "SECOND")]
+
+    def report(action, names):
+        ports = [{"com": f"COM{i}", "endpoint": f"tcp://10.9.0.1:940{i}",
+                  "identity_state": "fresh" if sn else "unknown",
+                  "usb_serial": f"bridge:{i}", "fingerprint": {"identity": {"sn": sn}}}
+                 for i, sn in enumerate(names)]
+        action(session, host["node_token"], {"node_id": host["node_id"],
+               "local_ip": "10.9.0.1", "ports": ports[::-1] if reverse else ports})
+        session.expire_all()
+        return [x.bound_device_id for x in session.query(WireLogPortBinding)
+                .order_by(WireLogPortBinding.com_name)]
+
+    assert report(comres.register, [a.sn, b.sn]) == [a.device_id, b.device_id]
+    update = getattr(comres, method)
+    assert report(update, [b.sn, a.sn]) == [b.device_id, a.device_id]
+    assert report(update, [b.sn, a.sn]) == [b.device_id, a.device_id]
+    assert report(update, [None, a.sn]) == [None, a.device_id]
+    assert report(update, [a.sn, a.sn]) == [None, None]
+    assert session.query(Device).count() == 2
