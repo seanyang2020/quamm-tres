@@ -8086,6 +8086,7 @@ const legendRole = [
                 <el-descriptions-item label="设备 ID"><span class="kv-mono">{{ devicePage.device_id }}</span></el-descriptions-item>
                 <el-descriptions-item label="名称">{{ devicePage.display_name || '—' }}</el-descriptions-item>
                 <el-descriptions-item label="机型">{{ devicePage.model_class || '—' }}</el-descriptions-item>
+                <el-descriptions-item label="SN" :span="3"><span class="kv-mono" style="overflow-wrap:anywhere">{{ devicePage.sn || '—' }}</span></el-descriptions-item>
                 <el-descriptions-item label="节点">{{ devicePageNodeName || '—' }}</el-descriptions-item>
                 <el-descriptions-item label="位置">{{ devicePage.position_code || '—' }}</el-descriptions-item>
                 <el-descriptions-item label="责任人">{{ devicePage.owner || '—' }}</el-descriptions-item>
