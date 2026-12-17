@@ -1,0 +1,6 @@
+{
+  "_comment": "复制为 data/fleet_inventory.json 并替换为实际设备地址，或用 --fleet 指定本地清单。hint 可省略。",
+  "devices": [
+    {"ip": "192.0.2.10", "hint": "example"}
+  ]
+}

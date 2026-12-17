@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """注册真实 Quamm XOS 设备机队到主库。
 
-用 RealXosProber（adb connect + shell 读文件，无 getprop）逐台探测 14 台局域网
+用 RealXosProber（adb connect + shell 读文件，无 getprop）逐台探测清单中的局域网
 设备并直接入库（走领域模型 Device，不经 MCP 两段式表单）：
 
 - 能连上且读到 product_name + 固定 mac 的：L3 / available
@@ -15,6 +15,7 @@
 已用 GNU timeout + subprocess 超时双重包裹。
 
 用法：
+  参照 data/fleet_inventory.example.json 准备本地 data/fleet_inventory.json，或用 --fleet 指定路径。
   .venv/bin/python scripts/register_real_fleet.py
 """
 from __future__ import annotations
@@ -55,8 +56,6 @@ def load_fleet(path: Path = FLEET_PATH) -> list[tuple[str, str | None]]:
             raise SystemExit(f"设备清单条目格式不对：{item!r}")
     return out
 
-
-FLEET = load_fleet()
 
 PORT = 5555
 OWNER = "auto-import"
@@ -132,7 +131,8 @@ def _pad(text, width: int) -> str:
     return s + " " * max(0, width - w)
 
 
-def main() -> int:
+def main(fleet_path: Path = FLEET_PATH) -> int:
+    fleet = load_fleet(fleet_path)
     init_db()
     session = SessionLocal()
     try:
@@ -142,7 +142,7 @@ def main() -> int:
         prober = RealXosProber()
         rows: list[dict] = []
 
-        for idx, (ip, hint) in enumerate(FLEET, start=1):
+        for idx, (ip, hint) in enumerate(fleet, start=1):
             try:
                 result = prober.probe(ip, PORT)
                 extra = result.extra
@@ -282,9 +282,10 @@ def main() -> int:
 
 if __name__ == "__main__":
     # 1.2.7：支持换一份资产清单，避免为换台账改代码
+    fleet_path = FLEET_PATH
     if "--fleet" in sys.argv:
         idx = sys.argv.index("--fleet")
         if idx + 1 >= len(sys.argv):
             raise SystemExit("--fleet 需要跟一个 JSON 路径")
-        FLEET = load_fleet(Path(sys.argv[idx + 1]))
-    raise SystemExit(main())
+        fleet_path = Path(sys.argv[idx + 1])
+    raise SystemExit(main(fleet_path))

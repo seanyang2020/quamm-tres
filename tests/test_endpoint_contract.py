@@ -1,4 +1,4 @@
-"""Set DESKSERIALHUB_ROOT to exercise both repositories against temporary SQLite."""
+"""Exercise the pinned deskserialhub submodule or a DESKSERIALHUB_ROOT checkout."""
 import os
 from pathlib import Path
 
@@ -12,10 +12,13 @@ from app.utils import utcnow
 
 @pytest.mark.register_reach
 def test_endpoint_to_detail(db, monkeypatch):
-    root = os.getenv("DESKSERIALHUB_ROOT")
-    if not root:
-        pytest.skip("requires DESKSERIALHUB_ROOT")
-    monkeypatch.syspath_prepend(str(Path(root).resolve()))
+    override = os.getenv("DESKSERIALHUB_ROOT")
+    default_root = Path(__file__).resolve().parents[1] / "vendor" / "deskserialhub"
+    root = Path(override).expanduser().resolve() if override else default_root
+    if not (root / "registrar" / "collector.py").is_file():
+        hint = "Check DESKSERIALHUB_ROOT" if override else "Run git submodule update --init --recursive"
+        pytest.fail(f"Missing registrar/collector.py under {root}. {hint}.", pytrace=False)
+    monkeypatch.syspath_prepend(str(root))
     from registrar.collector import StandaloneCollector
 
     monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
