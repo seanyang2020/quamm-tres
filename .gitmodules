@@ -1,0 +1,4 @@
+[submodule "vendor/deskserialhub"]
+	path = vendor/deskserialhub
+	url = https://gitee.com/xwyang/deskserialhub.git
+	branch = main
