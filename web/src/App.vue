@@ -12357,4 +12357,33 @@ const legendRole = [
 .sched-ellipsis {
   display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
 }
+
+/* 防 descriptions 表格列被长串挤爆（v1.2.25）：
+ * el-descriptions 用原生 table + auto 布局，单元格里若出现不可断行的长串
+ * （固件串/40位哈希/路径，或 el-tag 内 white-space:nowrap 的文本），
+ * 该列 min-content 撑到数百 px，其余列被压到 1 个字宽，整张卡片呈竖排。
+ * 统一让内容区可任意断行、标签允许折行，表格即可按可用宽度正常分配。 */
+.el-descriptions__content {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.el-descriptions__content .el-tag {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+}
+.el-descriptions__content .el-tag .el-tag__content {
+  white-space: normal;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  overflow: hidden;
+}
+.el-descriptions__content .el-tag + .el-tag {
+  margin-left: 6px;
+}
+.el-descriptions__label {
+  word-break: keep-all;
+}
 </style>
