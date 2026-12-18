@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -1013,6 +1014,9 @@ class PowerResNodeCap(Base):
     incremental_declared: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False
     )
+    # 客户端上报顺序，独立于 TRES change_log.id。
+    sync_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    sync_revision: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     sync_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     full_reconcile_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sync_heartbeat_s: Mapped[int | None] = mapped_column(Integer, nullable=True)

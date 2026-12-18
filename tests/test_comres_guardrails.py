@@ -190,3 +190,34 @@ def test_heartbeat_too_frequent(session):
                        "endpoint": "tcp://10.0.0.4:9104"}],
         })
     assert ei.value.code == "COMRES_HEARTBEAT_TOO_FREQUENT"
+
+
+def test_late_unregister_does_not_remove_reused_port(session):
+    node = _prov(session)
+    base = {"node_id": node["node_id"], "local_ip": "127.0.0.1"}
+    token = node["node_token"]
+    for port in (20041, 20055):
+        comres.register(session, token, dict(base, ports=[
+            {"com": "COM3", "endpoint": f"tcp://127.0.0.1:{port}"}
+        ]))
+    for stale in (
+        {"com": "COM3", "endpoint": "tcp://127.0.0.1:20041"},
+        {"com": "COM3", "endpoint": "127.0.0.1:20041", "com_key": "127.0.0.1:20055"},
+        {"com": "COM4", "endpoint": "127.0.0.1:20055"},
+    ):
+        assert not comres.unregister(session, token, dict(base, ports=[stale]))["removed"]
+    assert session.query(WireLogPortBinding).one().endpoint.endswith(":20055")
+    assert len(comres.unregister(session, token, dict(base, com="COM3"))["removed"]) == 1
+
+
+def test_unregister_accepts_current_endpoint_and_retries(session):
+    node = _prov(session)
+    base = {"node_id": node["node_id"], "local_ip": "127.0.0.1"}
+    token = node["node_token"]
+    comres.register(session, token, dict(base, ports=[
+        {"com": "COM3", "endpoint": "tcp://127.0.0.1:20055"}
+    ]))
+    current = {"com": "COM3", "endpoint": "127.0.0.1:20055"}
+    payload = dict(base, ports=[current, current])
+    assert len(comres.unregister(session, token, payload)["removed"]) == 1
+    assert not comres.unregister(session, token, payload)["removed"]

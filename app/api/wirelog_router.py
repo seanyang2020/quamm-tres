@@ -17,6 +17,7 @@ from fastapi import (APIRouter, Body, Depends, Header, HTTPException, Response,
                      WebSocket)
 from sqlalchemy.orm import Session
 
+from app.api.endpoint_version import endpoint_payload
 from app.db import SessionLocal, get_session
 from app.domain import comres, comres_apply, serial_probe, wirelog
 from app.domain.catalog import DomainError
@@ -170,7 +171,7 @@ def _signed(session, token, payload, data):
 
 @router.post("/register")
 def register(authorization: str | None = Header(default=None),
-             payload: dict = Body(...),
+             payload: dict = Depends(endpoint_payload),
              session: Session = Depends(get_session)):
     token = _bearer(authorization)
     data = _domain_http(wirelog.register, session, token, payload)
@@ -179,7 +180,7 @@ def register(authorization: str | None = Header(default=None),
 
 @router.post("/heartbeat")
 def heartbeat(authorization: str | None = Header(default=None),
-              payload: dict = Body(...),
+              payload: dict = Depends(endpoint_payload),
               session: Session = Depends(get_session)):
     token = _bearer(authorization)
     data = _domain_http(wirelog.heartbeat, session, token, payload)
@@ -188,7 +189,7 @@ def heartbeat(authorization: str | None = Header(default=None),
 
 @router.post("/report")
 def report(authorization: str | None = Header(default=None),
-           payload: dict = Body(...),
+           payload: dict = Depends(endpoint_payload),
            session: Session = Depends(get_session)):
     token = _bearer(authorization)
     data = _domain_http(wirelog.report_event, session, token, payload)

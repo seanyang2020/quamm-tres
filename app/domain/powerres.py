@@ -938,45 +938,10 @@ def _get_node_cap(session: Session, node_id: str) -> bool:
     return bool(row.incremental_declared) if row is not None else False
 
 
-def _set_node_cap(session: Session, node_id: str, declared: bool) -> bool:
-    row = session.get(PowerResNodeCap, node_id)
-    if row is None:
-        row = PowerResNodeCap(
-            node_id=node_id,
-            incremental_declared=bool(declared),
-            updated_at=utcnow(),
-        )
-        session.add(row)
-    else:
-        row.incremental_declared = bool(declared)
-        row.updated_at = utcnow()
-    return bool(declared)
-
-
 def _set_node_hub_cadence(
-    session: Session,
-    node_id: str,
-    *,
-    sync_mode=None,
-    full_reconcile_sec=None,
-    sync_heartbeat_s=None,
+    row: PowerResNodeCap, *, sync_mode=None, full_reconcile_sec=None, sync_heartbeat_s=None,
 ) -> None:
-    """落库 hub 上报的 power sync 节拍；全空则不动。"""
-    has_any = (
-        sync_mode is not None
-        or full_reconcile_sec is not None
-        or sync_heartbeat_s is not None
-    )
-    if not has_any:
-        return
-    row = session.get(PowerResNodeCap, node_id)
-    if row is None:
-        row = PowerResNodeCap(
-            node_id=node_id,
-            incremental_declared=False,
-            updated_at=utcnow(),
-        )
-        session.add(row)
+    """缺省的节拍字段保留上次值。"""
     if sync_mode is not None:
         text = str(sync_mode).strip().lower()
         row.sync_mode = text or None
@@ -992,7 +957,6 @@ def _set_node_hub_cadence(
             row.sync_heartbeat_s = v if v > 0 else None
         except (TypeError, ValueError):
             pass
-    row.updated_at = utcnow()
 
 
 def _prune_node_change_log(session: Session, node_id: str, keep: int) -> int:
@@ -1142,6 +1106,78 @@ def changes(session: Session, node_id: str, since) -> dict:
     }
 
 
+def _sync_counter(value, field: str) -> int:
+    if value is None:
+        return 0
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise DomainError("POWERRES_BAD_PAYLOAD", f"{field} 必须是非负 64 位整数")
+    return value
+
+
+def _lock_sync_cap(session: Session, node_id: str) -> PowerResNodeCap | None:
+    """串行化同节点上报。持锁到库存、事件和游标一同提交。"""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite 忽略 FOR UPDATE。先取写锁，即使首次上报还没有 cap 行。
+        session.query(PowerResNodeCap).filter_by(node_id=node_id).update(
+            {PowerResNodeCap.sync_revision: PowerResNodeCap.sync_revision},
+            synchronize_session=False,
+        )
+    else:
+        session.query(WireLogNode.node_id).filter_by(node_id=node_id).with_for_update().one()
+    return session.get(PowerResNodeCap, node_id, populate_existing=True)
+
+
+def _sync_replayed(
+    cap: PowerResNodeCap | None, mode: str, epoch: int, revision: int,
+) -> bool:
+    last_epoch = (cap.sync_epoch or 0) if cap else 0
+    if not epoch and not last_epoch and not revision:
+        return False  # 其他节点的无序号协议。
+    if epoch != last_epoch:
+        if epoch < last_epoch:
+            return True
+        if mode != "full":
+            raise DomainError("POWERRES_BAD_PAYLOAD", "新会话须先全量上报")
+        return False
+    return bool(cap and cap.sync_revision and revision <= cap.sync_revision)
+
+
+def _channel_number(value) -> int:
+    if isinstance(value, str):
+        value = value.strip()
+        if value.isascii() and value.isdigit() and len(value) <= 10:
+            value = int(value)
+    if type(value) is not int or not 1 <= value < 2**31:
+        raise DomainError("POWERRES_BAD_PAYLOAD", "channel 必须为正整数")
+    return value
+
+
+def _validate_sync_shape(devices: list, removed: list) -> None:
+    """在修改任何库存前检查整批结构，避免残缺快照被解释为删除。"""
+    keys = set()
+    for raw in devices:
+        if not isinstance(raw, dict):
+            raise DomainError("POWERRES_BAD_PAYLOAD", "devices[] 必须是对象")
+        device = raw.get("id") or raw.get("power_dev")
+        if not isinstance(device, str) or not 1 <= len(device.strip()) <= 64:
+            raise DomainError("POWERRES_BAD_PAYLOAD", "devices[].id 必须为 1–64 字符")
+        channels = raw.get("channels")
+        if not isinstance(channels, list):
+            raise DomainError("POWERRES_BAD_PAYLOAD", "channels 必须是数组")
+        for ch in channels:
+            if not isinstance(ch, dict):
+                raise DomainError("POWERRES_BAD_PAYLOAD", "channels[] 必须是对象")
+            key = device.strip(), _channel_number(ch.get("ch", ch.get("channel")))
+            if key in keys:
+                raise DomainError("POWERRES_BAD_PAYLOAD", "同一电源通道重复上报")
+            keys.add(key)
+    for rem in removed:
+        device = rem.get("power_dev") if isinstance(rem, dict) else None
+        if not isinstance(device, str) or not device.strip():
+            raise DomainError("POWERRES_BAD_PAYLOAD", "removed[].power_dev 不能为空")
+        _channel_number(rem.get("channel"))
+
+
 def sync_inventory(
     session: Session,
     node_id: str,
@@ -1150,6 +1186,7 @@ def sync_inventory(
     mode: str = "full",
     removed: list | None = None,
     revision: int | None = None,
+    sync_epoch: int | None = None,
     incremental_declared: bool | None = None,
     sync_mode: str | None = None,
     full_reconcile_sec: int | None = None,
@@ -1182,6 +1219,24 @@ def sync_inventory(
     if not isinstance(removed, list):
         raise DomainError("POWERRES_BAD_PAYLOAD", "removed 必须是数组")
 
+    _validate_sync_shape(devices, removed)
+    revision = _sync_counter(revision, "revision")
+    epoch = _sync_counter(sync_epoch, "sync_epoch")
+    if sync_epoch is not None and not (epoch and revision):
+        raise DomainError("POWERRES_BAD_PAYLOAD", "sync_epoch 与 revision 必须同时为正整数")
+    cap = _lock_sync_cap(session, node_id)
+    if _sync_replayed(cap, mode_s, epoch, revision):
+        out = {
+            "node_id": node_id, "upserted": 0, "removed": 0, "disabled_bindings": [],
+            "ignored": True, "incremental": True,
+            "incremental_declared": _get_node_cap(session, node_id),
+            "rev": _node_latest_rev(session, node_id),
+        }
+        if mode_s == "full":
+            out["inventory"] = list_inventory(session, node_id)
+        session.commit()
+        return out
+
     now = utcnow()
     seen: set[tuple[str, int]] = set()
     upserted = 0
@@ -1189,11 +1244,7 @@ def sync_inventory(
     disabled_bindings: list[dict] = []
 
     for raw in devices:
-        if not isinstance(raw, dict):
-            continue
-        power_dev = str(raw.get("id") or raw.get("power_dev") or "").strip()
-        if not power_dev:
-            raise DomainError("POWERRES_BAD_PAYLOAD", "devices[].id 不能为空")
+        power_dev = (raw.get("id") or raw["power_dev"]).strip()
         name = (str(raw.get("name") or "").strip() or None)
         com = (str(raw.get("com") or "").strip() or None)
         # PT5a：设备级 location/driver（契约 ≤64/≤32，缺省 None）
@@ -1231,22 +1282,8 @@ def sync_inventory(
         # probed 仅契约透传，不落库
         if "probed" in raw:
             _ = _parse_optional_bool(raw.get("probed"))
-        channels = raw.get("channels") or []
-        if not isinstance(channels, list):
-            raise DomainError(
-                "POWERRES_BAD_PAYLOAD",
-                f"devices[{power_dev}].channels 必须是数组",
-            )
-        for ch_raw in channels:
-            if not isinstance(ch_raw, dict):
-                continue
-            try:
-                channel = int(ch_raw.get("ch") if "ch" in ch_raw else ch_raw.get("channel"))
-            except (TypeError, ValueError) as e:
-                raise DomainError(
-                    "POWERRES_BAD_PAYLOAD",
-                    f"非法 channel: {ch_raw!r}",
-                ) from e
+        for ch_raw in raw["channels"]:
+            channel = int(ch_raw.get("ch", ch_raw.get("channel")))
             endpoint = (str(ch_raw.get("endpoint") or "").strip() or None)
             state = ch_raw.get("state")
             state_s = (str(state).strip() if state is not None and str(state).strip() else None)
@@ -1401,18 +1438,8 @@ def sync_inventory(
     if mode_s == "delta":
         # P0-2：delta 不自动清理；删除语义由显式 removed[] 承载（幂等）。
         for rem in removed:
-            if not isinstance(rem, dict):
-                continue
-            r_power_dev = str(rem.get("power_dev") or "").strip()
-            if not r_power_dev:
-                raise DomainError("POWERRES_BAD_PAYLOAD", "removed[].power_dev 不能为空")
-            try:
-                r_ch = int(rem.get("channel"))
-            except (TypeError, ValueError) as e:
-                raise DomainError(
-                    "POWERRES_BAD_PAYLOAD",
-                    f"非法 removed channel: {rem.get('channel')!r}",
-                ) from e
+            r_power_dev = rem["power_dev"].strip()
+            r_ch = int(rem["channel"])
             r_row = (
                 session.query(PowerResInventory)
                 .filter_by(node_id=node_id, power_dev=r_power_dev, channel=r_ch)
@@ -1446,21 +1473,24 @@ def sync_inventory(
                     _change_event_payload(node_id, row.power_dev, row.channel, "remove"),
                 )
 
-    # 记录 hub 增量能力声明（P0-3：老 hub 不传则不动历史记录）
-    if incremental_declared is not None:
-        declared = _set_node_cap(session, node_id, incremental_declared)
-    else:
-        declared = _get_node_cap(session, node_id)
-
-    # 1.2.21：落库 hub power 段 sync 节拍（缺省字段不动历史）
-    _set_node_hub_cadence(
-        session,
-        node_id,
-        sync_mode=sync_mode,
-        full_reconcile_sec=full_reconcile_sec,
-        sync_heartbeat_s=sync_heartbeat_s,
-    )
-
+    # 同一行只创建一次。Session 关闭了 autoflush，重复 get 看不到待插入行。
+    if revision or any(v is not None for v in (
+        incremental_declared, sync_mode, full_reconcile_sec, sync_heartbeat_s,
+    )):
+        if cap is None:
+            cap = PowerResNodeCap(node_id=node_id, incremental_declared=False)
+            session.add(cap)
+        if incremental_declared is not None:
+            cap.incremental_declared = bool(incremental_declared)
+        if revision:
+            cap.sync_epoch = epoch
+            cap.sync_revision = revision
+        cap.updated_at = now
+        _set_node_hub_cadence(
+            cap, sync_mode=sync_mode, full_reconcile_sec=full_reconcile_sec,
+            sync_heartbeat_s=sync_heartbeat_s,
+        )
+    declared = bool(cap and cap.incremental_declared)
     session.commit()
 
     prune_change_log(session, node_id, keep=_CHANGE_LOG_KEEP)

@@ -464,6 +464,8 @@ _POWERRES_INV_COLUMNS = {
 
 # 1.2.21：hub power sync 节拍（channel_health 软/硬阈值）
 _POWERRES_NODE_CAP_COLUMNS = {
+    "sync_epoch": "BIGINT",
+    "sync_revision": "BIGINT",
     "sync_mode": "VARCHAR(16)",
     "full_reconcile_sec": "INTEGER",
     "sync_heartbeat_s": "INTEGER",

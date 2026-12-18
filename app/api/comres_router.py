@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.api.endpoint_version import endpoint_payload, unregister_payload
 from app.db import get_session
 from app.domain import comres, comres_apply, comres_prune, node_res
 from app.domain.catalog import DomainError
@@ -122,7 +123,7 @@ async def _run_write(fn, *args, **kwargs):
 
 @router.post("/register")
 async def register(authorization: str | None = Header(default=None),
-                   payload: dict = Body(...),
+                   payload: dict = Depends(endpoint_payload),
                    session: Session = Depends(get_session)):
     token = _bearer(authorization)
     return await _run_write(comres.register, session, token, payload)
@@ -130,7 +131,7 @@ async def register(authorization: str | None = Header(default=None),
 
 @router.post("/unregister")
 async def unregister(authorization: str | None = Header(default=None),
-                     payload: dict = Body(...),
+                     payload: dict = Depends(unregister_payload),
                      session: Session = Depends(get_session)):
     token = _bearer(authorization)
     return await _run_write(comres.unregister, session, token, payload)
@@ -138,7 +139,7 @@ async def unregister(authorization: str | None = Header(default=None),
 
 @router.post("/heartbeat")
 async def heartbeat(authorization: str | None = Header(default=None),
-                    payload: dict = Body(...),
+                    payload: dict = Depends(endpoint_payload),
                     session: Session = Depends(get_session)):
     token = _bearer(authorization)
     return await _run_write(comres.heartbeat, session, token, payload)
@@ -256,7 +257,7 @@ def post_reachability(payload: dict = Body(default={}),
 
 @router.post("/apply")
 async def post_apply(request: Request,
-                     payload: dict = Body(...),
+                     payload: dict = Depends(endpoint_payload),
                      session: Session = Depends(get_session),
                      x_tres_enroll_token: str | None = Header(
                          default=None, alias="X-TRES-Enroll-Token"),

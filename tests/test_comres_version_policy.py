@@ -245,3 +245,33 @@ def test_put_invalid_semver_400_and_audit(client, db, admin_cookie):
         assert row is None
     finally:
         s.close()
+
+
+def test_desk_upgrade_required_on_writes_but_not_downloads(session, client):
+    node = _prov(session, "upgrade")
+    nid = node["node_id"]
+    headers = {"Authorization": "Bearer " + node["node_token"], "User-Agent": "elsb-registrar/0.2.0"}
+    old = {"node_id": nid, "sw_version": "elsb-registrar/0.2.0", "app_version": "1.2.42"}
+    for path in ("comres/register", "comres/heartbeat", "comres/unregister", "comres/apply",
+                 "wirelog/register", "wirelog/heartbeat", "wirelog/report", "powerres/sync"):
+        r = client.post("/api/" + path, headers=headers, json=old)
+        assert r.status_code == 426, (path, r.text)
+        assert r.json()["detail"]["min_version"] == "1.2.43"
+    for version in (None, "invalid", "1.2.43-beta.1"):
+        r = client.post("/api/comres/register", headers=headers, json=dict(old, app_version=version))
+        assert r.status_code == 426
+    session.expire_all()
+    assert session.get(WireLogNode, nid).last_heartbeat_at is None
+    new = dict(old, app_version="1.2.43")
+    assert client.post("/api/comres/register", headers=headers, json=new).status_code == 200
+    # Old clients cannot borrow the last registered app_version to wipe inventory.
+    auth = {"Authorization": headers["Authorization"]}
+    assert client.post("/api/powerres/sync", json={"devices": []}, headers=auth).status_code == 426
+    current = {**headers, "X-DeskSerialHub-Version": "1.2.43"}
+    assert client.post("/api/powerres/sync", json={"devices": []}, headers=current).status_code == 400
+    assert client.post("/api/comres/unregister", json={"com": "COM3"}, headers=current).status_code == 400
+    first = {"devices": [], "mode": "delta", "revision": 1, "sync_epoch": 500}
+    assert client.post("/api/powerres/sync", json=first, headers=current).status_code == 400
+    assert client.post("/api/powerres/sync", json=dict(first, mode="full"), headers=current).status_code == 200
+    _pkg(session, version="1.2.43")
+    assert client.get("/api/update/manifest", headers=headers).status_code == 200

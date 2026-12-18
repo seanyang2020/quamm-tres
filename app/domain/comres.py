@@ -3040,8 +3040,6 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
     """按 node_id + ip + com + endpoint 精确撤销，不整节点清空。"""
     expire_allocations(session)
     node = _auth_and_resolve_node(session, token, payload.get("node_id"))
-    local_ip = payload.get("local_ip") or payload.get("ip") or node.ip
-
     ports = payload.get("ports")
     if not ports:
         # 单端口扁平字段也接受
@@ -3053,22 +3051,39 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
     affected = _node_devices(session, node.node_id)
     removed = []
     for port in ports:
-        ep = port.get("endpoint")
-        com = port.get("com") or port.get("com_name") or port.get("tty")
-        ip = port.get("ip") or local_ip
-        binding = _find_binding(
-            session, node.node_id,
-            com_key=port.get("com_key"),
-            slot=port.get("slot"),
-            com=com, endpoint=ep, ip=ip,
-        )
-        if binding is None:
+        # 注销必须同时符合所有已给的身份条件。旧 endpoint 失配时不能
+        # 回退到已复用的 COM/slot；仅传 COM 的旧版仍可按名称注销。
+        if not isinstance(port, dict):
+            raise DomainError("COMRES_BAD_PORT", "注销条目必须为对象")
+        ep = _validate_endpoint(port.get("endpoint"))
+        com = _port_com_name(port)
+        key = str(port.get("com_key") or "").strip()
+        q = session.query(WireLogPortBinding).filter_by(node_id=node.node_id)
+        if com:
+            q = q.filter_by(com_name=com)
+        if key:
+            q = q.filter_by(com_key=key)
+        address = parse_endpoint(ep) if ep else None
+        if address and not (com or key):
+            q = q.filter_by(com_key=make_com_key(*address))
+        if port.get("slot") is not None:
+            try:
+                q = q.filter_by(slot=int(port["slot"]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DomainError("COMRES_BAD_SLOT", "slot 必须为正整数") from exc
+        elif not (ep or com or key):
+            continue
+        binding = q.populate_existing().one_or_none()
+        if binding is None or (address and _parse_ip_port(binding.endpoint, None) != address):
+            continue
+        # 保留匹配条件执行 DELETE，避免在读取与删除之间端口已被重新注册。
+        current = q.filter_by(id=binding.id, endpoint=binding.endpoint)
+        if not current.delete(synchronize_session="fetch"):
             continue
         removed.append({
             "com": binding.com_name, "com_key": binding.com_key,
             "endpoint": binding.endpoint, "slot": binding.slot,
         })
-        session.delete(binding)
 
     from app.domain.serial_link import reconcile_devices
     reconcile_devices(session, affected)

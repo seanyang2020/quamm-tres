@@ -5,11 +5,12 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app import web_auth
+from app.api.endpoint_version import require_desk_version
 from app.db import get_session
 from app.domain import powerres, powerres_lease, wirelog, node_res
 from app.domain import powerreboot
@@ -255,6 +256,7 @@ def leases(
 
 @router.post("/sync")
 def sync(
+    request: Request,
     authorization: str | None = Header(default=None),
     payload: dict = Body(...),
     session: Session = Depends(get_session),
@@ -270,7 +272,11 @@ def sync(
                 "POWERRES_NODE_MISMATCH",
                 f"payload.node_id={node_id} 与 token 节点 {node.node_id} 不一致",
             )
-        devices = payload.get("devices") or []
+        desk = require_desk_version(request, payload, stored_sw=node.sw_version)
+        if desk and payload.get("sync_epoch") is None:
+            raise DomainError("POWERRES_BAD_PAYLOAD", "DeskSerialHub 必须上报 sync_epoch 和 revision")
+        # 只有显式 [] 才能清空全量清单。旧版纯删除 delta 可以不带 devices。
+        devices = payload.get("devices", [] if not desk and payload.get("mode") == "delta" else None)
         # 0.54.44（P0-3）：hub 增量能力声明。
         # payload.incremental 显式声明优先；否则含 mode 字段即视为理解增量协议。
         if "incremental" in payload:
@@ -288,6 +294,7 @@ def sync(
             mode=payload.get("mode") or "full",
             removed=payload.get("removed"),
             revision=payload.get("revision"),
+            sync_epoch=payload.get("sync_epoch"),
             incremental_declared=incremental_declared,
             sync_mode=(
                 payload.get("sync_mode")
