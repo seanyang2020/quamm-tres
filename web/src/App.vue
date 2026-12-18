@@ -1830,7 +1830,13 @@ function onCtrlresCardChange(name) {
 }
 
 /** 解析 hash：board 遗留 → 设备中心；wirelog/powerres/ctrlres → CtrlRes 卡片；device/{id} → 详情 */
-function resolveLegacyRoute() {
+/**
+ * 解析旧 hash / 深链并进入对应页面。
+ * dry=true：只更新 active / ctrlresCard / devicePageId 等路由状态，不触发任何接口加载——
+ * 用于未登录时的 boot()，避免登录页阶段就打受保护接口（401 →「COMRes 资源加载失败：未登录」）。
+ * 登录成功后由 enterWorkspaceAfterAuth() 再以 dry=false 走一遍真正的加载。
+ */
+function resolveLegacyRoute(dry = false) {
   try {
     const hashRaw = String(window.location.hash || '')
     const withoutHash = hashRaw.replace(/^#\/?/, '')
@@ -1848,6 +1854,11 @@ function resolveLegacyRoute() {
       try { id = decodeURIComponent(id) } catch (e) { /* keep raw */ }
       id = String(id || '').trim()
       if (id) {
+        if (dry) {
+          active.value = 'device'
+          devicePageId.value = id
+          return true
+        }
         enterDevicePage(id)
         return true
       }
@@ -1858,6 +1869,10 @@ function resolveLegacyRoute() {
         history.replaceState(null, '', window.location.pathname + window.location.search)
       }
       devicePageId.value = ''
+      if (dry) {
+        active.value = 'devices'
+        return true
+      }
       if (active.value !== 'devices') {
         switchPage('devices')
       } else {
@@ -1880,6 +1895,10 @@ function resolveLegacyRoute() {
       }
       ctrlresCard.value = card
       devicePageId.value = ''
+      if (dry) {
+        active.value = 'ctrlres'
+        return true
+      }
       if (active.value !== 'ctrlres') {
         switchPage('ctrlres')
       } else {
@@ -2845,6 +2864,10 @@ async function openFingerprintDrawer(row) {
   }
 }
 
+function isAuthExpired(e) {
+  return !!(e && e.status === 401)
+}
+
 async function loadComresResources(retry = 2) {
   comresLoading.value = true
   comresError.value = ''
@@ -2861,6 +2884,16 @@ async function loadComresResources(retry = 2) {
       fail: Number(rs.fail) || 0,
     }
   } catch (e) {
+    // 会话失效：api() 已把 me 置空并切回登录页，这里静默清空、不弹「加载失败：未登录」
+    if (isAuthExpired(e)) {
+      comresAllocated.value = []
+      comresBound.value = []
+      comresPool.value = []
+      comresInactive.value = []
+      comresReachSummary.value = { total: 0, ok: 0, fail: 0 }
+      comresError.value = ''
+      return
+    }
     // 首屏偶发失败（会话/服务刚重启）不要留下"串口资源 0"的假象：退避重试一次
     if (retry > 0) {
       comresLoading.value = false
@@ -2886,6 +2919,7 @@ async function loadComresBundles() {
     bundleData.value = await api('/api/comres/bundles')
   } catch (e) {
     bundleData.value = null
+    if (isAuthExpired(e)) { bundleError.value = ''; return }
     bundleError.value = String(e.message || e)
     ElMessage.error('设备资源包加载失败：' + bundleError.value)
   } finally {
@@ -3352,8 +3386,8 @@ async function loadWlNodes() {
     wlNodes.value = await api('/api/wirelog/nodes')
   } catch (e) {
     wlNodes.value = []
-    wlNodesError.value = String(e.message || e)
-    ElMessage.error('节点列表加载失败：' + wlNodesError.value)
+    wlNodesError.value = isAuthExpired(e) ? '' : String(e.message || e)
+    if (!isAuthExpired(e)) ElMessage.error('节点列表加载失败：' + wlNodesError.value)
   }
   loadComresResources()
   loadComresAuthSummary()
@@ -6138,7 +6172,7 @@ let comresLastKickMs = 0
 
 /** COMRes 卡片是否处于激活可见状态 */
 function comresPageActive() {
-  return active.value === 'ctrlres' && ctrlresCard.value === 'comres'
+  return !!me.value && active.value === 'ctrlres' && ctrlresCard.value === 'comres'
 }
 
 /** 稳定键：node_id + com_key/endpoint + slot/com，保证原地 diff 命中同一行 */
@@ -6886,34 +6920,43 @@ async function boot() {
   }
   booting.value = false
   if (me.value) {
-    loadVersionInfo()
-    loadHealthInfo()
-    loadProductTypes()
-    loadBuildServers()
-    const routed = resolveLegacyRoute()
-    if (!routed) {
-      active.value = 'devices'
-      loadDashboard()
-      loadDevices()
-      loadComresResources()
-    } else if (active.value === 'ctrlres') {
-      // 深链进 CtrlRes 时仍需设备列表（PowerRes 绑定下拉）
-      if (!(devices.value || []).length) loadDevices()
-    } else if (active.value === 'device') {
-      if (!(devices.value || []).length) loadDevices()
-    } else if (active.value === 'devices') {
-      loadDashboard()
-      loadDevices()
-      loadComresResources()
-    }
+    enterWorkspaceAfterAuth()
   } else {
-    resolveLegacyRoute()
+    // 未登录：只解析路由状态（登录页不显主界面），不加载任何受保护数据
+    resolveLegacyRoute(true)
+  }
+}
+
+/** 已有会话进入工作区（boot 恢复会话 / doLogin 登录成功 共用）：解析路由并加载对应页面数据 */
+function enterWorkspaceAfterAuth() {
+  loadVersionInfo({ allowRetry: true })
+  loadHealthInfo()
+  loadProductTypes()
+  loadBuildServers()
+  const routed = resolveLegacyRoute()
+  if (!routed) {
+    active.value = 'devices'
+    loadDashboard()
+    loadDevices()
+    loadComresResources()
+  } else if (active.value === 'ctrlres') {
+    // 深链进 CtrlRes 时仍需设备列表（PowerRes 绑定下拉）
+    if (!(devices.value || []).length) loadDevices()
+  } else if (active.value === 'device') {
+    if (!(devices.value || []).length) loadDevices()
+  } else if (active.value === 'devices') {
+    loadDashboard()
+    loadDevices()
+    loadComresResources()
   }
 }
 onMounted(() => {
   boot()
   startLeaseTick()
-  window.addEventListener('hashchange', () => { resolveLegacyRoute() })
+  window.addEventListener('hashchange', () => {
+    if (me.value) resolveLegacyRoute()
+    else resolveLegacyRoute(true)
+  })
   // 回到窗口/切回设备中心时刷新一次串口统计，避免页面长时间挂着显示旧值
   document.addEventListener('visibilitychange', () => {
     // 回前台：COMRes 走静默入口（与 timer 共用 busy/1s 合并，避免双打）；设备中心保留原一次性刷新
@@ -6963,12 +7006,8 @@ async function doLogin() {
     })
     await offerBrowserSave(me.value.email, token)
     loginToken.value = ''
-    active.value = 'devices'
-    // 1.2.8：登录成功后主动重拉版本（含 1 次重试），避免侧栏卡在 v…
-    loadVersionInfo({ allowRetry: true })
-    loadHealthInfo()
-    loadDashboard()
-    loadDevices()
+    // 登录后按当前路由/原停留页面进入工作区（深链书签、会话过期后重登都能回到原页面）
+    enterWorkspaceAfterAuth()
   } catch (e) { loginError.value = e.message }
 }
 
