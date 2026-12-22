@@ -50,7 +50,7 @@ def capabilities(node, com, endpoint):
         "force_close": True, "live_baudrate": True, "lease_restore": True,
         "modem": {"protocols": supported, "max_bytes": MAX_FILE, "directions": ["send", "recv"]},
         "tools": ["res_serial_" + op for op in OPERATIONS if supported or not op.startswith("modem_")]
-                 + (["res_serial_stream"] if cap.get("stream") == "qms1" else []),
+                 + (["res_serial_stream"] if cap.get("stream") == "qms2" else []),
     }
 
 
@@ -142,7 +142,7 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
     if op == "stream" and binding.endpoint != args.pop("endpoint"):
         raise DomainError("PORT_CHANGED", "串口地址已变化")
     sn, cap = control
-    if op == "stream" and cap.get("stream") != "qms1":
+    if op == "stream" and cap.get("stream") != "qms2":
         raise DomainError("SERIAL_UNSUPPORTED", "请升级 DeskSerialHub 并重新注册")
     if op in ("modem_send", "modem_recv"):
         protocol = args.get("protocol")
