@@ -311,3 +311,184 @@ def test_management_scope_and_forced_reclaim(session, setup_debug):
     )
     assert debug.force_release(session, auth, did, "test", True)["ok"]
     assert len(debug.catalog(session, auth)["resources"]) == 5
+
+
+def test_zero_input_node_and_web_cards(session, setup_debug, db, client):
+    from dataclasses import replace
+
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"])
+    group = debug.node_catalog(
+        session,
+        node["node_token"],
+        dict(resource_ids=ids[1:3], request_id="create-test-01"),
+    )
+    assert group["name"] and group["remaining_seconds"] <= 900
+    assert all(
+        r["access"] == "confirm_required" and r["note"] == ""
+        for r in group["resources"]
+    )
+    (public,) = debug.catalog(session, replace(auth, is_admin=False), management=True)[
+        "cards"
+    ]
+    assert public["masked"] and not public["power_channels"]
+    assert group["device_id"] not in str(public) and group["name"] not in str(public)
+    (card,) = debug.catalog(session, auth, management=True)["cards"]
+    assert (
+        not card["owned"]
+        and "lease_id" not in card
+        and group["claim_code"] not in str(card)
+    )
+    client.cookies.update(_cookie(db, True))
+    resp = client.post(
+        "/api/debug/apply",
+        json=dict(
+            resource_ids=[ids[0], ids[3]],
+            labels={ids[3]: "板号"},
+            request_id="web-test-01",
+        ),
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["power_channels"][0]["access"] == "read_only"
+    assert data["serial_channels"][0]["note"] == ""
+    lid = data["lease"]["lease_id"]
+    card = next(
+        c for c in client.get("/api/debug/resources").json()["cards"] if c["owned"]
+    )
+    assert card["request_id"] == "web-test-01" and card["lease_id"] == lid
+    assert client.post(
+        "/api/debug/rename", json=dict(lease_id=lid, name="test")
+    ).is_success
+    lease = session.get(DebugLease, lid)
+    previous = lease.expires_at
+    assert client.post("/api/debug/heartbeat", json=dict(lease_id=lid)).is_success
+    session.refresh(lease)
+    assert lease.expires_at == previous and debug.view(lease)["name"] == "test"
+    token = debug.handoff(session, auth, lid)
+    debug.handoff(session, auth, lid, token["code"])
+    assert (
+        client.post("/api/debug/heartbeat", json=dict(lease_id=lid)).status_code == 403
+    )
+
+
+def test_cross_node_limit_and_compensation(session, setup_debug, monkeypatch):
+    from app.models import WireLogNode
+
+    node, auth = setup_debug
+    for i in (2, 3):
+        other = _prov(session, f"node{i}")
+        _register_com(session, other, ip=f"10.9.50.{i}", port=20000 + i)
+        session.get(WireLogNode, other["node_id"]).caps_json = {"debug_guard": 1}
+        session.commit()
+    rows = [
+        r
+        for r in debug.catalog(session, auth)["resources"]
+        if r["kind"] == debug.SERIAL
+    ]
+    assert len(rows) == 3
+    with pytest.raises(DomainError, match="最多选择两个节点"):
+        debug.apply(session, auth, debug._ids(rows))
+    calls = []
+
+    def post(n, payload, **kw):
+        calls.append((n.node_id, payload["op"]))
+        if n.node_id == rows[1]["node_id"] and payload["op"] == "debug_guard":
+            raise DomainError("PORT_BUSY", "COM3 busy")
+        return {"protected": True}
+
+    monkeypatch.setattr(lease_serial, "_post", post)
+    with pytest.raises(DomainError, match="COM3 busy"):
+        debug.apply(session, auth, debug._ids(rows[:2]))
+    assert [op for _, op in calls] == [
+        "debug_guard",
+        "debug_guard",
+        "release",
+        "release",
+    ]
+    assert not debug.active(session).count()
+    assert (
+        not session.query(WireLogPortBinding)
+        .filter(WireLogPortBinding.allocated_by.isnot(None))
+        .count()
+    )
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: {"protected": True})
+    lid = debug.apply(session, auth, debug._ids(rows[:2]))["lease"]["lease_id"]
+
+    def offline(*a, **k):
+        raise DomainError("SERIAL_UNREACHABLE", "offline")
+
+    monkeypatch.setattr(lease_serial, "_post", offline)
+    assert debug.release(session, auth, lid)["state"] == "RELEASING"
+    with pytest.raises(DomainError):
+        debug.apply(session, auth, debug._ids(rows[:1]))
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: {"ok": True})
+    debug.sweep(session)
+    assert session.get(DebugLease, lid).state == "RELEASED"
+    assert len(debug.catalog(session, auth)["resources"]) == 7
+
+
+def test_debug_busy_reason_only_for_requested_port(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+
+    node = SimpleNamespace(
+        node_id="n1",
+        display_name="desk",
+        ip="10.0.0.1",
+        config_json={},
+        caps_json={"local_token": "fake"},
+    )
+    data = dict(code="PORT_BUSY", reason="tcp", key="COM3", extra="private")
+    monkeypatch.setattr(
+        httpx, "post", lambda *a, **k: httpx.Response(409, json={"detail": data})
+    )
+    body = dict(
+        op="debug_guard",
+        items=[dict(kind="tcp-com", key="COM3"), dict(kind="tcp-com", key="COM4")],
+    )
+    with pytest.raises(DomainError, match="desk · COM3.*TCP") as exc:
+        lease_serial._post(node, body)
+    assert exc.value.detail == {"node_id": "n1", "key": "COM3"}
+    data.update(key="COM99", reason="untrusted")
+    with pytest.raises(DomainError) as exc:
+        lease_serial._post(node, body)
+    assert exc.value.detail["key"] == "" and "COM99" not in str(exc.value)
+
+
+def test_desktop_and_web_race_one_group(session, db, setup_debug):
+    """Two independent initiators must never partially share the same group."""
+    from threading import Barrier
+    from concurrent.futures import ThreadPoolExecutor
+
+    node, auth = setup_debug
+    resource_ids = debug._ids(debug.catalog(session, auth)["resources"][:3])
+    session.commit()
+    ready = Barrier(2, timeout=10)
+
+    def create(desktop):
+        with db.session() as worker:
+            ready.wait()
+            try:
+                if desktop:
+                    return debug.node_catalog(
+                        worker, node["node_token"], {"resource_ids": resource_ids}
+                    )["state"]
+                return debug.apply(worker, auth, resource_ids, web=True)["state"]
+            except DomainError as exc:
+                return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        states = list(pool.map(create, [True, False]))
+    assert "DEBUG_CONFLICT" in states
+    lease = debug.active(session).one()
+    assert lease.state in states and set(debug._ids(lease.resources)) == set(
+        resource_ids
+    )
+    assert session.query(WireLogPortBinding).one().allocated_by == debug._owner(lease)
+    assert (
+        session.query(PowerResLease)
+        .filter_by(holder=debug._owner(lease), state="active")
+        .count()
+        == 2
+    )

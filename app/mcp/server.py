@@ -400,10 +400,10 @@ def res_debug_resources(node_id: str | None = None) -> dict:
 
 
 @mcp.tool()
-def res_debug_apply(resource_ids: list[str], purpose: str, expected_minutes: int | None = None) -> dict:
-    """按 res_debug_resources 资源 ID 一次申请调试组合，无需 ADB。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
+def res_debug_apply(resource_ids: list[str], purpose: str = "", expected_minutes: int | None = None, labels: dict[str, str] | None = None, roles: dict[str, str] | None = None) -> dict:
+    """按 res_debug_resources 资源 ID 申请最多两个节点的组合。labels 和 roles 按资源 ID 选填。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
     from app.domain import debug
-    return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes)
+    return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes, labels=labels, roles=roles)
 
 
 @mcp.tool()

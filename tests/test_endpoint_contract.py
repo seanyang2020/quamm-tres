@@ -424,3 +424,16 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     assert db.call(user, server.res_heartbeat, lease_id=lid)["lease_id"] == lid
     assert db.call(user, server.res_release, lease_id=lid)["ok"]
     assert not guard.owner("tcp-com:COM7")
+    # Zero-input MCP creation uses the same identity and guard as desktop publication.
+    direct = db.call(user, server.res_debug_apply, resource_ids=[row["resource_id"]])
+    assert direct["state"] == "GRANTED", direct
+    assert "COM7" in direct["lease"]["name"]
+    assert db.call(user, server.res_release, lease_id=direct["lease"]["lease_id"])["ok"]
+    from elsb.debug_cli import payload
+    with db.session() as session:
+        body = payload([row], request_id="desktop-test-01")
+        created = debug.node_catalog(session, host["node_token"], body)
+        assert created["request_id"] == body["request_id"]
+        assert created["state"] == "RESERVED" and "COM7" in created["name"]
+        debug.node_catalog(session, host["node_token"], dict(operation="cancel", device_id=created["device_id"]))
+    assert not guard.owner("tcp-com:COM7")

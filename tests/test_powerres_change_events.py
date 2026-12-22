@@ -173,29 +173,34 @@ def test_expire_lazy_writes_event_and_commits(db, session):
 
 # ---- P1-6：binding 事件写入点 ----------------------------------------------
 
-def test_binding_events_bind_unbind_disable_restore(session):
+def test_binding_events_bind_unbind_disable_restore(session, monkeypatch):
+    # Drive the same UTC clock as the event merger. A short real sleep can
+    # straddle a clock adjustment on the build host and coalesce two events.
+    from datetime import timedelta
+    now = utcnow()
+    monkeypatch.setattr(powerres, "utcnow", lambda: now)
     node = _add_node(session, "pwr-ev-bind")
     nid = node["node_id"]
     _add_device(session, "dev_ev")
     session.commit()
     _sync_node(session, nid)
-    time.sleep(1.05)
+    now += timedelta(seconds=2)
     powerres.bind(session, nid, "relay1", 1, "tcp://127.0.0.1:9901", device_id="dev_ev")
-    time.sleep(1.05)
+    now += timedelta(seconds=2)
     # 注册 true→false：binding disable + lease forced_release
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",
         "channels": [{"ch": 1, "endpoint": "tcp://127.0.0.1:9901",
                       "state": "on", "register": False}],
     }], mode="delta")
-    time.sleep(1.05)
+    now += timedelta(seconds=2)
     # 注册 false→true：restore
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",
         "channels": [{"ch": 1, "endpoint": "tcp://127.0.0.1:9901",
                       "state": "on", "register": True}],
     }], mode="delta")
-    time.sleep(1.05)
+    now += timedelta(seconds=2)
     powerres.unbind(session, nid, "relay1", 1)
     evs = _events(session, nid, op="binding")
     assert [json.loads(r.payload_json)["event"] for r in evs] == [

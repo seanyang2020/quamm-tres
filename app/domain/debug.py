@@ -77,7 +77,10 @@ def _resource(node, row):
         )
         fingerprint = row.driver
     item.update(
-        node_id=node.node_id, node_name=node.display_name, endpoint=row.endpoint
+        node_id=node.node_id,
+        node_name=node.display_name,
+        node_ip=node.ip,
+        endpoint=row.endpoint,
     )
     # A stale selection must not follow a changed adapter, slot or TCP endpoint.
     identity = [
@@ -186,7 +189,7 @@ def _ids(rows):
     return [r["resource_id"] for r in rows]
 
 
-def _select(inventory, ids):
+def _select(inventory, ids, *, creating=True):
     require(
         isinstance(ids, list)
         and 1 <= len(ids) <= 19
@@ -199,6 +202,12 @@ def _select(inventory, ids):
         all(i in inventory for i in ids), "资源已占用、绑定、离线或发生变化，请刷新"
     )
     selected = [inventory[i] for i in ids]
+    if creating:
+        require(
+            len({r["node_id"] for r, _ in selected}) <= 2,
+            "最多选择两个节点",
+            "BAD_PARAM",
+        )
     require(
         sum(r["kind"] == POWER for r, _ in selected) <= powerres.MAX_POWER_CHANNELS,
         "最多三路 PowerCom",
@@ -212,17 +221,21 @@ def _select(inventory, ids):
 
 def _send_guard(session, lease, release=False):
     groups = {}
+    confirmed = True
     for row in lease.resources:
         groups.setdefault(row["node_id"], []).append(row)
     for nid, resources in groups.items():
         node = session.get(WireLogNode, nid)
         if release:
             try:
-                if node:
+                if not node:
+                    confirmed = False
+                else:
                     lease_serial._post(
                         node, dict(op="release", lease_id=lease.lease_id), timeout=4
                     )
             except DomainError:
+                confirmed = False
                 logging.getLogger(__name__).warning(
                     "debug release deferred to endpoint expiry: %s", nid
                 )
@@ -263,9 +276,20 @@ def _send_guard(session, lease, release=False):
             "端侧未确认独占保护，请升级 DeskSerialHub",
         )
 
+    return confirmed
+
+
+def _defer(session, lease, final_state):
+    # Keep both allocation markers until all endpoints acknowledge release.
+    lease.state = "RELEASING"
+    lease.handoff_hash = lease.handoff_until = None
+    lease.resources = [dict(r, release_state=final_state) for r in lease.resources]
+    session.flush()
+
 
 def _start(session, lease, selected, actor):
     session.add(lease)
+    guarding = False
     try:
         _extend_rows(session, lease, selected, True)
         _event(
@@ -275,11 +299,20 @@ def _start(session, lease, selected, actor):
             "reserve" if lease.state == LeaseState.RESERVED else "apply",
         )
         session.flush()
+        guarding = True
         _send_guard(session, lease)
         session.commit()
     except Exception:
-        session.rollback()
-        _send_guard(session, lease, release=True)
+        if not guarding:
+            session.rollback()
+        elif not session.is_active:
+            session.rollback()
+            _send_guard(session, lease, release=True)
+        elif _send_guard(session, lease, release=True):
+            session.rollback()
+        else:
+            _defer(session, lease, LeaseState.RELEASED)
+            session.commit()
         raise
 
 
@@ -287,6 +320,7 @@ def _summary(invite, lease):
     return dict(
         device_id=lease.device_id,
         name=invite.name,
+        request_id=lease.resources[0].get("request_id"),
         state=lease.state,
         resources=lease.resources,
         purpose=lease.purpose,
@@ -319,19 +353,24 @@ def _annotate(selected, payload):
             "无效的通道设置",
             "BAD_PARAM",
         )
-    multi = sum(r["kind"] == SERIAL for r, _ in selected) > 1
+    request_id = _text(payload, "request_id", 64)
+    require(
+        not request_id or re.fullmatch(r"[A-Za-z0-9_-]{8,64}", request_id),
+        "无效请求编号",
+        "BAD_PARAM",
+    )
     for row, _ in selected:
         rid = row["resource_id"]
         is_power = row["kind"] == POWER
-        label = _text(labels, rid, 80, is_power or multi)
+        label = _text(labels, rid, 80)
+        if request_id:
+            row["request_id"] = request_id
+        if is_power:
+            row["controller_name"] = row.get("label")
+        row["note"] = label
         row["label"] = label or row["key"]
         role = _text(roles, rid, 40) or ("custom" if is_power else "uart_console")
         if is_power:
-            require(
-                not re.fullmatch(r"ch\s*\d+", label, re.I),
-                "请填写具体电源用途",
-                "BAD_PARAM",
-            )
             require(
                 role
                 in (
@@ -345,7 +384,8 @@ def _annotate(selected, payload):
                 "无效通道用途",
                 "BAD_PARAM",
             )
-            if "板号" in label or "boardid" in re.sub(r"[\s_-]", "", label.lower()):
+            hint = label + " " + (row.get("controller_name") or "")
+            if "板号" in hint or "boardid" in re.sub(r"[\s_-]", "", hint.lower()):
                 role = "board_id"
             row["access"] = (
                 "read_only"
@@ -359,10 +399,33 @@ def _annotate(selected, payload):
         )
 
 
+def _describe(selected, payload):
+    _annotate(selected, payload)
+    rows = [r for r, _ in selected]
+    nodes = {r["node_id"] for r in rows}
+    serial = [r["key"] for r in rows if r["kind"] == SERIAL]
+    power = len(rows) - len(serial)
+    prefix = (
+        (rows[0].get("node_name") or rows[0]["node_id"])[:36]
+        if len(nodes) == 1
+        else f"{len(nodes)} 节点"
+    )
+    parts = [prefix]
+    if serial:
+        parts.append(serial[0] if len(serial) == 1 else f"{len(serial)} 路串口")
+    if power:
+        parts.append(f"{power} 路电源")
+    name = _text(payload, "name", 80) or (
+        " · ".join(parts)[:70] + " · " + rows[0]["resource_id"][:5]
+    )
+    for row in rows:
+        row["device_name"] = name
+    return name
+
+
 def _create(session, node, payload):
     nid = node.node_id
-    name = _text(payload, "name", 80, True)
-    purpose = _text(payload, "purpose", 256, True)
+    purpose = _text(payload, "purpose", 256)
     recipient = _text(payload, "recipient", 256).lower()
     if recipient:
         require(
@@ -382,14 +445,12 @@ def _create(session, node, payload):
     )
     endpoint_update.require_available(session, nid)
     session.expire_all()
+    selected = _select(_inventory(session, [nid]), payload.get("resource_ids"))
+    name = _describe(selected, payload)
     require(
         not session.query(DebugInvite).filter_by(node_id=nid, name=name).first(),
         "该节点已有同名临时设备",
     )
-    selected = _select(_inventory(session, [nid]), payload.get("resource_ids"))
-    _annotate(selected, payload)
-    for row, _ in selected:
-        row["device_name"] = name
     now = utcnow()
     code = secrets.token_urlsafe(24)
     lease = DebugLease(
@@ -398,7 +459,7 @@ def _create(session, node, payload):
         principal_id=0,
         credential_id=0,
         origin="node",
-        purpose=purpose,
+        purpose=purpose or name,
         state=LeaseState.RESERVED,
         resources=[r for r, _ in selected],
         created_at=now,
@@ -496,7 +557,7 @@ def _renew_group(session, lease, expiry):
     _lock_nodes(session, lease.resources)
     require(lease.expires_at > utcnow(), "调试租约已过期", "LEASE_EXPIRED")
     inv = _inventory(session, {r["node_id"] for r in lease.resources}, _owner(lease))
-    selected = _select(inv, _ids(lease.resources))
+    selected = _select(inv, _ids(lease.resources), creating=False)
     lease.expires_at = expiry
     lease.last_heartbeat_at = utcnow()
     _extend_rows(session, lease, selected)
@@ -603,22 +664,76 @@ def catalog(session, auth, node_id=None, *, management=False):
     result = dict(
         resources=[r for r, _ in inv.values()], devices=[], leases=mine(session, auth)
     )
-    if management and auth.is_admin:
-        result["managed"] = [
-            dict(
-                device_id=d.device_id,
-                name=d.name,
-                node_id=d.node_id,
-                state=lease.state,
-                expires_at=lease.expires_at.isoformat() + "Z",
-            )
-            for d, lease in session.query(DebugInvite, DebugLease)
-            .join(DebugLease, DebugLease.lease_id == DebugInvite.lease_id)
+    if management:
+        result["cards"] = []
+        result["heartbeat_seconds"] = (
+            max(1, int(get_runtime_value(session, "heartbeat_interval_minutes"))) * 60
+            if get_runtime_value(session, "heartbeat_required")
+            else 0
+        )
+        if auth.is_admin:
+            result["managed"] = []
+        pairs = (
+            session.query(DebugLease, DebugInvite)
+            .outerjoin(DebugInvite, DebugInvite.lease_id == DebugLease.lease_id)
             .filter(
-                DebugLease.state.in_(LeaseState.ACTIVE),
+                DebugLease.state.in_([*LeaseState.ACTIVE, "RELEASING"]),
                 DebugLease.expires_at > utcnow(),
             )
-        ]
+            .order_by(DebugLease.created_at.desc())
+        )
+        for lease, invite in pairs:
+            mine_lease = lease.principal_id == auth.principal.id
+            recipient = (
+                invite
+                and invite.recipient
+                and invite.recipient == auth.principal.email.lower()
+            )
+            if not (mine_lease or recipient or auth.is_admin):
+                # A locally created, untargeted invitation has no TRES owner yet.
+                # Show occupancy only. Do not expose the real ID, labels or resources.
+                if (
+                    invite
+                    and not invite.recipient
+                    and lease.state == LeaseState.RESERVED
+                ):
+                    result["cards"].append(
+                        dict(
+                            device_id=digest(lease.device_id)[:12],
+                            name="本机创建的虚拟设备",
+                            owned=False,
+                            masked=True,
+                            source="node",
+                            state=lease.state,
+                            remaining_seconds=max(0, int(lease_serial._ttl(lease))),
+                            serial_channels=[],
+                            power_channels=[],
+                        )
+                    )
+                continue
+            card = view(lease)
+            card.update(
+                owned=mine_lease,
+                source="node" if invite else "tres",
+                remaining_seconds=max(0, int(lease_serial._ttl(lease))),
+                request_id=lease.resources[0].get("request_id") if mine_lease else None,
+            )
+            if not mine_lease:
+                card.pop("lease_id", None)
+                for row in card["serial_channels"] + card["power_channels"]:
+                    row.pop("lease_id", None)
+                    row.pop("request_id", None)
+            result["cards"].append(card)
+            if auth.is_admin and invite:
+                result["managed"].append(
+                    dict(
+                        device_id=lease.device_id,
+                        name=invite.name,
+                        node_id=invite.node_id,
+                        state=lease.state,
+                        expires_at=lease.expires_at.isoformat() + "Z",
+                    )
+                )
     return result
 
 
@@ -688,6 +803,9 @@ def apply(
     purpose="",
     minutes=None,
     web=False,
+    labels=None,
+    roles=None,
+    request_id="",
 ):
     from app.domain import leasing
 
@@ -709,13 +827,18 @@ def apply(
         _inventory(session, {r["node_id"] for r, _ in first}), resource_ids
     )
     _quota(session, auth)
-    for row, _ in selected:
-        if row["kind"] == POWER:
-            row.update(role="custom", access="confirm_required")
+    name = _describe(
+        selected,
+        dict(
+            labels={} if labels is None else labels,
+            roles={} if roles is None else roles,
+            request_id=request_id,
+        ),
+    )
 
     now = utcnow()
     ttl = (
-        min(minutes or 5, int(get_runtime_value(session, "lease_max_minutes")))
+        min(minutes or 30, int(get_runtime_value(session, "lease_max_minutes")))
         if web
         else leasing._ttl_minutes(session, minutes)
     )
@@ -726,7 +849,7 @@ def apply(
         principal_id=auth.principal.id,
         credential_id=auth.credential.id,
         origin="web" if web else "agent",
-        purpose=str(purpose or "")[:256],
+        purpose=str(purpose or name)[:256],
         state=LeaseState.GRANTED,
         resources=[r for r, _ in selected],
         created_at=now,
@@ -899,7 +1022,34 @@ def power(session, auth, lid, resource_id, action, confirm=False, hold_ms=None):
     return result
 
 
+def web_heartbeat(session, auth, lid):
+    lease = _locked(session, lid)
+    _check(lease, auth, owner=True)
+    _valid(lease)
+    require(lease.origin == "web", "已交接，停止网页心跳", "FORBIDDEN")
+    lease.last_heartbeat_at = utcnow()
+    session.commit()
+    return dict(ok=True)
+
+
+def rename(session, auth, lid, payload):
+    lease = _locked(session, lid)
+    _check(lease, auth, owner=True)
+    _valid(lease)
+    name = _text(payload, "name", 80, True)
+    lease.resources = [dict(r, device_name=name) for r in lease.resources]
+    invite = session.get(DebugInvite, lease.device_id)
+    if invite:
+        invite.name = name
+    _event(session, lease, auth.email, "rename")
+    session.commit()
+    return dict(ok=True)
+
+
 def _close(session, lease, actor, state):
+    if not _send_guard(session, lease, release=True) and lease.expires_at > utcnow():
+        _defer(session, lease, state)
+        return
     lease.state = state
     lease.handoff_until = lease.handoff_hash = None
     for b in session.query(WireLogPortBinding).filter_by(allocated_by=_owner(lease)):
@@ -914,7 +1064,6 @@ def _close(session, lease, actor, state):
     invite = session.get(DebugInvite, lease.device_id)
     if invite:
         session.delete(invite)
-    _send_guard(session, lease, release=True)
 
 
 def release(session, auth, lid, web=False):
@@ -968,6 +1117,10 @@ def sweep(session):
         for k in ("heartbeat_interval_minutes", "heartbeat_miss_grace_minutes")
     )
     required = get_runtime_value(session, "heartbeat_required")
+    for (lid,) in session.query(DebugLease.lease_id).filter_by(state="RELEASING").all():
+        lease = _locked(session, lid)
+        if lease.state == "RELEASING":
+            _close(session, lease, "system", lease.resources[0]["release_state"])
     for (lid,) in active(session).with_entities(DebugLease.lease_id).all():
         lease = _locked(session, lid)
         if lease.state == LeaseState.RESERVED:

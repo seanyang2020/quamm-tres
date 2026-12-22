@@ -53,6 +53,38 @@ def capabilities(node, com, endpoint):
     }
 
 
+def _guard_error(node, payload, detail, code):
+    # Only echo resource keys that TRES sent and reasons it understands.
+    reasons = {
+        "probe": "串口正在自检，请稍后重试",
+        "writing": "串口仍有数据待写入",
+        "tcp": "串口已有 TCP 连接，请先断开连接",
+        "holder": "串口已被使用，请关闭占用它的会话",
+    }
+    errors = {
+        "PORT_BUSY": "串口正在使用",
+        "DEBUG_BUSY": "资源已被其他调试设备占用",
+        "PORT_CHANGED": "串口已变化，请刷新",
+        "POWER_BUSY": "电源通道忙，请稍后重试",
+        "POWER_NOT_AVAILABLE": "电源通道不可用，请检查共享和连接",
+    }
+    items = payload["items"]
+    if isinstance(code, str) and code in errors:
+        match = next((i for i in items if i["key"] == detail.get("key")), None)
+        if not match and code == "PORT_BUSY":
+            ports = [i for i in items if i["kind"] == "tcp-com"]
+            match = ports[0] if len(ports) == 1 else None
+        key = match["key"] if match else ""
+        reason = str(detail.get("reason", ""))
+        message = (
+            reasons.get(reason, errors[code]) if code == "PORT_BUSY" else errors[code]
+        )
+        source = " · ".join(filter(None, [node.display_name or node.node_id, key]))
+        raise DomainError(
+            code, f"{source}：{message}", dict(node_id=node.node_id, key=key)
+        )
+
+
 def _post(node, payload, timeout=12):
     base = serial_link._hub_base(node)
     token = serial_link._hub_token(node)
@@ -70,6 +102,8 @@ def _post(node, payload, timeout=12):
     if not r.is_success:
         detail = data.get("detail", data)
         code = detail.get("code") if isinstance(detail, dict) else None
+        if payload.get("op") == "debug_guard" and isinstance(detail,dict):
+            _guard_error(node, payload, detail, code)
         raise DomainError(code or "SERIAL_REJECTED", f"端侧拒绝操作 (HTTP {r.status_code})")
     return data
 

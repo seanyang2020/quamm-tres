@@ -1198,9 +1198,14 @@ def debug_operate(operation: str, payload: dict = Body(...),
             return debug.force_release(session,auth,payload.get("device_id"),payload.get("reason"),payload.get("confirm"))
         if operation == "apply":
             return debug.apply(session, auth, payload.get("resource_ids"), payload.get("device_id"),
-                               payload.get("purpose"), payload.get("minutes"), web=True)
+                               payload.get("purpose"), payload.get("minutes"), web=True,
+                               labels=payload.get("labels"), roles=payload.get("roles"), request_id=payload.get("request_id",""))
         if not isinstance(lid, str) or not lid.startswith("DL-"):
             raise HTTPException(400, "缺少调试租约 ID")
+        if operation == "heartbeat":
+            return debug.web_heartbeat(session, auth, lid)
+        if operation == "rename":
+            return debug.rename(session, auth, lid, payload)
         if operation == "handoff":
             return debug.handoff(session, auth, lid)
         if operation == "renew":
@@ -1209,8 +1214,8 @@ def debug_operate(operation: str, payload: dict = Body(...),
             return debug.release(session, auth, lid, web=True)
         raise HTTPException(404, "未知操作")
     except DomainError as exc:
-        if exc.code == "DEBUG_CONFLICT":
-            raise HTTPException(409, detail={"code": exc.code, "message": exc.message}) from exc
+        if exc.code in ("DEBUG_CONFLICT", "PORT_BUSY", "POWER_BUSY", "DEBUG_BUSY", "PORT_CHANGED", "POWER_NOT_AVAILABLE"):
+            raise HTTPException(409, detail={"code": exc.code, "message": exc.message, "detail": exc.detail}) from exc
         raise _domain_http(exc)
 
 

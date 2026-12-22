@@ -7680,7 +7680,6 @@ const legendRole = [
       <!-- 设备中心（默认页；旧看板路由已重定向至此） -->
       <div v-if="active === 'devices'">
         <div class="device-status-bar">
-          <DebugResources :api="api" :admin="me?.role === 'admin'" />
           <span>
             上次全量巡检 {{ dashboard && dashboard.last_patrol ? formatLocalHm(dashboard.last_patrol.ended_at) : '—' }}
             · 最近快轮询 {{ dashboard && dashboard.last_recover_patrol ? formatLocalHm(dashboard.last_recover_patrol.ended_at) : '—' }}
@@ -7770,8 +7769,11 @@ const legendRole = [
             </div>
           </div>
 
-          <p style="color: #909399; margin: 12px 0 8px">共 {{ deviceOverview.length }} 个品类，点击卡片或上方机型 chip 查看明细。</p>
+          <p style="color: #909399; margin: 12px 0 8px">共 {{ deviceOverview.length + 1 }} 个品类，点击卡片或上方机型 chip 查看明细。</p>
           <el-row :gutter="12">
+            <el-col :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
+              <DebugResources :api="api" :admin="me?.role === 'admin'" />
+            </el-col>
             <el-col v-for="g in deviceOverview" :key="g.type" :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
               <el-card shadow="hover" class="cat-card" @click="openDeviceType(g.type)">
                 <div style="display: flex; align-items: center; justify-content: space-between">
@@ -7787,9 +7789,7 @@ const legendRole = [
               </el-card>
             </el-col>
           </el-row>
-          <el-empty v-if="!deviceOverview.length" description="还没有设备，先登记一台吧">
-            <el-button type="primary" @click="openDeviceAdd('')">＋ 添加设备</el-button>
-          </el-empty>
+
         </div>
 
         <!-- 品类详情 -->
