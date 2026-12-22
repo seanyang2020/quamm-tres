@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.36 — 节点资源自检状态
+
+- 回传 PowerCom 与串口自检状态，配套 DeskSerialHub 1.2.56 的本地探测修复。
+
 ## 1.2.35 — 私有临时调试设备与三路 PowerCom
 
 - DeskSerialHub 1.2.55 支持节点预占、一次性认领、指定账号和自动回收。Web 与 MCP 共用调试租约。
