@@ -103,3 +103,19 @@ def test_ordinary_login_and_mobile_restrictions(db, pair):
         session.get(Credential, session.get(LoginAssist,key).credential_id).revoked_at = utcnow()
         session.commit()
     assert pc.post(BASE+"exchange",json=proof).status_code == 403
+
+
+def test_wechat_login_continues_fresh_scan(db, pair):
+    pc, _ = pair
+    mobile = TestClient(app, headers={"User-Agent": "Android 14 MicroMessenger/8.0", "X-TRES-Assist": "1"})
+    data = pc.post(BASE + "create").json()
+    scan = {"value": data["scan"]}
+    assert mobile.post(BASE + "scan", json=scan).status_code == 401
+    assert mobile.post("/api/auth/login", json={"token": db.token("user02@corp.com")}).is_success
+    request = mobile.post(BASE + "scan", json=scan).json()
+    assert request["check"] == data["check"]
+    proof = {"secret": data["secret"]}
+    assert pc.post(BASE + "exchange", json=proof).status_code == 409
+    assert mobile.post(BASE + "confirm", json={"id": request["id"], "approve": True}).is_success
+    assert pc.post(BASE + "exchange", json=proof).is_success
+    assert pc.get("/api/auth/me").json()["email"] == "user02@corp.com"

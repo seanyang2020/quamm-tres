@@ -1,6 +1,6 @@
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { assist, scanPrefix } from './loginAssist.js'
+import { assist, scanLink } from './loginAssist.js'
 
 const emit = defineEmits(['login'])
 const qr = ref(''), code = ref(''), check = ref(''), state = ref(''), error = ref('')
@@ -28,7 +28,7 @@ async function start() {
     secret = data.secret
     deadline = Date.now() + data.ttl * 1000
     remaining.value = data.ttl
-    const url = await QRCode.toDataURL(scanPrefix + data.scan, { width: 240, margin: 3, color: {dark:'#102846'} })
+    const url = await QRCode.toDataURL(scanLink(data.scan), { width: 440, margin: 4, color: {dark:'#102846'} })
     if (generation !== current) return
     qr.value = url
     code.value = data.code.slice(0,3) + ' ' + data.code.slice(3)
@@ -77,7 +77,7 @@ onUnmounted(reset)
 
 <template>
   <div class="computer-login">
-    <p>用已登录的手机打开 TRES，点右上角「扫一扫」</p>
+    <p>使用微信、手机相机或 TRES「扫一扫」</p>
     <div class="qr">
       <img v-if="qr && state==='waiting'" :src="qr" alt="TRES 登录二维码">
       <template v-else-if="state==='scanned' || state==='approved'">
@@ -90,7 +90,7 @@ onUnmounted(reset)
       <span v-if="qr"> · {{ Math.floor(remaining/60) }}:{{ String(remaining%60).padStart(2,'0') }}</span>
     </div>
     <div v-if="state==='waiting'" class="backup">
-      <span>无法扫码？在手机上输入数字码</span>
+      <span>无法扫码？在手机 TRES「扫一扫 → 数字码」输入</span>
       <b>{{ code }}</b>
     </div>
     <p v-else-if="state==='scanned'">请勿将校验数字告诉其他人</p>

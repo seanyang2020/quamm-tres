@@ -117,6 +117,8 @@ const booting = ref(true)
 const me = ref(null)                 // {email, name, role} | null
 const needsSetup = ref(false)
 const phone = phoneBrowser(navigator.userAgent)
+const assistLink = ref(phone && new URLSearchParams(location.search).get('assist') === '1')
+const inWechat = /MicroMessenger/i.test(navigator.userAgent)
 const phoneMenu = ref(false)
 const rememberPhone = ref(false)
 const qrLogin = ref(false)
@@ -7104,7 +7106,7 @@ async function doLogin() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, remember: phone && rememberPhone.value }),
     })
-    await offerBrowserSave(me.value.email, token)
+    if (!assistLink.value) await offerBrowserSave(me.value.email, token)
     loginToken.value = ''
     // 登录后按当前路由/原停留页面进入工作区（深链书签、会话过期后重登都能回到原页面）
     enterWorkspaceAfterAuth()
@@ -7698,15 +7700,21 @@ const legendRole = [
           </svg>{{ qrLogin ? 'Token 登录' : '扫码登录' }}
         </button>
       </header>
-      <h2>{{ qrLogin ? '手机扫码登录' : '登录控制台' }}</h2>
+      <h2 v-if="assistLink">登录后授权电脑</h2>
+      <h2 v-else>{{ qrLogin ? '手机扫码登录' : '登录控制台' }}</h2>
       <ComputerLogin v-if="qrLogin && !phone" @login="finishAssist" />
       <form v-else autocomplete="on" @submit.prevent="doLogin">
-        <p>{{ phone ? '输入邮件中的 Token，登录后可为电脑扫码授权。' : '使用与 MCP 相同的接入凭据，或用手机扫码。' }}</p>
+        <p v-if="assistLink">输入邮件中的 Token，登录后直接核对电脑信息。确认前电脑不会登录。</p>
+        <p v-else>{{ phone ? '输入邮件中的 Token，登录后可为电脑扫码授权。' : '使用与 MCP 相同的接入凭据，或用手机扫码。' }}</p>
         <label for="login-token">接入凭据</label>
         <el-input id="login-token" v-model="loginToken" type="password" show-password name="token"
           size="large" autocomplete="current-password" placeholder="rr_..." />
         <el-checkbox v-if="phone" v-model="rememberPhone">在此手机上保持登录 30 天</el-checkbox>
-        <el-button type="primary" size="large" native-type="submit" :disabled="!loginToken.trim()">登录</el-button>
+        <el-button type="primary" size="large" native-type="submit" :disabled="!loginToken.trim()">{{ assistLink ? '登录并继续' : '登录' }}</el-button>
+        <div v-if="assistLink && inWechat" class="wechat-hint">
+          <strong>已在手机浏览器登录？</strong><br>
+          点微信右上角「···」，选择「在浏览器打开」，可继续使用该浏览器的登录状态。
+        </div>
       </form>
       <p v-if="loginError" class="err" role="alert">{{ loginError }}</p>
     </section>
@@ -7718,7 +7726,7 @@ const legendRole = [
       <div class="phone-top">
         <button aria-label="导航菜单" :aria-expanded="phoneMenu" @click="phoneMenu = !phoneMenu">{{ phoneMenu ? '×' : '☰' }}</button>
         <b>Quamm TRES</b>
-        <PhoneAssist :email="me.email" />
+        <PhoneAssist :email="me.email" :from-link="assistLink" @link-read="assistLink = false" />
       </div>
       <button v-if="phoneMenu" class="phone-mask" aria-label="收起导航" @click="phoneMenu = false"></button>
     </template>
@@ -12073,6 +12081,7 @@ const legendRole = [
 .login-panel form p{font-size:14px;line-height:1.6;color:#536981;margin:0 0 22px}
 .login-panel form label[for]{display:block;font-size:14px;font-weight:600;margin:0 0 8px}
 .login-panel form .el-button{margin-top:18px;width:100%;background:#1964cc;border:none;border-radius:9px}
+.wechat-hint{margin-top:18px;border-radius:10px;padding:12px 14px;font-size:14px;line-height:1.7;background:#edf5ff;color:#365a84}
 .login-panel .el-checkbox{margin-top:12px}
 .login-panel form .el-button.is-disabled{background:#789ecf}
 .phone-top{position:fixed;top:0;left:0;right:0;height:58px;display:flex;align-items:center;gap:9px;padding-left:12px;background:white;border-bottom:1px solid #e6edf4;z-index:1001;color:#153351;font:16px system-ui,sans-serif}

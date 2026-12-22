@@ -85,7 +85,8 @@ def _b64d(text: str) -> bytes:
 def is_phone(request: Request) -> bool:
     # 仅用于选择界面和会话策略，UA 不作为身份凭据。
     ua = request.headers.get("user-agent", "")
-    return bool(re.search(r"iPhone|iPod|Android.*Mobile", ua, re.I) and "Windows" not in ua)
+    return bool(re.search(r"iPhone|iPod|Android.*(?:Mobile|MicroMessenger)", ua, re.I)
+                and "windows" not in ua.lower())
 
 
 def make_session(credential_id: int, *, hours=None, assist_id=None, phone_login=None) -> str:

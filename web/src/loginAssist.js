@@ -1,10 +1,34 @@
 import { appUrl } from './appBase.js'
 
 export function phoneBrowser(ua) {
-  return !/Windows/i.test(ua) && /iPhone|iPod|Android.*Mobile/i.test(ua)
+  return !/Windows/i.test(ua) && /iPhone|iPod|Android.*(?:Mobile|MicroMessenger)/i.test(ua)
 }
 
-export const scanPrefix = 'TRES-LOGIN:'
+const legacyPrefix = 'TRES-LOGIN:'
+const validScan = /^[a-zA-Z0-9_-]{43}$/
+
+// 只传扫码随机值，片段不会随页面请求发送给反向代理。
+export function scanLink(scan, page = location.href) {
+  const url = new URL(page)
+  url.pathname = appUrl('', url.pathname)
+  url.search = '?assist=1'
+  url.hash = 'scan=' + scan
+  return url.href
+}
+
+// 内置扫一扫只向当前 TRES 提交识别出的随机值，不跟随二维码中的网址。
+export function scanValue(text) {
+  let value
+  if (text.startsWith(legacyPrefix)) {
+    value = text.slice(legacyPrefix.length)
+  } else {
+    let url
+    try { url = new URL(text) } catch { return null }
+    if (!['http:', 'https:'].includes(url.protocol) || url.searchParams.get('assist') !== '1') return null
+    value = new URLSearchParams(url.hash.slice(1)).get('scan')
+  }
+  return value && validScan.test(value) ? value : null
+}
 
 export async function assist(path, data) {
   const res = await fetch(appUrl('api/auth/assist/' + path, location.pathname), {

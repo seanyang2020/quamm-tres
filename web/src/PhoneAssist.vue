@@ -1,8 +1,24 @@
 <script setup>
-import { ref, nextTick, onUnmounted } from 'vue'
-import { assist, scanPrefix } from './loginAssist.js'
+import { ref, nextTick, onMounted, onUnmounted } from 'vue'
+import { assist, scanValue } from './loginAssist.js'
 
-defineProps({ email: String })
+const emit = defineEmits(['link-read'])
+const props = defineProps({ email: String, fromLink: Boolean })
+onMounted(() => {
+  if (!props.fromLink) return
+  const value = scanValue(location.href)
+  // 先完成手机登录，再清理临时链接，允许登录前刷新或从微信转到系统浏览器。
+  history.replaceState(history.state, '', location.pathname)
+  emit('link-read')
+  modal.value.showModal()
+  if (value) {
+    change('loading')
+    lookup(value)
+  } else {
+    change('number')
+    error.value = '链接不完整，请输入电脑上的六位数字码。'
+  }
+})
 const modal = ref(), video = ref(), album = ref(), mode = ref(''), error = ref('')
 const pending = ref(null), hours = ref(1), code = ref(''), busy = ref(false)
 const sessions = ref([]), left = ref(0)
@@ -56,7 +72,7 @@ async function lookup(value) {
   } catch (e) {
     if (current !== epoch) return
     change('number')
-    error.value = e.message
+    error.value = e.status === 404 ? '登录码已过期或已使用。请刷新电脑登录码，在这里输入新的六位数字。' : e.message
   }
 }
 const canvas = document.createElement('canvas')
@@ -69,8 +85,8 @@ function decode(jsQR, source, w, h) {
   const image = ctx.getImageData(0,0,canvas.width,canvas.height)
   const result = jsQR(image.data, image.width, image.height)
   if (!result) return false
-  const value = result.data.slice(scanPrefix.length)
-  if (!result.data.startsWith(scanPrefix) || !/^[a-zA-Z0-9_-]{43}$/.test(value))
+  const value = scanValue(result.data)
+  if (!value)
     throw Error('请扫描电脑上 TRES 登录页的二维码。')
   lookup(value)
   return true
@@ -166,7 +182,8 @@ function open() {
     <header><b>{{ mode==='sessions'?'已授权电脑':mode==='confirm'?'确认电脑登录':'电脑登录协助' }}</b>
       <button aria-label="关闭" @click="modal.close()">×</button>
     </header>
-    <template v-if="['camera','number'].includes(mode)">
+    <p v-if="mode==='loading'" role="status">正在读取电脑登录请求…</p>
+    <template v-else-if="['camera','number'].includes(mode)">
       <nav>
         <button :class="{on:mode==='camera'}" @click="camera">扫码</button>
         <button :class="{on:mode==='number'}" @click="change('number')">数字码</button>
