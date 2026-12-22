@@ -178,6 +178,10 @@ def test_desk_only_lease_capabilities_and_control(db, monkeypatch):
     assert plan["dedicated_power_cycle"] is False
     assert "boot-uboot" in plan["preserve"]
     assert [x["op"] for x in calls] == ["status"]
+    ep = reg["caps"]["serial_control"]["ports"]["COM7"]["endpoint"]
+    assert db.call("user02@corp.com", server.res_serial_stream, endpoint=ep)["error"] == "SERIAL_TARGET"
+    assert db.call(user, server.res_serial_stream, endpoint=ep)["ok"]
+    assert calls[-1]["op"] == "stream" and calls[-1]["port_sn"] == "bridge7"
     assert db.call(user, server.res_serial_set_params, params={"baud": 921600}, **args)["ok"]
     assert calls[-1]["port_sn"] == "bridge7" and calls[-1]["params"]["baud"] == 921600
     assert db.call(user, server.res_serial_modem_recv, protocol="ymodem", **args)["ok"]
@@ -418,6 +422,7 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     assert grant["state"] == "GRANTED", grant
     lid = grant["lease"]["lease_id"]
     assert guard.owner("tcp-com:COM7") == lid
+    assert db.call(user, server.res_serial_stream, endpoint=row["endpoint"])["ok"]
     assert db.call(user, server.res_debug_claim, **params)["error"] == "FORBIDDEN"
     assert db.call(user, server.res_serial_open, lease_id=lid, slot=row["slot"])["ok"]
     assert db.call(user, server.res_debug_read, lease_id=lid, slot=row["slot"])["ok"]
