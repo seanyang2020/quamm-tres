@@ -3,7 +3,7 @@ import { ref, nextTick, onMounted, onUnmounted } from 'vue'
 import { assist, scanValue } from './loginAssist.js'
 
 const emit = defineEmits(['link-read'])
-const props = defineProps({ email: String, fromLink: Boolean })
+const props = defineProps({ email: String, role: String, fromLink: Boolean })
 onMounted(() => {
   if (!props.fromLink) return
   const value = scanValue(location.href)
@@ -206,7 +206,7 @@ function open() {
       <div class="match">请核对电脑上的数字<strong>{{ pending.check }}</strong>剩余 {{ left }} 秒</div>
       <dl><dt>登录账号</dt><dd>{{ email }}</dd><dt>登录设备</dt><dd>{{ pending.client }}</dd><dt>网络地址</dt><dd>{{ pending.address }}</dd></dl>
       <nav><button v-for="h in [1,8]" :key="h" :class="{on:hours===h}" @click="hours=h">{{ h }} 小时</button></nav>
-      <p>仅授权你面前的电脑。临时会话仅有普通用户权限，不能管理凭据或授权其他设备。</p>
+      <p>仅授权你面前的电脑。电脑将获得你的{{ role === 'admin' ? '管理员' : '普通用户' }}权限，但不能查看或生成长期 Token，也不能授权其他设备。</p>
       <button class="primary" :disabled="busy || !left" @click="decide(true)">确认登录</button>
       <button :disabled="busy" @click="decide(false)">拒绝登录</button>
     </template>

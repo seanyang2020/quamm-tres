@@ -150,7 +150,7 @@ def session_identity(session: Session, data: dict | None) -> WebIdentity | None:
     principal = session.get(Principal, cred.principal_id)
     if not principal or principal.status != "active":
         return None
-    admin = not assist_id and (cred.role == _ROLE_ADMIN or principal.is_admin)
+    admin = cred.role == _ROLE_ADMIN or principal.is_admin
     return WebIdentity(email=principal.email, name=principal.name or contact_name(session, principal.email),
                        role=_ROLE_ADMIN if admin else _ROLE_USER, principal_id=principal.id,
                        credential_id=cred.id, assist_id=assist_id, phone_login=data.get("phone"))
@@ -164,9 +164,14 @@ def optional_identity(
     identity = session_identity(session, data)
     if data and data.get("assist") and not identity and request.url.path != "/api/auth/logout":
         raise HTTPException(401, "临时登录已失效")
-    if identity and identity.assist_id and request.url.path.startswith("/api/credentials"):
-        raise HTTPException(403, "临时登录不支持凭据管理")
     return identity
+
+
+def forbid_temporary(request: Request) -> None:
+    """独立于角色限制长期凭据，也兼容不使用 Web 登录的节点申请接口。"""
+    data = read_session(request.cookies.get(SESSION_COOKIE))
+    if data and data.get("assist"):
+        raise HTTPException(403, "临时登录不能管理长期 Token，请使用 Token 登录")
 
 
 def require_login(identity: WebIdentity | None = Depends(optional_identity)) -> WebIdentity:

@@ -207,7 +207,7 @@ def nodes(session: Session = Depends(get_session),
 @router.get("/nodes/{node_id}")
 def node_detail(node_id: str, session: Session = Depends(get_session),
                 _id=Depends(web_auth.require_login)):
-    return _domain_http(wirelog.get_node, session, node_id)
+    return _domain_http(wirelog.get_node, session, node_id, include_token=not _id.assist_id)
 
 
 @router.get("/device/{device_id}/bindings")
@@ -233,7 +233,7 @@ def post_bind(node_id: str, payload: dict = Body(default={}),
                         identity.email)
 
 
-@router.post("/enroll")
+@router.post("/enroll", dependencies=[Depends(web_auth.forbid_temporary)])
 def post_enroll(payload: dict = Body(default={}),
                 session: Session = Depends(get_session),
                 identity=Depends(web_auth.require_admin)):
@@ -954,7 +954,7 @@ def put_shell_newline(
 
 # ------------------------------------ v0.32 TCP COM 资源接入（PC 宿主 / 独立串口设备）
 
-@router.post("/nodes/provision")
+@router.post("/nodes/provision", dependencies=[Depends(web_auth.forbid_temporary)])
 def post_provision_host(payload: dict = Body(default={}),
                         session: Session = Depends(get_session),
                         identity=Depends(web_auth.require_admin)):

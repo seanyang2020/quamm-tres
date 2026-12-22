@@ -773,7 +773,7 @@ def _plain_node_token(node: WireLogNode) -> str | None:
         return None
 
 
-def get_node(session, node_id):
+def get_node(session, node_id, *, include_token=True):
     from app.domain import comres_apply
     node = session.get(WireLogNode, node_id)
     if node is None:
@@ -781,9 +781,9 @@ def get_node(session, node_id):
     apply_rows = comres_apply.auth_rows_by_node(session)
     bindings = (session.query(WireLogPortBinding)
                 .filter_by(node_id=node_id).all())
-    plain = _plain_node_token(node)
+    plain = _plain_node_token(node) if include_token else None
     # 兼容：apply 签发但节点尚未回填 cipher 时从申请表取
-    if plain is None:
+    if include_token and plain is None:
         from app.models import WireLogClientApply
         row = (
             session.query(WireLogClientApply)

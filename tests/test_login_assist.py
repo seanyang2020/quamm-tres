@@ -55,14 +55,15 @@ def test_login_and_revoke(db, pair, method, hours):
     assert login.is_success and f"Max-Age={hours*3600}" in login.headers["set-cookie"]
     assert pc.post(BASE+"exchange", json=proof).status_code == 409
     ident = pc.get("/api/auth/me").json()
-    assert ident["temporary"] and ident["role"] == "user"
+    assert ident["temporary"] and ident["role"] == "admin"
+    assert pc.get("/api/contacts").is_success
     assert pc.get("/api/credentials").status_code == 403
     assert pc.get(BASE+"sessions", headers={"User-Agent": PHONE}).status_code == 403
     assert mobile.get(BASE+"sessions").json()[0]["id"] == key
     cookie = SimpleCookie(login.headers["set-cookie"])[web_auth.SESSION_COOKIE].value
     ws = SimpleNamespace(cookies={web_auth.SESSION_COOKIE: cookie})
     with db.session() as session:
-        assert _ws_identity(session, ws)["role"] == "user"
+        assert _ws_identity(session, ws)["role"] == "admin"
     assert mobile.post(BASE+"sessions/"+key+"/revoke").is_success
     assert pc.get("/api/auth/me").status_code == 401
     with db.session() as session:
@@ -119,3 +120,67 @@ def test_wechat_login_continues_fresh_scan(db, pair):
     assert mobile.post(BASE + "confirm", json={"id": request["id"], "approve": True}).is_success
     assert pc.post(BASE + "exchange", json=proof).is_success
     assert pc.get("/api/auth/me").json()["email"] == "user02@corp.com"
+
+
+@pytest.mark.parametrize("method", ["code", "scan"])
+def test_user_role_and_grant_expiry(db, pair, method):
+    pc, mobile = pair
+    assert mobile.post("/api/auth/login", json={"token": db.token("user02@corp.com")}).is_success
+    proof, key = request_login(pair, method)
+    assert mobile.post(BASE+"confirm", json={"id": key, "approve": True}).is_success
+    assert pc.post(BASE+"exchange", json=proof).is_success
+    assert pc.get("/api/auth/me").json()["role"] == "user"
+    assert pc.get("/api/contacts").status_code == 403
+    with db.session() as session:
+        grant = session.get(LoginAssist, key)
+        grant.expires_at = utcnow() - timedelta(seconds=1)
+        session.commit()
+    assert pc.get("/api/auth/me").status_code == 401
+
+
+def test_temporary_admin_cannot_issue_or_copy_tokens_or_delegate(db, pair):
+    from app.models import WireLogNode
+
+    pc, mobile = pair
+    proof, key = request_login(pair)
+    approval = {"id": key, "approve": True}
+    assert mobile.post(BASE+"confirm", json=approval).is_success
+    assert pc.post(BASE+"exchange", json=proof).is_success
+    pc.headers["User-Agent"] = PHONE
+    assert pc.post(BASE+"scan", json={"value": "123456"}).status_code == 403
+    assert pc.post(BASE+"confirm", json=approval).status_code == 403
+    assert pc.post(BASE+"sessions/"+key+"/revoke").status_code == 403
+    for path in ("credentials/batch-generate", "credentials/send", "credentials/batch-send",
+                 "credentials/renew", "wirelog/nodes/provision", "wirelog/enroll",
+                 "comres/applications/1/approve", "comres/apply", "auth/setup"):
+        assert pc.post("/api/"+path, json={}).status_code == 403, path
+    assert pc.get("/api/comres/apply/example").status_code == 403
+    assert pc.put("/api/comres/apply-settings", json={"auto_approve": True}).status_code == 403
+    assert mobile.get("/api/credentials").is_success
+    node = mobile.post("/api/wirelog/nodes/provision", json={}).json()
+    with db.session() as session:
+        session.get(WireLogNode, node["node_id"]).ip = "127.0.0.1"
+        session.commit()
+    detail = "/api/wirelog/nodes/" + node["node_id"]
+    console = "/api/comres/console-url?node_id=" + node["node_id"]
+    assert mobile.get(detail).json()["node_token"] == node["node_token"]
+    assert mobile.get(console).json()["has_token"]
+    assert pc.get(detail).json()["node_token"] is None
+    link = pc.get(console).json()
+    assert not link["has_token"] and "#" not in link["url"]
+
+
+def test_temporary_session_tracks_role_changes(db, pair):
+    pc, mobile = pair
+    assert mobile.post("/api/auth/login", json={"token": db.token("user02@corp.com")}).is_success
+    proof, key = request_login(pair)
+    assert mobile.post(BASE+"confirm", json={"id": key, "approve": True}).is_success
+    assert pc.post(BASE+"exchange", json=proof).is_success
+    for role in ("admin", "user"):
+        with db.session() as session:
+            credential_id = session.get(LoginAssist, key).credential_id
+            session.get(Credential, credential_id).role = role
+            session.commit()
+        assert pc.get("/api/auth/me").json()["role"] == role
+        assert pc.get("/api/contacts").status_code == (200 if role == "admin" else 403)
+        assert pc.get("/api/credentials").status_code == 403

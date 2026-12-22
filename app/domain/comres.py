@@ -3635,7 +3635,7 @@ def list_resources(session: Session) -> dict:
     }
 
 
-def console_url(session: Session, node_id: str, slot: int | None = None) -> dict:
+def console_url(session: Session, node_id: str, slot: int | None = None, *, include_token: bool = True) -> dict:
     """节点控制台地址（含 token 片段）。
 
     浏览器点开即可用，无需在页面上手工填 token：
@@ -3659,6 +3659,8 @@ def console_url(session: Session, node_id: str, slot: int | None = None) -> dict
             raise DomainError("NODE_NO_IP", f"节点 {node_id} 还没有上报 IP")
         http_port = int(cfg.get("http_port") or 8787)
         url = f"http://{host}:{http_port}{path}"
+    if not include_token:
+        return {"node_id": node_id, "url": url.partition("#")[0], "has_token": False, "slot": slot}
     token = (node.caps_json or {}).get("local_token")  # 节点上报的 serialhub 本地 token
     if not token and getattr(node, "token_cipher", None):
         try:

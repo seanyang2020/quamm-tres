@@ -166,7 +166,7 @@ def get_console_url(node_id: str, slot: int | None = None,
                     session: Session = Depends(get_session),
                     _id=Depends(web_auth.require_login)):
     """控制台地址：带 token 片段，点开即用（不再手工填 token）。"""
-    return _domain_http(comres.console_url, session, node_id, slot)
+    return _domain_http(comres.console_url, session, node_id, slot, include_token=not _id.assist_id)
 
 
 @router.get("/bundles")
@@ -255,7 +255,7 @@ def post_reachability(payload: dict = Body(default={}),
 
 # ---------------- 客户端自助申请（无需登录，限流） ----------------
 
-@router.post("/apply")
+@router.post("/apply", dependencies=[Depends(web_auth.forbid_temporary)])
 async def post_apply(request: Request,
                      payload: dict = Depends(endpoint_payload),
                      session: Session = Depends(get_session),
@@ -279,7 +279,7 @@ async def post_apply(request: Request,
     return result
 
 
-@router.get("/apply/{client_id}")
+@router.get("/apply/{client_id}", dependencies=[Depends(web_auth.forbid_temporary)])
 def get_apply(client_id: str,
               request: Request,
               session: Session = Depends(get_session)):
@@ -304,7 +304,7 @@ def get_applications(status: str | None = Query(default=None),
     )
 
 
-@router.post("/applications/{request_id}/approve")
+@router.post("/applications/{request_id}/approve", dependencies=[Depends(web_auth.forbid_temporary)])
 def post_approve(request_id: int,
                  payload: dict = Body(default={}),
                  session: Session = Depends(get_session),
@@ -344,7 +344,7 @@ def get_apply_settings(session: Session = Depends(get_session),
     return {"auto_approve": comres_apply.get_auto_approve(session)}
 
 
-@router.put("/apply-settings")
+@router.put("/apply-settings", dependencies=[Depends(web_auth.forbid_temporary)])
 def put_apply_settings(payload: dict = Body(...),
                        session: Session = Depends(get_session),
                        _id=Depends(web_auth.require_login)):

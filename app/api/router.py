@@ -131,7 +131,7 @@ def auth_setup_status(session: Session = Depends(get_session)):
     return {"needs_setup": _admin_token_count(session) == 0}
 
 
-@router.post("/auth/setup")
+@router.post("/auth/setup", dependencies=[Depends(web_auth.forbid_temporary)])
 def auth_setup(payload: dict = Body(...), session: Session = Depends(get_session)):
     """首次引导：库里没有任何 role=admin 的 token 时，凭邮箱生成第一个 admin token。"""
     if _admin_token_count(session) > 0:
@@ -1360,7 +1360,7 @@ def force_release(
         raise HTTPException(status_code=400, detail=e.message)
 
 
-@router.get("/credentials")
+@router.get("/credentials", dependencies=[Depends(web_auth.forbid_temporary)])
 def list_credentials(
     identity: web_auth.WebIdentity | None = Depends(web_auth.optional_identity),
     session: Session = Depends(get_session),
@@ -1398,7 +1398,7 @@ def list_credentials(
     ]
 
 
-@router.post("/credentials/{credential_id}/role")
+@router.post("/credentials/{credential_id}/role", dependencies=[Depends(web_auth.forbid_temporary)])
 def set_credential_role(
     credential_id: int,
     body: dict = Body(...),
@@ -1444,7 +1444,7 @@ def set_credential_role(
         )
 
 
-@router.post("/credentials/{credential_id}/revoke")
+@router.post("/credentials/{credential_id}/revoke", dependencies=[Depends(web_auth.forbid_temporary)])
 def revoke_credential(
     credential_id: int,
     body: dict | None = None,
@@ -1455,7 +1455,7 @@ def revoke_credential(
     return credentials.revoke_credential(session, credential_id, actor=identity.email, reason=reason)
 
 
-@router.post("/credentials/{credential_id}/restore")
+@router.post("/credentials/{credential_id}/restore", dependencies=[Depends(web_auth.forbid_temporary)])
 def restore_credential(
     credential_id: int,
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
@@ -1464,7 +1464,7 @@ def restore_credential(
     return credentials.restore_credential(session, credential_id, actor=identity.email)
 
 
-@router.delete("/credentials/{credential_id}")
+@router.delete("/credentials/{credential_id}", dependencies=[Depends(web_auth.forbid_temporary)])
 def delete_credential(
     credential_id: int,
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
@@ -1479,7 +1479,7 @@ def delete_credential(
         raise HTTPException(status_code=409, detail=e.message)
 
 
-@router.post("/credentials/renew")
+@router.post("/credentials/renew", dependencies=[Depends(web_auth.forbid_temporary)])
 def renew_credential(
     credential_id: int | None = None,
     days: int = 90,
@@ -2620,7 +2620,7 @@ def _valid_days(payload: dict, session: Session) -> int:
     return max(1, min(days, 3650))
 
 
-@router.post("/credentials/batch-generate")
+@router.post("/credentials/batch-generate", dependencies=[Depends(web_auth.forbid_temporary)])
 def batch_generate_credentials(
     payload: dict = Body(...),
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
@@ -2684,7 +2684,7 @@ def batch_generate_credentials(
     return response
 
 
-@router.post("/credentials/batch-send")
+@router.post("/credentials/batch-send", dependencies=[Depends(web_auth.forbid_temporary)])
 def batch_send_credentials(
     payload: dict = Body(...),
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
@@ -2733,7 +2733,7 @@ def batch_send_credentials(
 
 
 # 兼容：原来「一按即生成 + 直接发信」的用法保留，Web 不再调用。
-@router.post("/credentials/send")
+@router.post("/credentials/send", dependencies=[Depends(web_auth.forbid_temporary)])
 def send_credentials(
     payload: dict = Body(...),
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),

@@ -30,8 +30,8 @@ import {
 const pages = [
   { key: 'devices', label: '设备中心' },
   { key: 'scheduling', label: '资源调度' },
-  { key: 'onboarding', label: '接入申请', admin: true },
-  { key: 'credentials', label: '凭据' },
+  { key: 'onboarding', label: '接入申请', admin: true, tokenOnly: true },
+  { key: 'credentials', label: '凭据', tokenOnly: true },
   { key: 'ctrlres', label: 'CtrlRes' },
   { key: 'settings', label: '设置' },
 ]
@@ -7126,6 +7126,9 @@ async function doLogout() {
   qrLogin.value = false
   active.value = 'devices'
   setupResult.value = null
+  closePreview()
+  closeWlDetail()
+  credentials.value = []
 }
 
 async function doSetup() {
@@ -7726,7 +7729,7 @@ const legendRole = [
       <div class="phone-top">
         <button aria-label="导航菜单" :aria-expanded="phoneMenu" @click="phoneMenu = !phoneMenu">{{ phoneMenu ? '×' : '☰' }}</button>
         <b>Quamm TRES</b>
-        <PhoneAssist :email="me.email" :from-link="assistLink" @link-read="assistLink = false" />
+        <PhoneAssist :email="me.email" :role="me.role" :from-link="assistLink" @link-read="assistLink = false" />
       </div>
       <button v-if="phoneMenu" class="phone-mask" aria-label="收起导航" @click="phoneMenu = false"></button>
     </template>
@@ -7740,7 +7743,7 @@ const legendRole = [
         >{{ versionLabel.text }}</span>
       </div>
       <el-menu :default-active="active === 'device' ? 'devices' : active" @select="switchPage" style="flex: 1; min-width: 0">
-        <el-menu-item v-for="p in pages.filter(x => (!x.admin || me.role === 'admin') && (!me.temporary || x.key !== 'credentials'))" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
+        <el-menu-item v-for="p in pages.filter(x => (!x.admin || me.role === 'admin') && (!me.temporary || !x.tokenOnly))" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
       </el-menu>
       <a class="feedback-entry" :href="feedbackUrl" target="_blank" rel="noopener">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
@@ -9097,7 +9100,7 @@ const legendRole = [
       </div>
 
       <!-- 接入申请（发接入凭据，管理员） -->
-      <div v-else-if="active === 'onboarding'">
+      <div v-else-if="active === 'onboarding' && !me.temporary">
         <h2>接入申请</h2>
         <p style="color:#909399">为新接入方发放 rr_ 凭据：先预览，再决定是否发邮件；邮件正文含 MCP 配置与接入说明。</p>
         <el-form label-width="100px" style="max-width: 640px">
@@ -9148,7 +9151,7 @@ const legendRole = [
       </div>
 
       <!-- 凭据台账 -->
-      <div v-else-if="active === 'credentials'">
+      <div v-else-if="active === 'credentials' && !me.temporary">
         <h2>凭据</h2>
         <el-tabs v-model="credentialTab">
           <el-tab-pane label="有效凭据" name="active">
@@ -9425,7 +9428,7 @@ const legendRole = [
             </el-descriptions-item>
             <el-descriptions-item label="IP">{{ wlDetail.ip }}</el-descriptions-item>
             <el-descriptions-item label="客户端版本">{{ wlClientVersion(wlDetail) }}</el-descriptions-item>
-            <el-descriptions-item label="node_token">
+            <el-descriptions-item v-if="!me.temporary" label="node_token">
               <span class="comres-muted">{{ wlDetail.node_token_masked || (wlDetail.token_prefix ? wlDetail.token_prefix + '…' : '—') }}</span>
               <el-button size="small" link type="primary" style="margin-left:8px"
                          :disabled="!wlDetail.node_token"
@@ -9445,7 +9448,7 @@ const legendRole = [
             <el-descriptions-item label="在线端口数">{{ wlOnlinePortCount(wlDetail.node_id) }}</el-descriptions-item>
           </el-descriptions>
           <el-alert type="info" :closable="false" show-icon style="margin:12px 0 0"
-                    title="节点凭据由客户端自助申请签发；详情可复制 node_token。宿主自行 register/heartbeat。" />
+                    v-if="!me.temporary" title="节点凭据由客户端自助申请签发；详情可复制 node_token。宿主自行 register/heartbeat。" />
         </el-card>
 
         <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
@@ -9968,7 +9971,7 @@ const legendRole = [
               <div style="font-weight:600;margin-bottom:4px">自动批准</div>
               <div class="comres-muted" style="font-size:12px">关闭后客户端申请进入待审，需人工批准</div>
             </div>
-            <el-switch :model-value="comresAutoApprove" @change="toggleComresAutoApprove" />
+            <el-switch :disabled="me.temporary" :model-value="comresAutoApprove" @change="toggleComresAutoApprove" />
           </div>
           <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap">
             <el-radio-group v-model="comresAuthFilter" size="small" @change="loadComresApplications">
@@ -10011,7 +10014,7 @@ const legendRole = [
                 <template v-if="row.status === 'pending'">
                   <el-button size="small" type="primary"
                              :loading="comresAuthBusyId === row.request_id"
-                             @click="comresApprove(row)">批准</el-button>
+                             v-if="!me.temporary" @click="comresApprove(row)">批准</el-button>
                   <el-button size="small" type="danger" plain
                              :loading="comresAuthBusyId === row.request_id"
                              @click="comresReject(row)">拒绝</el-button>
@@ -10717,7 +10720,7 @@ const legendRole = [
         <div style="font-weight:600;margin-bottom:4px">自动批准</div>
         <div class="comres-muted" style="font-size:12px">关闭后客户端申请进入待审，需人工批准（授权抽屉同步）</div>
       </div>
-      <el-switch :model-value="comresAutoApprove" @change="toggleComresAutoApprove" />
+      <el-switch :disabled="me.temporary" :model-value="comresAutoApprove" @change="toggleComresAutoApprove" />
     </div>
     <div class="comres-settings-row" style="margin-top:16px;border-top:1px solid #ebeef5;padding-top:16px">
       <div>
@@ -11777,7 +11780,7 @@ const legendRole = [
       </el-dialog>
 
       <!-- 全局弹窗：凭据预览（接入申请页与设置页都可能触发，故放在页面条件之外） -->
-      <el-dialog v-model="previewVisible" title="凭据预览（尚未发送）" width="920px" :close-on-click-modal="false" @closed="closePreview">
+      <el-dialog v-if="!me.temporary" v-model="previewVisible" title="凭据预览（尚未发送）" width="920px" :close-on-click-modal="false" @closed="closePreview">
         <template v-if="preview">
           <div style="margin-bottom: 12px">
             <el-button type="primary" plain @click="copyMcpConfig">拷贝 MCP 配置 JSON</el-button>
