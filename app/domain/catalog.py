@@ -156,7 +156,8 @@ def _persist_eng_config(device, result) -> None:
     eng_config = extra.get("eng_config") or {}
     if not build_info and not eng_config:
         return
-    payload = {}
+    from app.domain import serial_link
+    payload = serial_link._json_obj(device.eng_config) or {}
     if build_info:
         payload["build_info"] = build_info
     if eng_config:
@@ -531,6 +532,7 @@ def _public_device(
         "lease_origin": None if for_agent else lease_origin,
         "lease_is_mine": False if for_agent else lease_is_mine,
         # 只读派生：设备中心「串口」按钮灰显用；不落库
+        "serial_status_reason": link_status.serial_status_reason(session, d, serial_rows) if serial_rows else None,
         "serial_openable": openable,
         "serial_ports": len(serial_rows),
         # source / simulated：UI 与 AI 识别模拟设备；claimable 口径本 P0 不动
@@ -715,7 +717,7 @@ def device_info(
     if d is None:
         raise DomainError("NOT_FOUND", f"device {device_id} not found")
     lease_info = None if for_agent else _active_lease_for_device(session, device_id)
-    return _public_device(
+    info = _public_device(
         d,
         session,
         for_agent=for_agent,
@@ -723,6 +725,10 @@ def device_info(
         lease_info=lease_info,
         viewer_email=viewer_email,
     )
+    if not for_agent and viewer_email:
+        from app.domain import network_identity
+        info["network_identity"] = network_identity.detail(session, d)
+    return info
 
 
 # ---------- v0.28：已注册设备手动探测（单体 / 批量待检·离线） ----------
@@ -767,6 +773,9 @@ def _apply_probe_result(
     if probed_project:
         device.project_name = probed_project
     _persist_eng_config(device, result)
+    if device.source == "real":
+        from app.domain import serial_link
+        serial_link.record_adb_probe(device, device.last_probe_at if result.reachable_l3 else None)
     promoted = demoted = False
     if result.reachable_l3:
         device.health_level = HealthLevel.L3
@@ -903,7 +912,9 @@ def _device_probe_serial_registered(
             )
     else:
         d.last_probe_error = f"serial_probe:{level}"[:512]
-        if link_ok:
+        if serial_link.adb_verified_recently(d):
+            d.health_level = HealthLevel.L3
+        elif link_ok:
             # 链路 ok：不因 probe 失败打 offline
             if (d.health_level or "") == HealthLevel.L0:
                 d.health_level = HealthLevel.L3
@@ -1559,13 +1570,18 @@ def device_register(
     now = utcnow()
     # v0.54.37：人工登记命中忽略名单（tombstone）→ 自动清除并复活 ignored 设备。
     # 只拦自动建档，不拦任何人工登记；心跳自动路径不经过此处。
+    reviving_ignored = existing is not None and existing.status == DeviceStatus.IGNORED
     if existing is not None:
         _clear_tombstones_for_device(session, existing, actor_email)
     if existing is not None:
         # 认定为已有设备：更新 IP/版本/位置，不新建（10 §4 结果 A）
         device = existing
-        device.ip = probe.get("ip") or device.ip
-        device.adb_port = probe.get("adb_port") or device.adb_port
+        from app.domain import network_identity
+        if (not device.ip or network_identity.management_ip(probe.get("ip"))) and (
+                not device.mac or not probe.get("mac") or not device.ip
+                or mac_match_key(probe["mac"]) == mac_match_key(device.mac)):
+            device.ip = probe.get("ip") or device.ip
+            device.adb_port = probe.get("adb_port") or device.adb_port
         # MAC 单向升级：库内占位/空 + probe 可用才写（不降级）
         probe_mac = probe.get("mac")
         if (not device.mac or is_placeholder_mac(device.mac)) and is_usable_mac(probe_mac):
@@ -1649,8 +1665,22 @@ def device_register(
             session.flush()
             matched_as = "new"
 
-    # 入池门槛：L3 才 available，否则 pending（10 §5）
-    if device.health_level == HealthLevel.L3:
+    if form_source == ProbeSource.REAL and probe.get("ip") and not reviving_ignored:
+        from app.domain import serial_link
+        verified = probe.get("level") == HealthLevel.L3
+        serial_link.record_adb_probe(device, form.created_at if verified else None)
+        if serial_link.adb_verified_recently(device):
+            device.health_level = HealthLevel.L3
+
+    # 重注册不能将租用中、维护中或待下架设备重新放入可用池。
+    if reviving_ignored:
+        # 人工恢复忽略记录后需重新巡检方可入池。
+        device.status = DeviceStatus.PENDING
+    elif device.status in (DeviceStatus.MAINTENANCE, DeviceStatus.PENDING_REMOVAL) or device.locked:
+        pass
+    elif existing is not None and _has_active_lease(session, device.device_id):
+        device.status = DeviceStatus.OCCUPIED
+    elif device.health_level == HealthLevel.L3:
         device.status = DeviceStatus.AVAILABLE
         device.consecutive_failures = 0
         device.last_seen_at = now
@@ -2667,6 +2697,10 @@ def device_update(
                 raise DomainError("UNKNOWN_MODEL", f"机型 {mc} 不在机型字典中；请先在「设置 → 设备类型」新增或派生该机型")
             d.model_class = mc
         if take("mac") is not None:
+            from app.models import DeviceMacAlias
+            key = mac_match_key(take("mac"))
+            if key and session.get(DeviceMacAlias, key):
+                raise DomainError("IDENTITY_CONFLICT", "该地址是已确认的网卡别名，请从网络接口设置主网卡")
             d.mac = str(take("mac")).strip() or None
         if take("sn") is not None:
             d.sn = str(take("sn")).strip() or None
@@ -2682,6 +2716,9 @@ def device_update(
         conflicts = _adb_conflict_devices(session, new_ip, new_port, exclude_id=d.device_id)
         if conflicts:
             raise _conflict_error(session, {}, conflicts[0])
+        if (new_ip, new_port or 5555) != (d.ip, d.adb_port or 5555):
+            from app.domain import serial_link
+            serial_link.record_adb_probe(d, None)
         if take("ip") is not None:
             d.ip = new_ip or None
         if take("adb_port") is not None:

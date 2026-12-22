@@ -454,3 +454,209 @@ def test_conflicting_strong_keys_do_not_fill_or_create(session):
     assert session.query(WireLogPortBinding).one().bound_device_id is None
     assert not a.mac and not b.sn
     assert session.query(Device).count() == 2
+
+
+ETH = "00:0e:c6:7b:24:ba"
+WIFI = "fe:45:23:da:74:84"
+
+
+def _dual(host, cards=(ETH, WIFI), state="fresh"):
+    return {"node_id": host["node_id"], "local_ip": "10.9.0.1", "ports": [{
+        "com": "COM16", "usb_serial": "0403:6001:BRIDGE", "endpoint": "tcp://10.9.0.1:9260",
+        "identity_state": state,
+        "fingerprint": {"schema": "fp.v2", "identity": {"mac": cards[-1], "ip": "192.168.0.1"},
+                        "net": [{"iface": "eth0" if mac == ETH else "wlan0", "mac": mac,
+                                 "ip": "172.16.10.192" if mac == ETH else "192.168.0.1"}
+                                for mac in cards]}}]}
+
+
+@pytest.mark.register_reach
+def test_admin_merge_dual_nic_and_alias(session, client, admin_cookie, monkeypatch):
+    from app.models import DeviceMacAlias, DeviceSerialPort, PowerResBinding, Lease
+    from app.domain import network_identity
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    host = _prov(session)
+    node = host["node_id"]
+    keep = _seed_device(session, mac=ETH, ip="172.16.10.192")
+    drop = _seed_device(session, mac=WIFI, ip="192.168.0.1")
+    drop.display_name = "comres-" + WIFI
+    drop.register_channel = "comres_tcp"
+    session.commit()
+    comres.register(session, host["node_token"], _dual(host, (WIFI,)))
+    b = session.query(WireLogPortBinding).one()
+    assert b.bound_device_id == drop.device_id
+    comres.heartbeat(session, host["node_token"], _dual(host))
+    assert b.bound_device_id == drop.device_id
+    ep = "tcp://10.9.0.1:9266"
+    session.add(DeviceSerialPort(device_id=drop.device_id, slot=1, role="power", endpoint=ep, created_at=utcnow()))
+    session.add(PowerResBinding(node_id=node, device_id=drop.device_id, power_dev="bull1", slot=1,
+                                channel=3, endpoint=ep, created_at=utcnow(), updated_at=utcnow()))
+    session.commit()
+    url = "/api/devices/" + keep.device_id + "/network-identity"
+    body = {"action": "merge", "source": drop.device_id}
+    assert client.post(url, json=body).status_code in (401, 403)
+    assert network_identity.detail(session, keep)["candidates"][0]["device_id"] == drop.device_id
+    lease = Lease(lease_id="protect", device_id=keep.device_id, principal_id=session.query(Principal).first().id,
+                  ttl_minutes=10, state="GRANTED", created_at=utcnow())
+    session.add(lease)
+    session.commit()
+    from app.domain import endpoint_update
+    assert not endpoint_update.reserve(session, node)
+    session.rollback()
+    assert client.post(url, json=body, cookies=admin_cookie).status_code == 409
+    session.expire_all()
+    assert b.bound_device_id == drop.device_id and drop.mac == WIFI
+    lease.state = "RELEASED"
+    session.commit()
+    resp = client.post(url, json=body, cookies=admin_cookie)
+    assert resp.status_code == 200, resp.text
+    session.expire_all()
+    assert drop.status == "retired" and not drop.mac and not drop.ip
+    assert session.query(DeviceSerialPort).one().device_id == keep.device_id
+    assert session.query(PowerResBinding).one().device_id == keep.device_id
+    assert session.query(DeviceMacAlias).one().mac_key == WIFI.replace(":", "")
+    for cards in ((ETH, WIFI), (WIFI,), (ETH,)):
+        comres.heartbeat(session, host["node_token"], _dual(host, cards))
+        assert b.bound_device_id == keep.device_id and keep.ip == "172.16.10.192"
+        assert session.query(Device).count() == 2 and drop.status == "retired"
+    resp = client.post(url, json={"action": "primary", "mac": WIFI}, cookies=admin_cookie)
+    assert resp.status_code == 200, resp.text
+    session.expire_all()
+    assert keep.mac == WIFI and keep.ip == "172.16.10.192"
+    assert session.query(DeviceMacAlias).one().mac_key == ETH.replace(":", "")
+
+
+@pytest.mark.register_reach
+def test_in_use_binding_survives_unknown_and_hotplug(session, monkeypatch):
+    from app.models import Lease
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    h = _prov(session)
+    d = _seed_device(session, mac=ETH, ip="172.16.10.192")
+    comres.register(session, h["node_token"], _dual(h, (ETH,)))
+    session.add(Lease(lease_id="live", device_id=d.device_id, state="EXPIRING", ttl_minutes=5,
+                      principal_id=session.query(Principal).first().id, created_at=utcnow()))
+    session.commit()
+    for state in ("unknown", "fresh"):
+        comres.heartbeat(session, h["node_token"], _dual(h, (WIFI,), state))
+        session.expire_all()
+        assert session.query(WireLogPortBinding).one().bound_device_id == d.device_id
+        assert session.query(Device).count() == 1
+        assert (d.mac, d.ip) == (ETH, "172.16.10.192")
+
+
+@pytest.mark.register_reach
+def test_multi_nic_stable_alias_and_local_confirmation(session, monkeypatch):
+    from app.domain import network_identity
+    from app.models import DeviceMacAlias
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    h = _prov(session)
+    d = _seed_device(session, mac=ETH, ip="172.16.10.192")
+    stable = "a0:ac:78:a0:d7:50"
+    comres.register(session, h["node_token"], _dual(h, (ETH, stable)))
+    assert session.query(DeviceMacAlias).one().mac_key == stable.replace(":", "")
+    comres.heartbeat(session, h["node_token"], _dual(h, (stable,)))
+    b = session.query(WireLogPortBinding).one()
+    assert b.bound_device_id == d.device_id
+    comres.heartbeat(session, h["node_token"], _dual(h))
+    assert session.query(DeviceMacAlias).count() == 1
+    network_identity.confirm_alias(session, d.device_id, WIFI, "admin")
+    assert session.query(DeviceMacAlias).count() == 2
+    comres.heartbeat(session, h["node_token"], _dual(h, (WIFI,)))
+    assert (b.bound_device_id, d.mac, d.ip) == (d.device_id, ETH, "172.16.10.192")
+    assert session.query(Device).count() == 1
+
+
+@pytest.mark.register_reach
+def test_manual_multi_nic_preserved(session, monkeypatch):
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    h = _prov(session)
+    d = _seed_device(session, mac=ETH)
+    comres.register(session, h["node_token"], _dual(h, (ETH,)))
+    b = session.query(WireLogPortBinding).one()
+    b.auto_device_id = b.allocated_by = b.allocated_expire = None
+    session.commit()
+    for state in ("fresh", "unknown"):
+        comres.heartbeat(session, h["node_token"], _dual(h, (WIFI,), state))
+        assert b.bound_device_id == d.device_id and not b.auto_device_id
+        assert session.query(Device).count() == 1
+
+
+@pytest.mark.register_reach
+def test_shared_eth0_independent_real_registration(session, monkeypatch):
+    from app.domain import network_identity
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    mac = "02:a1:a2:a3:a4:a5"
+    old = _seed_device(session, mac=mac)
+    host = _prov(session)
+    def request(com):
+        payload = _dual(host)
+        port = payload["ports"][0]
+        port.update(com=com, endpoint="tcp://10.9.0.1:" + str(9260 + int(com[3:])))
+        nic = dict(mac=mac, iface="eth0", ip="192.168.1.101", up=True)
+        port["fingerprint"].update(source="probe", verdict="ok", net=[nic],
+                                   identity=dict(mac=mac, mac_iface="eth0", ip=nic["ip"]))
+        return payload
+    req = request("COM30")
+    req["ports"].extend(request("COM31")["ports"])
+    comres.register(session, host["node_token"], req)
+    b, other = session.query(WireLogPortBinding).order_by(WireLogPortBinding.com_name).all()
+    did = b.bound_device_id
+    assert did and other.bound_device_id and len({did, other.bound_device_id, old.device_id}) == 3
+    assert old.mac == mac and old.status == "available"
+    d = session.get(Device, did)
+    detail = network_identity.detail(session, d)
+    assert not detail["placeholder"] and not d.sn and not d.mac and not d.ip
+    assert detail["interfaces"][0]["mac"] == mac and detail["interfaces"][0]["wired"]
+    comres.heartbeat(session, host["node_token"], request("COM30"))
+    assert b.bound_device_id == did and b.shell_mac == mac
+    assert session.query(Device).count() == 3
+    req = request("COM30")
+    req["ports"][0]["identity_state"] = "unknown"
+    comres.heartbeat(session, host["node_token"], req)
+    assert b.bound_device_id is None
+    comres.heartbeat(session, host["node_token"], request("COM30"))
+    assert b.bound_device_id == did
+    req = request("COM32")
+    req["ports"][0]["fingerprint"]["net"] = []
+    comres.register(session, host["node_token"], req)
+    assert session.query(Device).count() == 3
+
+
+@pytest.mark.register_reach
+def test_manual_correction_scope_and_guard(session, client, monkeypatch):
+    from app.domain import endpoint_update
+    from app.domain.catalog import DomainError
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    host = _prov(session)
+    def payload(usb="BRIDGE"):
+        row = _dual(host, state="unknown")
+        row["ports"][0]["usb_serial"] = usb
+        return row
+    comres.register(session, host["node_token"], payload())
+    def do(action, code=200, **kw):
+        resp = client.post("/api/update/port-identity",
+            headers={"Authorization": "Bearer " + host["node_token"]},
+            json=dict(action=action, com="COM16", usb="BRIDGE", **kw))
+        assert resp.status_code == code, resp.text
+        return resp.json()
+    do("save", 409, fields={"sn":"BRIDGE"})
+    d = _seed_device(session, sn="OTHER-BOARD")
+    do("save", 409, fields={"sn":d.sn})
+    did = do("save", fields={"name":"HAPS100", "uname":"Linux test", "model":"HAPS"})["device_id"]
+    assert do("status")["device_id"] == did
+    assert not session.get(Device, did).sn
+    comres.heartbeat(session, host["node_token"], payload())
+    assert do("status")["device_id"] == did
+    key = do("probe")["ticket"]
+    do("probe", 409)
+    do("clear", 409)
+    with pytest.raises(DomainError):
+        endpoint_update.require_device_available(session, did)
+    session.rollback()
+    do("finish", ticket=key)
+    do("save", fields={"name":"HAPS100", "sn":"HAPS-001"})
+    assert do("status")["device_id"] == did
+    comres.heartbeat(session, host["node_token"], payload("OTHER-USB"))
+    session.expire_all()
+    assert not session.query(WireLogPortBinding).one().bound_device_id
+    do("status", 409)

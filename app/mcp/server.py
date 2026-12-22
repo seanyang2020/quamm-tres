@@ -18,7 +18,7 @@ from app.domain.catalog import DomainError
 from app import db_source, screenshot
 from app.models import Credential, Device, Lease, Notice, PatrolRun, Principal, QueueEntry
 from app.security import AuthError, require_auth
-from app.domain import build_servers as buildsvc
+from app.domain import build_servers as buildsvc, lease_serial
 from app import sdk_build
 from app.roadmap import list_roadmap
 from app.utils import utcnow
@@ -372,8 +372,13 @@ def res_apply(
       hw_version_min（整数下限）。能力取设备实测的 /etc/config.gz 指纹，
       老固件无指纹时回退机型声明的 has_screen，未知不排除。
 
-    返回 GRANTED（含 adb_address）或 QUEUED（含 ticket_id 与位次）。
+    返回 GRANTED 或 QUEUED。GRANTED 的 serial_channels 中查 capabilities.tools。
+    如有 serial_channels[].recovery，ADB 不通时可按其步骤核对串口恢复条件。
+    使用 source.slot、source.node_id 和 lease.lease_id 调用列出的工具，纯 TCP 通道无端侧控制。
     """
+    if (device_id or target or "").startswith("DBG-"):
+        from app.domain import debug
+        return _guard(debug.apply, device_id=device_id or target, purpose=purpose, minutes=expected_minutes)
     return _guard(
         leasing.apply,
         target=target,
@@ -385,6 +390,57 @@ def res_apply(
         agent_info=agent_info,
         require=require,
     )
+
+
+@mcp.tool()
+def res_debug_resources(node_id: str | None = None) -> dict:
+    """查可自选的受保护串口、电源和本人调试租约。私有设备凭码 res_debug_claim。"""
+    from app.domain import debug
+    return _guard(debug.catalog, node_id)
+
+
+@mcp.tool()
+def res_debug_apply(resource_ids: list[str], purpose: str, expected_minutes: int | None = None) -> dict:
+    """按 res_debug_resources 资源 ID 一次申请调试组合，无需 ADB。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
+    from app.domain import debug
+    return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes)
+
+
+@mcp.tool()
+def res_debug_claim(device_id: str, claim_code: str, agent_info: str, expected_minutes: int | None = None) -> dict:
+    """用 DeskSerialHub 提供的一次性认领码接管临时设备。按返回间隔 res_heartbeat，结束 res_release。"""
+    from app.domain import debug
+    return _guard(debug.claim, device_id, claim_code, agent_info, expected_minutes)
+
+
+@mcp.tool()
+def res_debug_read(lease_id: str, slot: int, node_id: str | None = None) -> dict:
+    """先 res_serial_open，再读取保护中的串口已缓存数据，返回 b64 与 bytes。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "debug_read")
+
+
+@mcp.tool()
+def res_debug_revoke(device_id: str, reason: str, confirm: bool = False) -> dict:
+    """仅管理员。确认并记录原因后紧急回收临时设备。"""
+    from app.domain import debug
+    return _guard(debug.force_release,device_id,reason,confirm)
+
+
+@mcp.tool()
+def res_debug_accept(lease_id: str, code: str) -> dict:
+    """使用 Web 的短时一次性交接码，接管同账号调试租约。"""
+    from app.domain import debug
+    if not code:
+        return {"error": "BAD_PARAM", "message": "缺少交接码"}
+    return _guard(debug.handoff, lease_id, code)
+
+
+@mcp.tool()
+def res_debug_power(lease_id: str, resource_id: str, action: str, confirm: bool = False,
+                    hold_ms: int | None = None) -> dict:
+    """按 power_channels[].resource_id 操作单路 PowerCom。power_query 查询，power_on/off/cycle 要 confirm=true。"""
+    from app.domain import debug
+    return _guard(debug.power, lease_id, resource_id, action, confirm, hold_ms)
 
 
 @mcp.tool()
@@ -1371,7 +1427,7 @@ def _serial_device_info(session, device_id):
 
 
 def _serial_action_impl(session, auth, device_id, action_key, lease_id=None,
-                        confirm=False, hold_ms=None, wait_ms=None):
+                        confirm=False, hold_ms=None, wait_ms=None, slot=None):
     serial_svc.check_access(
         session, device_id,
         email=auth.email, is_admin=auth.is_admin,
@@ -1379,7 +1435,7 @@ def _serial_action_impl(session, auth, device_id, action_key, lease_id=None,
     )
     return serial_svc.run_action(
         session, device_id, action_key,
-        by=_serial_actor(auth), lease_id=lease_id, hold_ms=hold_ms,
+        by=_serial_actor(auth), lease_id=lease_id, hold_ms=hold_ms, slot=slot,
         wait_ms=wait_ms if wait_ms is not None else serial_svc.DEFAULT_HOLD_WAIT_MS,
         confirm=confirm,
     )
@@ -1449,6 +1505,29 @@ def res_recover(device_id: str, level: str = "readonly",
 
 
 @mcp.tool()
+def res_qm10xd_recovery(lease_id: str, slot: int, node_id: str,
+                        version: str | None = None) -> dict:
+    """只读核对 QM10XD FrameX 串口恢复条件。version 为可选 Jenkins 构建号。
+    从该品类登记的 Daily Build 目录返回候选包与校验值。多变体须明确选择。
+    使用 qm10xd_uboot_ota_kit 验证并执行。此工具不会上下电或写入闪存。
+    """
+    from app.domain import qm10xd
+
+    return _guard(qm10xd.recovery, lease_id, slot, node_id, version)
+
+
+@mcp.tool()
+def res_qm10xv_recovery(lease_id: str, slot: int, node_id: str,
+                        version: str | None = None) -> dict:
+    """只读预检 QM10XV study_lv 或 qm10xv_full。返回工具包及可选 Jenkins 构建候选。
+    没有 SHA256SUMS 时必须独立提供可信摘要。宝威版已验证 RAM 变频。预检不会重启或刷写。
+    """
+    from app.domain import qm10xd
+
+    return _guard(qm10xd.recovery, lease_id, slot, node_id, version, "qm10xv")
+
+
+@mcp.tool()
 def res_serial_recover_levels() -> list[dict]:
     """串口恢复支持的级别与将执行的命令（供 Agent 先展示再执行）。"""
     from app.domain import serial_recover
@@ -1467,14 +1546,15 @@ def res_serial_action(
     confirm: bool = False,
     hold_ms: int | None = None,
     wait_ms: int | None = None,
+    slot: int | None = None,
 ) -> dict:
     """服务端执行一个已定义串口动作（power_on / power_off / power_cycle / mode_* / custom_*）。
 
-    需要持有该设备租约或管理员权限；mode_edl / power_off / power_cycle 要 confirm=true。
+    多路 PowerCom 必须指定 res_serial_caps 返回的 slot。需要持有该设备租约或管理员权限；mode_edl / power_off / power_cycle 要 confirm=true。
     power_cycle 若没单独定义，会按 power_off + 断电保持(默认1200ms) + power_on 组合执行。
     hold_ms 有效范围 500–30000（越界夹紧）；PowerResBinding.enabled=false 时拒绝电源动作。
     """
-    return _guard(_serial_action_impl, device_id, action_key, lease_id, confirm, hold_ms, wait_ms)
+    return _guard(_serial_action_impl, device_id, action_key, lease_id, confirm, hold_ms, wait_ms, slot)
 
 
 @mcp.tool()
@@ -1526,6 +1606,90 @@ def res_serial_release(device_id: str, slot: int | None = None) -> dict:
     Agent 异常中断后也用它兜底，不用等 ttl（默认 120s）。
     """
     return _guard(_serial_release_impl, device_id, slot)
+
+
+@mcp.tool()
+def res_serial_status(lease_id: str, slot: int, node_id: str | None = None) -> dict:
+    """查询物理串口是否打开、占用数、Modem 忙闲和当前参数。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "status")
+
+
+@mcp.tool()
+def res_serial_open(lease_id: str, slot: int, node_id: str | None = None) -> dict:
+    """打开已共享串口，租约结束时自动释放。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "open")
+
+
+@mcp.tool()
+def res_serial_close(lease_id: str, slot: int, force: bool = False, node_id: str | None = None) -> dict:
+    """关闭本租约串口。force 会断开同口其他连接，活跃 Modem 须先取消。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "close", force=force)
+
+
+@mcp.tool()
+def res_serial_reopen(lease_id: str, slot: int, force: bool = False, node_id: str | None = None) -> dict:
+    """关闭后按端侧默认参数重开。force 会断开同口其他连接。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "reopen", force=force)
+
+
+@mcp.tool()
+def res_serial_get_params(lease_id: str, slot: int, node_id: str | None = None) -> dict:
+    """读取端侧当前串口参数，关闭时 params 为 null。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "get_params")
+
+
+@mcp.tool()
+def res_serial_set_params(lease_id: str, slot: int, params: dict, node_id: str | None = None) -> dict:
+    """临时设置端侧串口参数，例如 {"baud":921600}。可选 data_bits/stop_bits/parity/flow_control。设备侧由调用者另行设置。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "set_params", params=params)
+
+
+@mcp.tool()
+def res_serial_restore_params(lease_id: str, slot: int, node_id: str | None = None) -> dict:
+    """恢复本租约打开串口时的本地参数，不修改板卡。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "restore_params")
+
+
+@mcp.tool()
+def res_serial_write(lease_id: str, slot: int, data: str, encoding: str = "text", node_id: str | None = None) -> dict:
+    """写入 text（UTF-8）、hex 或 base64，单次至多 64 KiB，不自动追加换行。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "write", data=data, encoding=encoding)
+
+
+@mcp.tool()
+def res_serial_flush(lease_id: str, slot: int, tx: bool = True, rx: bool = False, node_id: str | None = None) -> dict:
+    """等待 TX 排空。显式 rx=true 会丢弃接收缓冲数据。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "flush", tx=tx, rx=rx)
+
+
+@mcp.tool()
+def res_serial_modem_send(lease_id: str, slot: int, protocol: str, b64: str, name: str = "file.bin", timeout: float | None = None, node_id: str | None = None) -> dict:
+    """按当前波特率向已准备接收的板卡发送 Base64 文件，返回 job_id。协议 xmodem/xmodem1k/ymodem/zmodem，至多 32 MiB。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "modem_send", protocol=protocol, b64=b64, name=name, timeout=timeout)
+
+
+@mcp.tool()
+def res_serial_modem_recv(lease_id: str, slot: int, protocol: str, name: str = "file.bin", timeout: float | None = None, node_id: str | None = None) -> dict:
+    """按当前波特率接收板卡文件，不协商切速。使用返回的 job_id 查询或下载。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "modem_recv", protocol=protocol, name=name, timeout=timeout)
+
+
+@mcp.tool()
+def res_serial_modem_status(lease_id: str, slot: int, job_id: str, node_id: str | None = None) -> dict:
+    """查询本租约该口最新 Modem 任务，完成后检查 ok 和 sha256。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "modem_status", job_id=job_id)
+
+
+@mcp.tool()
+def res_serial_modem_cancel(lease_id: str, slot: int, job_id: str, node_id: str | None = None) -> dict:
+    """取消本租约的 Modem 任务，串口保持当前参数。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "modem_cancel", job_id=job_id)
+
+
+@mcp.tool()
+def res_serial_modem_download(lease_id: str, slot: int, job_id: str, offset: int = 0, limit: int = 49152, node_id: str | None = None) -> dict:
+    """分块读取接收成功的文件。逐块解码 b64，按 next_offset 续取直到 eof，校验 sha256。"""
+    return _guard(lease_serial.invoke, lease_id, slot, node_id, "modem_download", job_id=job_id, offset=offset, limit=limit)
 
 
 @mcp.tool()

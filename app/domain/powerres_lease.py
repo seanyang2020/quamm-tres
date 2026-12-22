@@ -163,7 +163,11 @@ def acquire(
 
     expire_lazy(session, node_id=node_id)
     now = utcnow()
+    from app.domain import endpoint_update
+    endpoint_update.require_available(session, node_id)
     existing = _active_lease(session, node_id, power_dev, channel)
+    if holder.startswith("debug:"):
+        raise DomainError("POWERRES_LEASE_HELD", "调试租约请统一续期或释放")
     if existing is not None and existing.holder != holder:
         raise DomainError(
             "POWERRES_LEASE_HELD",
@@ -236,6 +240,8 @@ def renew(
     if ttl < 1 or ttl > 86400:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 ttl_sec: {ttl}")
 
+    if holder.startswith("debug:"):
+        raise DomainError("POWERRES_LEASE_HELD", "调试租约请统一续期或释放")
     lease = _get_active_or_fail(session, node_id, power_dev, channel, holder)
     now = utcnow()
     lease.ttl_sec = ttl
@@ -271,6 +277,8 @@ def release(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
+    if holder.startswith("debug:"):
+        raise DomainError("POWERRES_LEASE_HELD", "调试租约请统一续期或释放")
     lease = _get_active_or_fail(session, node_id, power_dev, channel, holder)
     lease.state = STATE_RELEASED
     lease.updated_at = utcnow()
@@ -299,6 +307,10 @@ def release_forced_by_node(
     out: list[dict] = []
     for lease in leases:
         holder = lease.holder
+        if holder.startswith("debug:") and lease.expire_at > utcnow():
+            # Keep the reservation through transient hotplug or node re-registration.
+            # Only a whole-group release can relinquish a protected channel.
+            continue
         lease.state = STATE_RELEASED
         lease.reason = REASON_FORCED_BY_NODE
         lease.updated_at = utcnow()
@@ -326,6 +338,8 @@ def force_steal(
 ) -> dict:
     """admin 强制抢租：旧 holder 租约置 released（reason=forced）+ 新建给本人。"""
     old = _active_lease(session, node_id, power_dev, channel)
+    if old is not None and old.holder.startswith("debug:") and old.expire_at > utcnow():
+        raise DomainError("POWERRES_LEASE_HELD", "调试租约请整组释放")
     if old is not None and old.holder != holder:
         old.state = STATE_RELEASED
         old.reason = str(reason)[:256]

@@ -493,7 +493,7 @@ def serial_summary(session: Session, device_id: str) -> dict:
 # ---------------------------------------------------------------- 执行
 
 def _find_action(
-    session: Session, device_id: str, action_key: str
+    session: Session, device_id: str, action_key: str, slot: int | None = None
 ) -> tuple[DeviceSerialPort, SerialAction]:
     expect_role = (
         "power" if action_key.startswith("power_")
@@ -505,6 +505,13 @@ def _find_action(
         .order_by(DeviceSerialPort.slot)
         .all()
     )
+    if slot is not None:
+        ports = [p for p in ports if p.slot == slot]
+    elif expect_role == "power":
+        power = [p for p in ports if p.role == "power"]
+        if len(power) > 1 or session.query(PowerResBinding).filter_by(device_id=device_id).count() > 1:
+            raise DomainError("POWER_SLOT_REQUIRED", "多路电源请指定 slot",
+                              {"ports": [{"slot": p.slot, "label": p.label} for p in power]})
     if not ports:
         raise DomainError(
             "SERIAL_NOT_CONFIGURED",
@@ -651,6 +658,7 @@ def _guard_power_action(
         session.query(PowerResBinding.id)
         .filter(
             PowerResBinding.device_id == device_id,
+            PowerResBinding.slot == port.slot,
             PowerResBinding.enabled.is_(False),
         )
         .first()
@@ -681,11 +689,12 @@ def run_action(
     wait_ms: int = DEFAULT_HOLD_WAIT_MS,
     hard_timeout_s: float = DEFAULT_HARD_TIMEOUT_S,
     dry_run: bool = False,
+    slot: int | None = None,
     confirm: bool = False,
 ) -> dict:
     """服务端执行一个已定义的动作（含 power_cycle 的 off/hold/on 组合）。"""
     _device(session, device_id)
-    port, act = _find_action(session, device_id, action_key)
+    port, act = _find_action(session, device_id, action_key, slot)
     from app.domain import node_res as node_res_svc
     node_res_svc.ensure_serial_port_accessible(session, device_id, port)
     key = _hold_key(port)

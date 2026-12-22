@@ -400,13 +400,27 @@ def resource_status(
     leases = _active_leases_by_device(session, device_ids)
     devices = _devices_by_id(session, device_ids)
 
+    from app.models import DebugLease
+    debug_ids = {b.allocated_by[6:] for b in bindings if (b.allocated_by or "").startswith("debug:")}
+    power_leases = powerres_lease.list_leases(session, nid)
+    debug_ids.update(row["holder"][6:] for row in power_leases if (row.get("holder") or "").startswith("debug:"))
+    debug_leases = {l.lease_id: l for l in session.query(DebugLease).filter(
+        DebugLease.lease_id.in_(debug_ids))} if debug_ids else {}
+
+    def add_resource(item, owner):
+        if item["occupied"] and (owner or "").startswith("debug:"):
+            dl = debug_leases.get(owner[6:])
+            if dl:
+                item.update(lease_id=dl.lease_id, device_id=dl.device_id, origin=dl.origin,
+                            purpose=dl.purpose, expires_at=_iso(dl.expires_at))
+        resources.append(item)
+
     resources: list[dict] = []
     for b in bindings:
         lease = leases.get(b.bound_device_id) if b.bound_device_id else None
         device = devices.get(b.bound_device_id) if b.bound_device_id else None
-        resources.append(_tcp_com_item(b, lease=lease, device=device, now=now))
+        add_resource(_tcp_com_item(b, lease=lease, device=device, now=now), b.allocated_by)
 
-    power_leases = powerres_lease.list_leases(session, nid)
     leased_keys: set[str] = set()
     for row in power_leases:
         pb = power_bind_by_ch.get((row["power_dev"], int(row["channel"])))
@@ -414,7 +428,7 @@ def resource_status(
         device = devices.get(bound_id) if bound_id else None
         item = _powercom_item(row, bound_device_id=bound_id, device=device)
         leased_keys.add(item["key"])
-        resources.append(item)
+        add_resource(item, row.get("holder"))
 
     # 未占用的电源通道也进清单（与 counts.total 对齐）
     inv_rows = (
@@ -618,6 +632,8 @@ def detach(
         already = is_tcp_com_detached(binding) and not comres._allocation_marker_active(
             binding, now
         )
+        if (binding.allocated_by or "").startswith("debug:") and comres._is_allocated(binding):
+            raise DomainError("DEBUG_BUSY","请先整组回收调试设备")
         clear_detail = comres._clear_allocation(binding)
         _mark_tcp_detached(binding, reason=reason, now=now)
         if clear_detail.get("was_allocated_by"):
@@ -656,6 +672,9 @@ def detach(
 
     # powercom
     power_dev, channel = parse_powercom_key(key)
+    held=powerres_lease._active_lease(session,nid,power_dev,channel)
+    if held and held.holder.startswith("debug:") and held.expire_at>now:
+        raise DomainError("DEBUG_BUSY","请先整组回收调试设备")
     inv = (
         session.query(PowerResInventory)
         .filter_by(node_id=nid, power_dev=power_dev, channel=channel)

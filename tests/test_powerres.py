@@ -1151,8 +1151,8 @@ def test_05444_power_query_lease_exempt_and_refresh_audit(session, monkeypatch):
 
 def _seed_multi(session, nid, power_dev="relay1", channels=None):
     channels = channels or [
-        {"ch": 1, "endpoint": "tcp://127.0.0.1:9261", "state": "on", "register": True},
-        {"ch": 2, "endpoint": "tcp://127.0.0.1:9262", "state": "on", "register": True},
+        {"ch": i, "endpoint": f"tcp://127.0.0.1:926{i}", "state": "on", "register": True}
+        for i in range(1, 5)
     ]
     powerres.sync_inventory(session, nid, [{
         "id": power_dev,
@@ -1163,31 +1163,30 @@ def _seed_multi(session, nid, power_dev="relay1", channels=None):
     session.commit()
 
 
-def test_05448_bind_occupied_second_channel(session):
-    """同一设备绑 CH1 后再绑 CH2 → POWERRES_BIND_OCCUPIED；解绑后可再绑。"""
-    node = _add_node(session, "pwr-uniq")
-    nid = node["node_id"]
+def test_three_power_slots(session):
+    nid = _add_node(session, "pwr-uniq")["node_id"]
     dev = _add_device(session, "dev_uniq")
-    session.commit()
     _seed_multi(session, nid)
 
-    powerres.bind(
-        session, nid, "relay1", 1, "tcp://127.0.0.1:9261", device_id=dev.device_id,
-    )
-    with pytest.raises(DomainError) as ei:
-        powerres.bind(
-            session, nid, "relay1", 2, "tcp://127.0.0.1:9262", device_id=dev.device_id,
-        )
-    assert ei.value.code == "POWERRES_BIND_OCCUPIED"
-    assert "CH1" in ei.value.message
-    assert "请先解绑" in ei.value.message
+    def bind(ch):
+        return powerres.bind(session, nid, "relay1", ch, f"tcp://127.0.0.1:926{ch}",
+                             device_id=dev.device_id, label=f"line{ch}")["binding"]
 
+    slots = [bind(ch)["slot"] for ch in range(1, 4)]
+    assert len(set(slots)) == 3
+    with pytest.raises(DomainError) as error:
+        serial_svc._find_action(session, dev.device_id, "power_on")
+    assert error.value.code == "POWER_SLOT_REQUIRED"
+    port, _ = serial_svc._find_action(session, dev.device_id, "power_on", slots[1])
+    assert port.endpoint.endswith(":9262")
+    with pytest.raises(DomainError) as error:
+        bind(4)
+    assert error.value.code == "POWERRES_BIND_OCCUPIED"
     powerres.unbind(session, nid, "relay1", 1)
-    r = powerres.bind(
-        session, nid, "relay1", 2, "tcp://127.0.0.1:9262", device_id=dev.device_id,
-    )
-    assert r["binding"]["channel"] == 2
-    assert r["binding"]["device_id"] == dev.device_id
+    replacement = bind(4)
+    assert replacement["channel"] == 4
+    _, action = serial_svc._find_action(session, dev.device_id, "power_on", replacement["slot"])
+    assert action.steps[0]["data"] == powerres._relay_frame_hex(4, 1)
 
 
 def test_05448_bind_idempotent_same_channel_ok(session):
@@ -1224,13 +1223,14 @@ def test_05448_rebind_to_occupied_target_device(session):
     powerres.bind(
         session, nid, "relay1", 2, "tcp://127.0.0.1:9262", device_id=b.device_id,
     )
-    # 把 CH1 从 A 换绑到已占用的 B → 409
+    for ch in (3, 4):
+        powerres.bind(session, nid, "relay1", ch, f"tcp://127.0.0.1:926{ch}", device_id=b.device_id)
     with pytest.raises(DomainError) as ei:
         powerres.bind(
             session, nid, "relay1", 1, "tcp://127.0.0.1:9261", device_id=b.device_id,
         )
     assert ei.value.code == "POWERRES_BIND_OCCUPIED"
-    assert "CH2" in ei.value.message
+    assert "三路" in ei.value.message
 
 
 def test_05448_occupied_maps_http_409(session, db):
@@ -1248,11 +1248,14 @@ def test_05448_occupied_maps_http_409(session, db):
         "endpoint": "tcp://127.0.0.1:9261", "device_id": dev.device_id,
     })
     assert r1.status_code == 200, r1.text
+    for ch in (3, 4):
+        powerres.bind(session, nid, "relay1", ch, f"tcp://127.0.0.1:926{ch}", device_id=dev.device_id)
     r2 = client.post("/api/powerres/bind", cookies=admin_cookie, json={
         "node_id": nid, "power_dev": "relay1", "channel": 2,
         "endpoint": "tcp://127.0.0.1:9262", "device_id": dev.device_id,
     })
     assert r2.status_code == 409, r2.text
+    assert client.get("/api/powerres/binding-counts", cookies=admin_cookie).json()[dev.device_id] == 3
     body = r2.json()
     detail = body.get("detail") or body
     assert detail.get("code") == "POWERRES_BIND_OCCUPIED"
@@ -1260,13 +1263,13 @@ def test_05448_occupied_maps_http_409(session, db):
 
 
 def test_05448_migrate_dedupe_and_label(session):
-    """迁移：多 enabled binding 收敛保留最小 slot；label 重写；幂等；有 dedupe 事件。"""
+    """迁移：保留前三个槽位和用途标签；幂等；有 dedupe 事件。"""
     import json
     from sqlalchemy import text
 
     from app.migrations import (
         _dedupe_powerres_bindings,
-        _ensure_powerres_device_enabled_unique_index,
+        _ensure_powerres_slot_index,
     )
     from app.models import PowerResChangeLog
 
@@ -1281,9 +1284,11 @@ def test_05448_migrate_dedupe_and_label(session):
     session.commit()
 
     now = utcnow()
-    # CH1 slot=2, CH2 slot=1 → 保留 slot 最小的 CH2
+
     for ch, slot, ep in (
-        (1, 2, "tcp://127.0.0.1:9261"),
+        (3, 2, "tcp://127.0.0.1:9263"),
+        (4, 3, "tcp://127.0.0.1:9264"),
+        (1, 4, "tcp://127.0.0.1:9261"),
         (2, 1, "tcp://127.0.0.1:9262"),
     ):
         port = DeviceSerialPort(
@@ -1324,7 +1329,7 @@ def test_05448_migrate_dedupe_and_label(session):
 
     assert session.query(PowerResBinding).filter_by(
         device_id=dev.device_id, enabled=True,
-    ).count() == 2
+    ).count() == 4
 
     _dedupe_powerres_bindings(session)
 
@@ -1333,10 +1338,10 @@ def test_05448_migrate_dedupe_and_label(session):
         .filter_by(device_id=dev.device_id, enabled=True)
         .all()
     )
-    assert len(enabled) == 1
-    keep = enabled[0]
+    assert len(enabled) == 3
+    keep = min(enabled, key=lambda r: r.slot)
     assert keep.channel == 2 and keep.slot == 1
-    assert keep.label == "relay4 CH2"
+    assert keep.label == "old-long-label-ch2"
 
     disabled = (
         session.query(PowerResBinding)
@@ -1344,15 +1349,15 @@ def test_05448_migrate_dedupe_and_label(session):
         .all()
     )
     assert len(disabled) == 1
-    assert disabled[0].channel == 1 and disabled[0].slot == 2
+    assert disabled[0].channel == 1 and disabled[0].slot == 4
 
     keep_port = session.query(DeviceSerialPort).filter_by(
         device_id=dev.device_id, slot=1,
     ).one()
     assert keep_port.enabled is True
-    assert keep_port.label == "relay4 CH2"
+    assert keep_port.label == "old-long-label-ch2"
     lose_port = session.query(DeviceSerialPort).filter_by(
-        device_id=dev.device_id, slot=2,
+        device_id=dev.device_id, slot=4,
     ).one()
     assert lose_port.enabled is False
     # loser SerialAction 仍在
@@ -1378,11 +1383,12 @@ def test_05448_migrate_dedupe_and_label(session):
     }
     assert before_ids == after_ids
 
-    _ensure_powerres_device_enabled_unique_index(session)
+    _ensure_powerres_slot_index(session)
     idxs = {
         i["name"]
         for i in __import__("sqlalchemy").inspect(session.get_bind()).get_indexes(
             "power_res_binding"
         )
     }
-    assert "uq_power_res_binding_device_enabled" in idxs
+    assert "uq_power_res_binding_device_enabled" not in idxs
+    assert "uq_power_res_device_slot" in idxs

@@ -1,0 +1,209 @@
+"""端侧主动矫正与短时串口探测，不接受客户端指定节点或设备 ID。"""
+from datetime import timedelta
+import ipaddress
+import json
+import secrets
+
+from sqlalchemy.exc import IntegrityError
+
+from app import serial_tcp
+from app.domain import audit, endpoint_update, network_identity as net, serial
+from app.domain.catalog import DomainError
+from app.domain.identity import is_usable_mac, mac_match_key
+from app.models import Device, DeviceSerialPort, DeviceMacAlias, PortIdentity, WireLogNode, WireLogPortBinding
+from app.utils import utcnow, new_device_id
+
+
+def reject(msg):
+    raise DomainError("PORT_IDENTITY_CONFLICT", msg)
+
+
+def snapshot(fp):
+    if not isinstance(fp, dict):
+        return {}
+    return {k: fp[k] for k in ("identity", "net", "system", "collected_at", "verdict", "source") if k in fp}
+
+
+def observe(session, b, p):
+    """保留观测依据。桥或板卡变化时隔离，不把旧身份发给新设备。"""
+    usb = str(p.get("usb_serial") or "").strip()
+    key = (b.node_id, b.com_name)
+    rec = session.get(PortIdentity, key)
+    if not rec:
+        rec = PortIdentity(node_id=b.node_id, com=b.com_name)
+        session.add(rec)
+    if rec.usb != usb:
+        rec.observed = None
+    rec.usb = usb
+    fp = snapshot(p.get("fingerprint"))
+    if fp or p.get("identity_state") == "unknown":
+        rec.observed = json.dumps(fp, ensure_ascii=False)
+    if b.bound_device_id and b.allocated_by != "auto:corrected":
+        if rec.correction:
+            rec.reason = "manual_binding"
+        return False
+    if not rec.correction:
+        return False
+    data = json.loads(rec.correction)
+    ident = fp.get("identity") if isinstance(fp.get("identity"), dict) else {}
+    original = data["anchor"]
+    sn = ident.get("sn")
+    mac = mac_match_key(ident.get("mac"))
+    conflict = (not usb or usb != data["usb"] or
+                (sn and original.get("sn") and sn != original["sn"]) or
+                (mac and original.get("mac") and mac != original["mac"]))
+    if b.bound_device_id and b.bound_device_id != rec.device_id:
+        rec.reason = "manual_binding"
+        return False
+    if conflict or rec.reason == "review":
+        if rec.reason != "review":
+            audit.record(session, b.node_id, "correction_review", rec.device_id, detail={"com": b.com_name})
+        rec.reason = "review"
+        if b.bound_device_id == rec.device_id and b.allocated_by == "auto:corrected":
+            b.bound_device_id = b.auto_device_id = b.allocated_by = b.allocated_at = b.allocated_expire = None
+        p["_decision"] = "network_conflict"
+        return True
+    from app.domain.comres import _mark_allocated, _other_binding_for_device, _tombstoned_port
+    d = session.get(Device, rec.device_id)
+    if (not d or d.status in net.INACTIVE or d.locked or _tombstoned_port(session, b.node_id, usb, b.com_name)
+            or _other_binding_for_device(session, rec.device_id, b.id)):
+        p["_decision"] = "network_conflict"
+        return True
+    if not b.bound_device_id and rec.device_id in net.active_ids(session):
+        p["_decision"] = "in_use"
+        return True
+    b.bound_device_id = rec.device_id
+    _mark_allocated(b, "auto:corrected")
+    p["_decision"] = "corrected"
+    return True
+
+
+def validate(fields):
+    if not isinstance(fields, dict):
+        reject("矫正内容无效")
+    allowed = dict(name=128, sn=128, mac=32, iface=32, ip=45, os=64, uname=512, model=128, note=512)
+    result = {}
+    for k, v in fields.items():
+        if k not in allowed or not isinstance(v, str) or len(v) > allowed[k] or not v.isprintable():
+            reject("字段格式或长度错误")
+        if v.strip():
+            result[k] = v.strip()
+    if not any(result.get(k) for k in ("name", "model", "sn", "mac", "uname")):
+        reject("请填写设备名称、型号、板卡 SN、MAC 或 uname")
+    if "mac" in result:
+        key = mac_match_key(result["mac"])
+        if not key or int(key[:2], 16) & 1 or len(set(bytes.fromhex(key))) == 1:
+            reject("MAC 无效")
+        result["mac"] = net.display_mac(key)
+    if "ip" in result:
+        try:
+            ipaddress.IPv4Address(result["ip"])
+        except ValueError:
+            reject("IP 无效")
+    return result
+
+
+def handle(session, node_id, body):
+    from app.domain import comres, comres_apply, node_res
+    com = str(body.get("com") or "")
+    usb = str(body.get("usb") or "").strip()
+    action = body.get("action")
+    endpoint_update.require_available(session, node_id)
+    rec = session.get(PortIdentity, (node_id, com))
+    if action == "finish":
+        if rec and rec.ticket and rec.ticket == body.get("ticket"):
+            rec.ticket = rec.expires_at = None
+            session.commit()
+        return {"ok": True}
+    node = session.get(WireLogNode, node_id)
+    b = session.query(WireLogPortBinding).filter_by(node_id=node_id, com_name=com).one_or_none()
+    if not node or comres_apply.resolve_node_auth(
+            node, comres_apply.auth_rows_by_node(session).get(node_id))[0] != "approved":
+        reject("节点未授权")
+    if not b or node.status != "online" or node_res.is_tcp_com_detached(b):
+        reject("请先共享串口并等待注册")
+    if not rec or not usb or rec.usb != usb:
+        reject("接线未确认，请等待下一次注册或心跳")
+    if action == "status":
+        return {"correction": json.loads(rec.correction)["fields"] if rec.correction else {},
+                "reason": rec.reason, "device_id": b.bound_device_id}
+    if (comres._is_allocated(b) or (rec.expires_at and rec.expires_at > utcnow())
+            or serial_tcp.holder_of(serial._dict_hold_key({"endpoint": b.endpoint, "slot": b.slot}))):
+        reject("串口使用中")
+    ids = net.observed_devices(session, b)
+    declared = {did for did, in session.query(DeviceSerialPort.device_id).filter_by(
+        endpoint=b.endpoint)} if b.endpoint else set()
+    ids.update(declared)
+    if rec.device_id:
+        ids.add(rec.device_id)
+    if ids:
+        net.lock_idle(session, ids)
+    if action == "probe":
+        rec.ticket = secrets.token_hex(16)
+        rec.expires_at = utcnow() + timedelta(seconds=130)
+        result = {"ticket": rec.ticket}
+        session.commit()
+        return result
+    if action not in ("save", "clear"):
+        reject("未知操作")
+    if declared or (b.bound_device_id and (b.bound_device_id != rec.device_id or b.allocated_by != "auto:corrected")):
+        reject("已有设备绑定，不能覆盖，请在 TRES 核实")
+    old = json.loads(rec.correction) if rec.correction else {}
+    if old and old["usb"] != usb and action != "clear":
+        reject("串口桥已更换，请先核实并清除旧矫正")
+    did = rec.device_id
+    if action == "clear":
+        if not did:
+            return {"ok": True}
+        d = session.get(Device, did)
+        if not d or d.status != "pending" or comres._other_binding_for_device(session, did, b.id):
+            reject("设备已转正或迁移，请在 TRES 管理")
+        config = json.loads(d.eng_config or "{}")
+        config.pop("manual_identity", None)
+        d.eng_config = json.dumps(config, ensure_ascii=False)
+        d.sn = d.mac = None
+        d.status = "retired"
+        if b.bound_device_id == did:
+            b.bound_device_id = b.auto_device_id = b.allocated_by = b.allocated_at = b.allocated_expire = None
+        rec.correction = rec.device_id = rec.reason = None
+    else:
+        fields = validate(body.get("fields"))
+        sn, mac = fields.get("sn"), fields.get("mac")
+        if (sn and sn in (usb, usb.split(":")[-1])) or comres._tombstoned_identity(session, mac, sn) or comres._tombstoned_port(session, node_id, usb, com):
+            reject("串口桥 SN 或已忽略的设备不能登记")
+        if sn or is_usable_mac(mac):
+            alias = session.get(DeviceMacAlias, mac_match_key(mac)) if is_usable_mac(mac) else None
+            if (alias and alias.device_id != did) or any(other != did and (
+                    (sn and sn == s) or (is_usable_mac(mac) and mac_match_key(mac) == mac_match_key(m)))
+                    for other, s, m in session.query(Device.device_id, Device.sn, Device.mac)):
+                reject("SN 或 MAC 已登记，请先核实，不能覆盖")
+        d = session.get(Device, did) if did else None
+        if did and (not d or d.status != "pending" or comres._other_binding_for_device(session, did, b.id)):
+            reject("设备已转正或迁移，请在 TRES 管理")
+        if not d:
+            d = Device(device_id=new_device_id(), source="serial", status="pending", health_level="L0",
+                       owner="system", registered_by=node_id, register_channel="comres_tcp",
+                       created_at=utcnow(), last_seen_at=utcnow())
+            session.add(d)
+        did = d.device_id
+        d.display_name = fields.get("name") or fields.get("model") or sn or mac or com
+        d.sn, d.mac = sn, mac if is_usable_mac(mac) else None
+        evidence = json.loads(rec.observed or "{}")
+        seen = evidence.get("identity") if isinstance(evidence.get("identity"), dict) else {}
+        anchor = dict(sn=seen.get("sn") or sn, mac=mac_match_key(seen.get("mac") or mac))
+        info = dict(fields=fields, usb=usb, anchor=anchor)
+        config = json.loads(d.eng_config or "{}")
+        config.update(manual_identity=info, comres_origin=dict(node_id=node_id, com_name=com, usb_serial=usb))
+        d.eng_config = json.dumps(config, ensure_ascii=False)
+        rec.correction, rec.device_id, rec.reason = json.dumps(info), did, "corrected"
+        b.bound_device_id = did
+        comres._mark_allocated(b, "auto:corrected")
+    audit.record(session, node_id, "fingerprint_" + action, did,
+                 detail={"com": com, "previous": old, "observed": json.loads(rec.observed or "{}"),
+                         "fields": fields if action == "save" else {}})
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        reject("设备身份冲突，请刷新后重试")
+    return {"ok": True, "device_id": did}

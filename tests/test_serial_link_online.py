@@ -306,3 +306,54 @@ def test_stale_status_filter_empty_heartbeat_and_adb(session):
     session.flush()
     assert serial_link.can_apply(session, d)
     assert not catalog.device_info(session, did)["serial_openable"]
+
+
+def test_adb_verification_is_independent_and_address_bound(session):
+    host, did, bid = _seed_serial_device(session, reach_ok=True,
+                                        status=DeviceStatus.AVAILABLE, health=HealthLevel.L3)
+    session.get(WireLogNode, host["node_id"]).last_heartbeat_at = utcnow() - timedelta(days=1)
+    d = session.get(Device, did)
+    d.ip, d.adb_port = "192.0.2.1", 5555
+    serial_link.record_adb_probe(d, utcnow() - timedelta(seconds=10))
+    d.last_probe_at = utcnow()
+    session.flush()
+    info = catalog.device_info(session, did)
+    assert info["status_reason"] == "ok"
+    assert info["serial_status_reason"] == "node_offline"
+    assert not info["serial_openable"]
+    assert serial_link.can_apply(session, d)
+    d.adb_port = 5556
+    assert not serial_link.can_apply(session, d)
+    d.ip, d.adb_port = "192.0.2.2", 5555
+    assert not serial_link.can_apply(session, d)
+    serial_link.record_adb_probe(d, utcnow() - timedelta(days=1))
+    assert not serial_link.can_apply(session, d)
+    serial_link.record_adb_probe(d, utcnow())
+    serial_link.record_adb_probe(d, None)
+    assert not serial_link.can_apply(session, d)
+    assert session.get(WireLogPortBinding, bid).bound_device_id == did
+
+
+def test_real_adb_reregistration_restores_serial_device_without_detach(session):
+    from app.utils import new_form_id
+
+    host, did, bid = _seed_serial_device(session, reach_ok=False)
+    session.get(WireLogNode, host["node_id"]).last_heartbeat_at = utcnow() - timedelta(days=1)
+    d = session.get(Device, did)
+    d.mac = "fe:93:1a:fd:80:e0"
+    session.commit()
+    form_id = new_form_id()
+    catalog.form_store.put(catalog._RegistrationForm(
+        form_id=form_id, ip="192.0.2.7", port=5555,
+        probe={"ip": "192.0.2.7", "adb_port": 5555, "source": "real",
+               "level": "L3", "mac": d.mac, "sn": "real-board"},
+        created_at=utcnow(), expires_at=utcnow() + timedelta(minutes=30),
+    ))
+    catalog.device_register(session, form_id, position_code="P1", owner="test",
+                            actor_email="test@example.com", agent_info="tester/1.0")
+    serial_link.reconcile_devices(session, [did])
+    assert d.source == "serial"
+    assert d.status == DeviceStatus.AVAILABLE
+    assert d.health_level == HealthLevel.L3
+    assert serial_link.can_apply(session, d)
+    assert session.get(WireLogPortBinding, bid).bound_device_id == did

@@ -71,3 +71,17 @@ def detach(
         force_device=bool(payload.get("force_device")),
         node_id=payload.get("node_id"),
     )
+
+
+@router.get("/debug")
+def debug_candidates(authorization: str | None = Header(default=None),
+                     session: Session = Depends(get_session)):
+    from app.domain import debug
+    return _domain_http(debug.node_catalog, session, _bearer(authorization))
+
+
+@router.post("/debug")
+def publish_debug(authorization: str | None = Header(default=None),
+                  payload: dict = Body(...), session: Session = Depends(get_session)):
+    from app.domain import debug
+    return _domain_http(debug.node_catalog, session, _bearer(authorization), payload)

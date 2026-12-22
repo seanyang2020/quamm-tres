@@ -1082,3 +1082,68 @@ class FirmwareBaseline(Base):
     __table_args__ = (
         Index("uq_firmware_baseline_scope_key", "scope", "scope_key", unique=True),
     )
+
+
+class EndpointUpdateWindow(Base):
+    """短时维护窗口。过期自行失效，不改变租约或节点授权。"""
+
+    __tablename__ = "endpoint_update_window"
+    node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+
+class DeviceMacAlias(Base):
+    """已确认的辅助网卡。主地址仍为 Device.mac。"""
+    __tablename__ = "device_mac_alias"
+
+    mac_key: Mapped[str] = mapped_column(String(12), primary_key=True)
+    device_id: Mapped[str] = mapped_column(
+        ForeignKey("device.device_id", ondelete="CASCADE"), nullable=False, index=True)
+    iface: Mapped[str] = mapped_column(String(64), nullable=False)
+    source: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+
+class PortIdentity(Base):
+    """节点内的接线观测、人工确认和有期限的探测互斥。"""
+    __tablename__ = "port_identity"
+    node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    com: Mapped[str] = mapped_column(String(128), primary_key=True)
+    usb: Mapped[str | None] = mapped_column(String(256))
+    observed: Mapped[str | None] = mapped_column(Text)
+    correction: Mapped[str | None] = mapped_column(Text)
+    device_id: Mapped[str | None] = mapped_column(String(64))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    ticket: Mapped[str | None] = mapped_column(String(64))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+
+class DebugLease(Base):
+    """A snapshot of the granted set, independent of future edits to a publication."""
+    __tablename__ = "debug_lease"
+
+    lease_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(32))
+    principal_id: Mapped[int] = mapped_column(Integer, index=True)
+    credential_id: Mapped[int] = mapped_column(Integer)
+    origin: Mapped[str] = mapped_column(String(16))
+    purpose: Mapped[str] = mapped_column(String(256))
+    resources: Mapped[list] = mapped_column(JSON)
+    state: Mapped[str] = mapped_column(String(16), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime())
+    expires_at: Mapped[datetime] = mapped_column(DateTime())
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime())
+    handoff_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    handoff_until: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+
+
+class DebugInvite(Base):
+    """Private endpoint-created invitation. Removed with its temporary device."""
+    __tablename__ = "debug_invite"
+
+    device_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    lease_id: Mapped[str] = mapped_column(String(32), unique=True)
+    node_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    recipient: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    extended: Mapped[bool] = mapped_column(Boolean, default=False)

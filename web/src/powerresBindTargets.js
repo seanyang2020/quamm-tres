@@ -41,7 +41,7 @@ export function collectModelClasses(devices) {
 export function aggregatePowerBoundCounts(bindings) {
   const out = Object.create(null)
   for (const b of bindings || []) {
-    if (!b || !b.device_id) continue
+    if (!b || !b.device_id || b.enabled === false) continue
     const id = String(b.device_id)
     out[id] = (out[id] || 0) + 1
   }
@@ -145,7 +145,7 @@ export function filterBindTargets(devices, opts) {
       '/' +
       slotMax +
       ' · 电源已绑 ' +
-      bound
+      bound + '/3'
     if (!hasFreeSlot) label += '（无空闲槽）'
 
     rows.push({

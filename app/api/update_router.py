@@ -73,3 +73,32 @@ def get_manifest(
     if pkg is None:
         raise HTTPException(status_code=404, detail="该渠道暂无 elsb 安装包")
     return _pkg_manifest(pkg)
+
+
+@router.post("/idle-window")
+def reserve_idle_window(
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_login_or_node),
+):
+    """Only the authenticated endpoint can reserve its own restart window."""
+    from app.domain import endpoint_update
+
+    if not isinstance(identity, web_auth.NodeIdentity):
+        raise HTTPException(status_code=403, detail="需要节点凭据")
+    granted = endpoint_update.reserve(session, identity.node_id)
+    session.commit()
+    return {"granted": granted, "ttl_s": endpoint_update.WINDOW_SECONDS if granted else 0}
+
+
+@router.post("/port-identity")
+def port_identity_action(body: dict, session: Session = Depends(get_session),
+                         identity=Depends(web_auth.require_login_or_node)):
+    from app.domain import port_identity
+    from app.domain.catalog import DomainError
+    if not isinstance(identity, web_auth.NodeIdentity):
+        raise HTTPException(status_code=403, detail="需要节点凭据")
+    try:
+        return port_identity.handle(session, identity.node_id, body)
+    except DomainError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=exc.message) from exc

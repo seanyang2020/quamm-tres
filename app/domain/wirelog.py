@@ -293,17 +293,22 @@ def uart_register(session, node_id, slot, actor=None,
 
     existing = None
     if res.mac:
-        existing = session.query(Device).filter_by(mac=res.mac).first()
+        existing = _device_by_usable_mac(session, res.mac)
     if existing is None and res.sn:
         existing = session.query(Device).filter_by(sn=res.sn).first()
 
     if existing is not None:
+        from app.domain import network_identity
         device = existing
-        if res.mac:
+        if device.device_id in network_identity.active_ids(session):
+            raise DomainError("DEVICE_IN_USE", "设备在用，不能改绑")
+        if res.sn and device.sn and res.sn != device.sn:
+            raise DomainError("IDENTITY_CONFLICT", "MAC 与 SN 指向不同设备")
+        if res.mac and not device.mac:
             device.mac = res.mac
         if res.sn:
             device.sn = res.sn
-        if shell_ip:
+        if network_identity.management_ip(shell_ip) and (not device.ip or res.mac == device.mac):
             device.ip = shell_ip
         matched = "existing"
     else:
@@ -373,8 +378,17 @@ def reconcile_identity(session, node_id, slot, observed, actor=None):
     mac = observed.get("mac")
     sn = observed.get("sn")
     ip = observed.get("ip")
-    same_mac = mac and device.mac == mac
+    from app.domain import network_identity
+    from app.domain.identity import mac_match_key
+    if device.device_id in network_identity.active_ids(session):
+        session.commit()
+        return {"action": "kept", "reason": "in use"}
+    owner = _device_by_usable_mac(session, mac)
+    same_mac = owner is not None and owner.device_id == device.device_id
     same_sn = sn and device.sn == sn
+    if (same_mac and sn and device.sn and sn != device.sn) or (same_sn and owner and not same_mac):
+        session.commit()
+        return {"action": "conflict", "reason": "MAC/SN conflict"}
 
     # MAC 与 SN 都对不上 → 物理串口换位，该路转自由串口
     if not same_mac and not same_sn:
@@ -392,7 +406,8 @@ def reconcile_identity(session, node_id, slot, observed, actor=None):
     if sn and not same_sn:
         device.sn = sn
     binding.shell_mac = mac or binding.shell_mac
-    if ip and device.ip != ip:
+    alias = same_mac and mac_match_key(mac) != mac_match_key(device.mac)
+    if ip and device.ip != ip and not alias and network_identity.management_ip(ip):
         old_ip = device.ip
         device.ip = ip
         binding.shell_ip = ip
@@ -589,7 +604,10 @@ def _device_by_usable_mac(session, mac: str | None):
     ):
         if is_usable_mac(cand.mac) and mac_match_key(cand.mac) == want:
             return cand
-    return None
+    from app.models import DeviceMacAlias
+    return (session.query(Device).join(DeviceMacAlias)
+            .filter(DeviceMacAlias.mac_key == want,
+                    Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED])).first())
 
 
 def _maybe_auto_bind(session, binding, port):
@@ -613,6 +631,9 @@ def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False)
                .filter_by(node_id=node_id, slot=int(slot)).one_or_none())
     if binding is None:
         raise DomainError("WL_BINDING_NOT_FOUND", f"路 {slot} 不存在")
+    from app.domain import comres
+    if (binding.allocated_by or "").startswith("debug:") and comres._is_allocated(binding):
+        raise DomainError("PORT_BUSY", "调试租约占用中，不能改绑")
     if device_id is None:
         if not binding.shell_mac:
             raise DomainError("WL_NO_MAC", "该路无 shell MAC，无法自动匹配")
@@ -1163,31 +1184,21 @@ def create_device_from_binding(session, node_id, slot, owner=None,
     # 占位 MAC 不作匹配键；非 retired 未命中时再复用唯一 retired。
     from app.domain.comres import _reuse_retired_by_identity
     from app.domain.identity import is_usable_mac, mac_match_key
-    existing = None
-    if use_mac and is_usable_mac(use_mac):
-        mac_key = mac_match_key(use_mac)
-        if mac_key:
-            candidates = (
-                session.query(Device)
-                .filter(Device.mac.isnot(None),
-                        Device.status != DeviceStatus.RETIRED)
-                .all()
-            )
-            for cand in candidates:
-                if is_usable_mac(cand.mac) and mac_match_key(cand.mac) == mac_key:
-                    existing = cand
-                    break
+    existing = _device_by_usable_mac(session, use_mac)
+    if existing and use_sn and existing.sn and existing.sn != use_sn:
+        raise DomainError("IDENTITY_CONFLICT", "网卡与设备 SN 不一致")
     if existing is None and use_sn:
         existing = (session.query(Device)
                     .filter(Device.sn == use_sn,
                             Device.status != DeviceStatus.RETIRED).first())
-    if existing is None and use_ip:
+    from app.domain.network_identity import management_ip
+    if existing is None and use_ip and management_ip(use_ip) and not (use_sn or is_usable_mac(use_mac)):
         existing = (session.query(Device)
                     .filter(Device.ip == use_ip,
                             Device.status != DeviceStatus.RETIRED).first())
     if existing is None:
         existing = _reuse_retired_by_identity(
-            session, mac=use_mac, sn=use_sn, ip=use_ip,
+            session, mac=use_mac, sn=use_sn, ip=None if use_sn or is_usable_mac(use_mac) else use_ip,
         )
 
     now = utcnow()

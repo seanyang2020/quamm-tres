@@ -31,6 +31,8 @@ logger = logging.getLogger("quamm-tres.worker")
 def _lease_scan_job() -> None:
     session = SessionLocal()
     try:
+        from app.domain import debug
+        debug.sweep(session)
         scan = leasing.expire_scan(session)
         offer_timeout = leasing.offer_timeout_scan(session)
         heartbeat_lost = leasing.heartbeat_scan(session)

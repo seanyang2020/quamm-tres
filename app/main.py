@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.router import router as api_router
 from app.api.comres_router import router as comres_router
+from app.api.recovery_router import router as recovery_router
 from app.api.packages_router import router as packages_router
 from app.api.powerres_router import router as powerres_router
 from app.api.node_res_router import router as node_res_router
@@ -62,6 +63,7 @@ app = FastAPI(title="Quamm TRES", lifespan=lifespan)
 app.include_router(api_router)
 app.include_router(wirelog_router, prefix="/api")
 app.include_router(comres_router, prefix="/api")  # COMRes §2.7；旧 /api/wirelog 并存
+app.include_router(recovery_router, prefix="/api")
 app.include_router(packages_router, prefix="/api")  # t976 客户端安装包分发
 app.include_router(update_router, prefix="/api")  # P1 客户端自更新 manifest
 app.include_router(powerres_router, prefix="/api")  # PowerRes 电源资源域

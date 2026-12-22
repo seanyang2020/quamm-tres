@@ -296,9 +296,9 @@ def migrate(session: Session) -> None:
     if "power_res_node_cap" in inspect(session.get_bind()).get_table_names():
         _ensure_columns(session, "power_res_node_cap", _POWERRES_NODE_CAP_COLUMNS)
     _prune_powerres_change_logs(session)
-    # 0.54.48：先收敛多绑 + 刷新 label，再建 device 唯一索引（失败可降级）
+    # 允许每台设备三路，替换旧的设备唯一索引
     _dedupe_powerres_bindings(session)
-    _ensure_powerres_device_enabled_unique_index(session)
+    _ensure_powerres_slot_index(session)
     _ensure_comres_tombstone_table(session)
     _ensure_columns(session, "comres_device_tombstone", _COMRES_TOMBSTONE_KIND_COLUMNS)
     _backfill_comres_tombstones(session)
@@ -554,11 +554,11 @@ def _prune_powerres_change_logs(session: Session) -> None:
 
 
 def _dedupe_powerres_bindings(session: Session) -> None:
-    """0.54.48：同一 device_id 多条 enabled binding 收敛为 slot 最小的一条。
+    """每台设备最多保留三个不同槽位的启用绑定。
 
     - 其余 enabled=False + 禁用对应 power 端口；不删行、不清理 SerialAction（与 unbind 对齐）。
     - 同事务写完所有 binding/dedupe 事件后一次 commit。
-    - 顺手把 enabled power 口 label 重写为 ``{power_dev} CH{channel}``（幂等）。
+    - 缺失 label 时填入 ``{power_dev} CH{channel}``（幂等）。
     """
     import logging
     from collections import defaultdict
@@ -575,7 +575,7 @@ def _dedupe_powerres_bindings(session: Session) -> None:
     enabled_rows = (
         session.query(PowerResBinding)
         .filter(PowerResBinding.enabled.is_(True))
-        .order_by(PowerResBinding.device_id, PowerResBinding.slot.asc())
+        .order_by(PowerResBinding.device_id, PowerResBinding.slot.asc(), PowerResBinding.id)
         .all()
     )
     by_dev: dict[str, list] = defaultdict(list)
@@ -585,12 +585,14 @@ def _dedupe_powerres_bindings(session: Session) -> None:
     losers: list[dict] = []
     dirty = False
     for device_id, binds in by_dev.items():
-        if len(binds) <= 1:
-            continue
-        # order_by slot → 首条即 slot 最小
-        for b in binds[1:]:
+        kept = set()
+        for b in binds:
+            if len(kept) < powerres.MAX_POWER_CHANNELS and b.slot not in kept:
+                kept.add(b.slot)
+                continue
             b.enabled = False
-            powerres._disable_power_port(session, b.device_id, b.slot)
+            if b.slot not in kept:
+                powerres._disable_power_port(session, b.device_id, b.slot)
             powerres.record_change_event(
                 session, b.node_id, b.power_dev, b.channel, "binding", "dedupe",
             )
@@ -610,7 +612,7 @@ def _dedupe_powerres_bindings(session: Session) -> None:
             .all()
         )
         for b in still_enabled:
-            want = f"{b.power_dev} CH{b.channel}"
+            want = b.label or f"{b.power_dev} CH{b.channel}"
             if b.label != want:
                 b.label = want
                 dirty = True
@@ -644,38 +646,14 @@ def _dedupe_powerres_bindings(session: Session) -> None:
         )
 
 
-def _ensure_powerres_device_enabled_unique_index(session: Session) -> None:
-    """0.54.48：enabled=true 时 device_id 唯一（部分唯一索引）；失败 WARN 降级。"""
-    import logging
-
-    engine = session.get_bind()
-    if "power_res_binding" not in inspect(engine).get_table_names():
+def _ensure_powerres_slot_index(session: Session) -> None:
+    """通道按设备槽位互斥。三路上限在设备行锁内校验。"""
+    if "power_res_binding" not in inspect(session.get_bind()).get_table_names():
         return
-    indexes = {idx["name"] for idx in inspect(engine).get_indexes("power_res_binding")}
-    if "uq_power_res_binding_device_enabled" in indexes:
-        return
-
-    logger = logging.getLogger(__name__)
-    dialect = engine.dialect.name
-    if dialect == "sqlite":
-        ddl = (
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_power_res_binding_device_enabled "
-            "ON power_res_binding(device_id) WHERE enabled = 1"
-        )
-    else:
-        ddl = (
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_power_res_binding_device_enabled "
-            "ON power_res_binding(device_id) WHERE enabled IS TRUE"
-        )
-    try:
-        session.execute(text(ddl))
-        session.commit()
-    except Exception as e:  # noqa: BLE001 — 建索引失败可降级为仅应用层校验
-        session.rollback()
-        logger.warning(
-            "uq_power_res_binding_device_enabled 建索引失败，降级为仅应用层校验: %s",
-            e,
-        )
+    session.execute(text("DROP INDEX IF EXISTS uq_power_res_binding_device_enabled"))
+    session.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_power_res_device_slot "
+                         "ON power_res_binding(device_id, slot) WHERE enabled"))
+    session.commit()
 
 
 def _ensure_columns(session: Session, table: str, ddl_map: dict[str, str]) -> None:

@@ -83,7 +83,12 @@ def run_patrol_round(
     l3 = suspect = offline = 0
     failures: list[dict] = []
 
-    for d in devices:
+    for did in [item.device_id for item in devices]:
+        # 巡检可能持续数分钟，按当前接线及租约重新判断，避免使用轮次开始时的旧状态。
+        d = session.get(Device, did, populate_existing=True)
+        if d is None or d.status in (DeviceStatus.RETIRED, DeviceStatus.IGNORED):
+            continue
+        before = (d.ip, d.adb_port, d.status, d.locked, d.last_probe_at)
         # 双通道设备（source=serial 或已挂串口）：ADB 优先，失败回落串口。
         # 这样「串口先建机、后补 ADB」和「已有设备补挂串口」都能判活。
         has_serial = (
@@ -92,7 +97,7 @@ def run_patrol_round(
             .first()
         ) is not None
         from app.domain import serial_link
-        adb_ok = False
+        adb_ok = None
         if serial_link.serial_required(d) or d.source == "serial" or has_serial:
             result = None
             if d.ip:
@@ -100,8 +105,8 @@ def run_patrol_round(
                     d.ip, d.adb_port or 5555,
                     timeout=settings.probe_timeout_seconds,
                 )
-                if adb.reachable_l3:
-                    adb_ok = True
+                adb_ok = adb.reachable_l3
+                if adb_ok:
                     result = adb
             if result is None:
                 result = _serial_device_result(session, d)
@@ -137,6 +142,10 @@ def run_patrol_round(
                     session, actor="system", action="pending_knock_recover",
                     device_id=d.device_id, detail=knock_detail,
                 )
+        d = session.get(Device, did, populate_existing=True)
+        if d is None or (d.ip, d.adb_port, d.status, d.locked, d.last_probe_at) != before:
+            session.rollback()
+            continue
         d.last_probe_at = utcnow()
         # v0.14：真实设备探测顺带读到的固件版本回填（读不到则保留原值）
         probed_version = (result.extra or {}).get("firmware_version")
@@ -148,11 +157,9 @@ def run_patrol_round(
         if probed_project:
             d.project_name = probed_project
         _persist_eng_config(d, result)
-        if adb_ok:
-            import json
-            data = serial_link._json_obj(d.eng_config) or {}
-            data["adb_verified_at"] = d.last_probe_at.isoformat()
-            d.eng_config = json.dumps(data, ensure_ascii=False)
+        if adb_ok is not None or d.source == "real":
+            verified = result.reachable_l3 if adb_ok is None else adb_ok
+            serial_link.record_adb_probe(d, d.last_probe_at if verified else None)
 
         if result.reachable_l3:
             d.health_level = HealthLevel.L3
@@ -194,6 +201,9 @@ def run_patrol_round(
                     else:
                         offline += 1
             failures.append({"device_id": d.device_id, "level": result.level, "fails": d.consecutive_failures})
+
+        # 通知等操作会触发 flush。进入下一台的网络 I/O 前必须释放 SQLite 写锁。
+        session.commit()
 
     ended = utcnow()
     run = PatrolRun(

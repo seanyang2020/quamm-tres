@@ -54,12 +54,24 @@ def _ttl_minutes(session: Session, expected_minutes: int | None) -> int:
 
 
 def count_active_leases(session: Session, principal_id: int) -> int:
-    return (
+    from app.domain import debug
+    return debug.active(session).filter_by(principal_id=principal_id).count() + (
         session.query(func.count(Lease.lease_id))
         .filter(Lease.principal_id == principal_id, Lease.state.in_(LeaseState.ACTIVE))
         .scalar()
         or 0
     )
+
+
+def _serial_channels(session, lease):
+    if not lease or lease.state != LeaseState.GRANTED:
+        return []
+    from app.domain import bundle
+    try:
+        return bundle.device_bundle(session, lease.device_id)["channels"]["serial"]
+    except Exception:
+        logger.exception("串口资源查询失败")
+        return []
 
 
 def _lease_dict(lease: Lease, device: Device | None = None) -> dict:
@@ -382,6 +394,8 @@ def _offer_to(session: Session, device: Device, entry: QueueEntry) -> Lease:
     now = utcnow()
     ttl = int(get_runtime_value(session, "lease_ttl_minutes"))
     offer_window = int(get_runtime_value(session, "offer_window_seconds"))
+    from app.domain.endpoint_update import require_device_available
+    require_device_available(session, device.device_id)
     lease = Lease(
         lease_id=new_lease_id(),
         device_id=device.device_id,
@@ -472,6 +486,8 @@ def _serial_access_public(res: dict) -> dict:
 
 
 def _reclaim(session: Session, lease: Lease, new_state: str, end_reason: str, actor: str) -> None:
+    from app.domain import lease_serial
+    lease_serial.lifecycle(session, lease, "release")
     lease.state = new_state
     lease.released_at = utcnow()
     lease.end_reason = end_reason
@@ -535,6 +551,8 @@ def _grant_if_free(
     """设备空闲时签发 GRANTED 租约；调用方负责 commit / IntegrityError 回退。"""
     now = utcnow()
     origin_norm = (origin or "agent").strip()[:16] or "agent"
+    from app.domain.endpoint_update import require_device_available
+    require_device_available(session, device.device_id)
     lease = Lease(
         lease_id=new_lease_id(),
         device_id=device.device_id,
@@ -798,7 +816,8 @@ def apply(
             .first()
         )
         if existing is not None:
-            return {"state": "GRANTED", "lease": _lease_dict(existing)}
+            return {"state": "GRANTED", "lease": _lease_dict(existing),
+                    "serial_channels": _serial_channels(session, existing)}
 
     # v0.26：指定设备先做 ACL 裁决；若处于 pending/未就绪，再重新探测 + 敲门拉起，不直接拒绝。
     if target_type == "device":
@@ -935,14 +954,7 @@ def apply(
                     "串口已开通：用 serial_access.token 直连日志机（MCP Bearer / raw TCP login）。"
                     "丢了再调 res_serial_token(lease_id) 重取。"
                 )
-            # v0.42：COMRes 串口通道随租约一起返回（ADB 不通时可直接用同一台设备的 COM）
-            try:
-                from app.domain import bundle as bundle_svc
-
-                result["serial_channels"] = bundle_svc.device_bundle(
-                    session, device.device_id)["channels"]["serial"]
-            except Exception:  # noqa: BLE001 - 资源包是附加信息，不影响发租
-                result["serial_channels"] = []
+            result["serial_channels"] = _serial_channels(session, lease)
             # v0.14：版本门禁只拦 X/Y；未知版本放行但警告，patch 落后仅提示
             state = (verdict or {}).get("state")
             if state == "UNKNOWN_VERSION":
@@ -978,6 +990,9 @@ def renew(session: Session, auth: AuthContext, lease_id: str, extra_minutes: int
     与 heartbeat 一致：宽限期内恢复 GRANTED；expires_at 受 lease_max 绝对上限约束。
     审计 action 仍记 renew（不记 heartbeat）。
     """
+    if lease_id.startswith("DL-"):
+        from app.domain import debug
+        return debug.extend(session, auth, lease_id, extra_minutes)
     lease = session.get(Lease, lease_id)
     if lease is None:
         raise DomainError("NOT_FOUND", f"lease {lease_id} not found")
@@ -995,6 +1010,8 @@ def renew(session: Session, auth: AuthContext, lease_id: str, extra_minutes: int
     lease.state = LeaseState.GRANTED  # 宽限期内续约恢复 ACTIVE
     audit.record(session, actor=auth.email, action="renew", device_id=lease.device_id, lease_id=lease_id)
     session.commit()
+    from app.domain import lease_serial
+    lease_serial.lifecycle(session, lease, "extend")
     return {"lease_id": lease_id, "state": lease.state, "expires_at": lease.expires_at.isoformat()}
 
 
@@ -1005,6 +1022,9 @@ def heartbeat(
     """Agent 显式确认仍在使用（v0.18）。心跳即续约：刷新 last_heartbeat_at 并顺延 TTL，
     受 lease_max 绝对上限约束；宽限期内心跳恢复 GRANTED。
     """
+    if lease_id.startswith("DL-"):
+        from app.domain import debug
+        return debug.extend(session, auth, lease_id)
     lease = session.get(Lease, lease_id)
     if lease is None:
         raise DomainError("NOT_FOUND", f"lease {lease_id} not found")
@@ -1031,6 +1051,8 @@ def heartbeat(
         device_id=lease.device_id, lease_id=lease_id,
     )
     session.commit()
+    from app.domain import lease_serial
+    lease_serial.lifecycle(session, lease, "extend")
     return {
         "lease_id": lease_id, "state": lease.state,
         "last_heartbeat_at": now.isoformat(),
@@ -1041,6 +1063,9 @@ def heartbeat(
 
 
 def release(session: Session, auth: AuthContext, lease_id: str, reason: str | None = None) -> dict:
+    if lease_id.startswith("DL-"):
+        from app.domain import debug
+        return debug.release(session, auth, lease_id)
     lease = session.get(Lease, lease_id)
     if lease is None:
         raise DomainError("NOT_FOUND", f"lease {lease_id} not found")
@@ -1094,6 +1119,10 @@ def force_release_credential_leases(
         .all()
     )
     released: list[str] = []
+    from app.domain import debug
+    for item in debug.active(session).filter_by(credential_id=credential_id).all():
+        debug._close(session, item, actor, LeaseState.FORCED)
+        released.append(item.lease_id)
     for lease in leases:
         holder_email = lease.principal.email if lease.principal else None
         _reclaim(session, lease, LeaseState.FORCED, "credential_revoked", actor=actor)
@@ -1121,7 +1150,8 @@ def my_leases(session: Session, auth: AuthContext) -> list[dict]:
         .order_by(Lease.created_at)
         .all()
     )
-    return [_lease_dict(l) for l in leases]
+    from app.domain import debug
+    return [_lease_dict(l) for l in leases] + debug.mine(session, auth)
 
 
 def ticket(session: Session, auth: AuthContext, ticket_id: str) -> dict:
@@ -1143,7 +1173,8 @@ def ticket(session: Session, auth: AuthContext, ticket_id: str) -> dict:
             entry.state = QueueState.GRANTED
             audit.record(session, actor=auth.email, action="confirm", device_id=lease.device_id if lease else None, lease_id=entry.lease_id)
             session.commit()
-            return {"state": "GRANTED", "ticket_id": ticket_id, "lease": _lease_dict(lease) if lease else None}
+            return {"state": "GRANTED", "ticket_id": ticket_id, "serial_channels": _serial_channels(session, lease),
+                "lease": _lease_dict(lease) if lease else None}
         else:
             # offer 超时：取消并顺延下一位
             _handle_offer_timeout(session, entry)
@@ -1154,7 +1185,8 @@ def ticket(session: Session, auth: AuthContext, ticket_id: str) -> dict:
         return {"state": "QUEUED", "ticket_id": ticket_id, "position": position(session, entry)}
     if entry.state == QueueState.GRANTED:
         lease = session.query(Lease).filter(Lease.lease_id == entry.lease_id).first()
-        return {"state": "GRANTED", "ticket_id": ticket_id, "lease": _lease_dict(lease) if lease else None}
+        return {"state": "GRANTED", "ticket_id": ticket_id, "serial_channels": _serial_channels(session, lease),
+                "lease": _lease_dict(lease) if lease else None}
     return {"state": entry.state, "ticket_id": ticket_id}
 
 

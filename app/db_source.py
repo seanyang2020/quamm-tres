@@ -326,6 +326,18 @@ def _lan_to_http(spec: str) -> str | None:
     raw = (spec or "").strip()
     if not raw:
         return None
+    # Jenkins 的 versions 共享即站点根。只处理已配置源主机的共享路径。
+    share = raw.replace("\\", "/")
+    if share.lower().startswith("smb://"):
+        share = share[6:]
+    host, _, path = share.lstrip("/").partition("/")
+    if path.startswith("versions/"):
+        for source in get_sources().values():
+            parsed = urlparse(source)
+            if parsed.netloc.lower() == host.lower():
+                return _ensure_trailing_slash(
+                    f"{parsed.scheme}://{parsed.netloc}/" + path[len("versions/"):]
+                )
     # smb://host/path
     if raw.lower().startswith("smb://"):
         rest = raw[6:].lstrip("/")

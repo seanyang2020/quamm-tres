@@ -9,7 +9,7 @@ import re
 from sqlalchemy.orm import Session
 
 from app.constants import DeviceStatus
-from app.models import Device
+from app.models import Device, DeviceMacAlias
 
 # 工厂占位等显式 denylist（归一化 12 位 hex，无冒号）
 _PLACEHOLDER_MAC_DENYLIST = frozenset({
@@ -139,6 +139,15 @@ def match_device_by_identity(
         )
         for dev in rows:
             if is_usable_mac(dev.mac) and mac_match_key(dev.mac) == want:
+                return dev, "mac"
+
+        alias = session.get(DeviceMacAlias, want)
+        if alias:
+            dev = session.get(Device, alias.device_id)
+            if dev and dev.status not in (DeviceStatus.IGNORED, DeviceStatus.RETIRED):
+                if sn_raw and dev.sn and dev.sn != sn_raw:
+                    from app.domain.catalog import DomainError
+                    raise DomainError("IDENTITY_CONFLICT", "网卡别名与设备 SN 冲突")
                 return dev, "mac"
 
     # ---- 活体：SN ----

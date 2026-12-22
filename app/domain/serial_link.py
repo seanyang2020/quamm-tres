@@ -140,14 +140,36 @@ def best_link(rows):
     return min(rows, key=rank, default=(None, None))
 
 
+def record_adb_probe(device: Device, verified_at: datetime | None) -> None:
+    data = _json_obj(device.eng_config) or {}
+    before = data.copy()
+    if device.ip and verified_at:
+        data.update(adb_verified_at=verified_at.isoformat(), adb_verified_ip=device.ip,
+                    adb_verified_port=device.adb_port or 5555)
+    else:
+        for key in ("adb_verified_at", "adb_verified_ip", "adb_verified_port"):
+            data.pop(key, None)
+    if data != before:
+        device.eng_config = json.dumps(data, ensure_ascii=False)
+
+
+def adb_verified_recently(device: Device) -> bool:
+    data = _json_obj(device.eng_config) or {}
+    stamp = data.get("adb_verified_at")
+    if not device.ip or not isinstance(stamp, str) or not _is_fresh(_parse_ts(stamp)):
+        return False
+    if "adb_verified_ip" not in data and "adb_verified_port" not in data:
+        # 旧数据库只有时间戳，仍沿用严格匹配，直至下一次巡检。
+        return bool(device.last_probe_at and stamp == device.last_probe_at.isoformat())
+    return (data.get("adb_verified_ip") == device.ip
+            and data.get("adb_verified_port") == (device.adb_port or 5555))
+
+
 def serial_required(device):
     origin = device.register_channel == "comres_tcp" or "comres_origin" in (_json_obj(device.eng_config) or {})
     if device.source != "serial" and not origin:
         return False
-    return not (device.ip and device.last_probe_at and _is_fresh(device.last_probe_at)
-                and (_json_obj(device.eng_config) or {}).get("adb_verified_at")
-                == device.last_probe_at.isoformat())
-
+    return not adb_verified_recently(device)
 
 def can_apply(session, device):
     return not serial_required(device) or any(
@@ -295,7 +317,12 @@ def maybe_recover_binding_device(
 
 
 def device_status_reason(session: Session, device: Device, rows=None) -> str:
-    """设备详情 status_reason 枚举。"""
+    if adb_verified_recently(device):
+        return STATUS_REASON_OK
+    return serial_status_reason(session, device, rows)
+
+
+def serial_status_reason(session: Session, device: Device, rows=None) -> str:
     if rows is None:
         rows = links(session, device.device_id)
     binding, node = best_link(rows)
@@ -579,7 +606,7 @@ def apply_hub_probe_cache_to_device(
     else:
         # probe 失败：链路 ok 时不降 offline；只记原因
         device.last_probe_error = f"hub_cache:{status or 'unknown'}"[:512]
-        if not link_ok:
+        if not link_ok and not adb_verified_recently(device):
             device.health_level = HealthLevel.L0
         elif (device.health_level or "") == HealthLevel.L0:
             device.health_level = HealthLevel.L3
@@ -630,8 +657,12 @@ def apply_fingerprint_fields(device: Device, fingerprint: dict) -> None:
         device.mac = str(ident["mac"]).strip().lower()
     if ident.get("sn") and not device.sn:
         device.sn = str(ident["sn"]).strip()
-    if ident.get("ip") and not device.ip:
-        device.ip = str(ident["ip"]).strip()
+    from app.domain.network_identity import management_ip, select_network
+    port = {"fingerprint": fingerprint}
+    select_network(port)
+    observed_ip = port.get("ip", ident.get("ip"))
+    if management_ip(observed_ip) and not device.ip:
+        device.ip = observed_ip
     project = system.get("project")
     if project and not device.project_name:
         device.project_name = str(project).strip()

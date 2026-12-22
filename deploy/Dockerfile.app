@@ -11,6 +11,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app/ ./app/
+COPY qm10xd_uboot_ota_kit/ ./qm10xd_uboot_ota_kit/
 COPY VERSION ./VERSION
 COPY --from=frontend /src/web/dist ./web/dist
 EXPOSE 9100

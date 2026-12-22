@@ -1,10 +1,14 @@
 <script setup>
+import DebugResources from './DebugResources.vue'
+function deviceReasonText(reason) {
+  return ({ no_binding: "未绑定串口", node_offline: "串口节点离线", link_unknown: "链路尚未验证", endpoint_unreachable: "端点不可达", probe_no_response: "探测无响应", probe_failed: "探测失败" })[reason] || reason
+}
+
 import { ref, reactive, computed, watch, onMounted, onUnmounted, h } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   SLOT_MAX as PR_SLOT_MAX,
   collectModelClasses,
-  aggregatePowerBoundCounts,
   filterBindTargets,
 } from './powerresBindTargets.js'
 import {
@@ -2783,8 +2787,13 @@ function comresReachLabel(row) {
   if (!row || row.reach_ok == null || row.reach_checked_at == null) {
     return { text: '未测', ok: null, tip: '尚未做 TRES→endpoint 探测' }
   }
+  const checked = (row.endpoint || '') + ' · 探测时间 ' + formatLocal(row.reach_checked_at)
+  if (row.health_state === 'stale') {
+    const last = row.reach_ok ? '可连' : '不可达'
+    return { text: '已过期（上次' + last + '）', ok: null, tip: checked + ' · 等待节点重新上报' }
+  }
   if (row.reach_ok === true) {
-    return { text: '✓ 可连', ok: true, tip: (row.endpoint || '') + ' ok' }
+    return { text: '✓ 可连', ok: true, tip: checked }
   }
   const err = row.reach_error || 'error'
   const map = {
@@ -2794,7 +2803,7 @@ function comresReachLabel(row) {
     dns: '✗ DNS',
   }
   const text = map[err] || ('✗ ' + err)
-  const tip = (row.endpoint || '') + ' · ' + err
+  const tip = checked + ' · ' + err
   return { text, ok: false, tip }
 }
 
@@ -3470,7 +3479,7 @@ const prBindDlg = reactive({
   location: '',
   driver: '',
 })
-/** 当前节点 powerres bindings 按 device_id 聚合的已绑数 */
+/** 跨节点按 device_id 统计启用的电源绑定 */
 const prBindPowerCounts = ref({})
 /** 通道级「重启测试」对话框（进程内单例：同一时刻只允许一条） */
 const prRebootDlg = reactive({
@@ -4425,6 +4434,35 @@ async function enterDevicePage(deviceId) {
   await refreshDevicePage()
 }
 
+const networkSaving = ref(false)
+async function updateNetworkIdentity(action, row) {
+  const d = devicePage.value
+  if (!d || networkSaving.value) return
+  const merge = action === 'merge'
+  const alias = action === 'alias'
+  const target = merge && !row.placeholder ? row.device_id : d.device_id
+  const source = target === d.device_id ? row.device_id : d.device_id
+  const message = merge
+    ? `保留 ${target}，将 ${source} 的串口、电源和 MAC 别名归入此设备，并退役重复记录。请核对两张网卡确实属于同一块板。历史记录保留在原 ID 下。`
+    : alias ? `确认 ${row.mac} 属于此设备？确认后此地址可单独用于匹配设备。请先排除随机 MAC 或多设备共用的地址。`
+    : `将 ${row.iface}（${row.mac}）设为主网卡，旧 MAC 保留为别名。ADB 地址保持不变。`
+  try {
+    await ElMessageBox.confirm(message, merge ? '合并设备' : alias ? '确认别名' : '设置主网卡', {
+      type: 'warning', confirmButtonText: merge ? '确认合并' : '确定', cancelButtonText: '取消',
+    })
+    networkSaving.value = true
+    await api('/api/devices/' + encodeURIComponent(target) + '/network-identity', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(merge ? { action, source } : { action, mac: row.mac }),
+    })
+    ElMessage.success(merge ? '已合并，保留 ' + target : alias ? '别名已确认' : '主网卡已更新')
+    await enterDevicePage(target)
+    await loadDevices()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '操作失败')
+  } finally { networkSaving.value = false }
+}
+
 async function refreshDevicePage() {
   const id = devicePageId.value
   if (!id) return
@@ -5013,6 +5051,7 @@ async function runDeviceSerialAction(deviceId, actionKey, opts) {
   if (deviceActionBusy[busyKey]) return
   const holdMs = (opts && opts.hold_ms != null) ? Number(opts.hold_ms) : Number(deviceHoldMs.value) || 3000
   const body = {
+    slot: opts?.slot,
     action_key: actionKey,
     wait_ms: 3000,
     dry_run: false,
@@ -5053,6 +5092,18 @@ async function runDeviceSerialAction(deviceId, actionKey, opts) {
     if (e === 'cancel' || (e && e.message === 'cancel')) return
     const code = (e && e.code) || ''
     let tip = String((e && e.message) || e)
+    if (code === 'POWER_SLOT_REQUIRED' && !body.slot && e.detail?.ports?.length) {
+      const ports = e.detail.ports
+      const names = ports.map(p => p.slot + ' · ' + (p.label || '电源')).join('，')
+      try {
+        const { value } = await ElMessageBox.prompt(names, '选择 ' + actionKey + ' 的槽位', {
+          inputValidator: v => ports.some(p => String(p.slot) === v) || '请输入列出的槽位号',
+        })
+        deviceActionBusy[busyKey] = false
+        await runDeviceSerialAction(deviceId, actionKey, { ...opts, slot: Number(value) })
+      } catch { /* 取消 */ }
+      return
+    }
     if (code === 'SERIAL_BUSY') {
       const holder = e.detail && (e.detail.holder || e.detail.held_by)
       tip = holder ? ('通道被 ' + holder + ' 占用') : ('SERIAL_BUSY：' + tip)
@@ -5090,7 +5141,7 @@ async function doDeviceCapPower(item, actionKey) {
       )
     } catch (e) { return }
   }
-  await runDeviceSerialAction(id, actionKey, { scope, hold_ms: holdForAction })
+  await runDeviceSerialAction(id, actionKey, { scope, slot: item?.slot ?? item?.source?.slot, hold_ms: holdForAction })
 }
 
 async function doDeviceCapAction(item, action) {
@@ -5116,6 +5167,7 @@ async function doDeviceCapAction(item, action) {
   }
   try { await ensureDeviceLease(id) } catch (e) { return }
   await runDeviceSerialAction(id, key, {
+    slot: item?.slot,
     scope: (item && item.id) || key,
     okText: action.display_name || key,
   })
@@ -5676,6 +5728,7 @@ async function runPrSerialAction(row, actionKey, opts) {
   if (prActionBusy[k]) return
   const holdMs = prGetHoldMs(row)
   const body = {
+    slot: prBoundSlot(row),
     action_key: actionKey,
     wait_ms: 3000,
     dry_run: false,
@@ -6450,9 +6503,7 @@ async function loadPrBindPowerCounts() {
   }
   prBindDlg.bindingsLoading = true
   try {
-    const raw = await api('/api/powerres/bindings?node_id=' + encodeURIComponent(nid))
-    const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.bindings) ? raw.bindings : [])
-    prBindPowerCounts.value = aggregatePowerBoundCounts(list)
+    prBindPowerCounts.value = await api('/api/powerres/binding-counts')
   } catch (e) {
     prBindPowerCounts.value = {}
     if (prIsUnsupportedStatus(e && e.status)) {
@@ -6480,6 +6531,7 @@ function openPrBind(row) {
     ElMessage.warning('无法绑定：通道离线')
     return
   }
+  prBindDlg.originalDeviceId = prBoundDeviceId(row)
   prBindDlg.power_dev = row.power_dev || ''
   prBindDlg.name = row.name || ''
   prBindDlg.com = row.com || ''
@@ -7627,6 +7679,7 @@ const legendRole = [
       <!-- 设备中心（默认页；旧看板路由已重定向至此） -->
       <div v-if="active === 'devices'">
         <div class="device-status-bar">
+          <DebugResources :api="api" :admin="me?.role === 'admin'" />
           <span>
             上次全量巡检 {{ dashboard && dashboard.last_patrol ? formatLocalHm(dashboard.last_patrol.ended_at) : '—' }}
             · 最近快轮询 {{ dashboard && dashboard.last_recover_patrol ? formatLocalHm(dashboard.last_recover_patrol.ended_at) : '—' }}
@@ -8179,6 +8232,50 @@ const legendRole = [
                 <el-descriptions-item label="原始版本">{{ devicePage.os_version || '—' }}</el-descriptions-item>
                 <el-descriptions-item label="归一化版本">{{ devicePage.firmware_version || '—' }}</el-descriptions-item>
               </el-descriptions>
+              <section v-if="devicePage.network_identity?.manual" style="margin-top:16px">
+                <strong>端侧人工矫正</strong>
+                <el-descriptions :column="2" border size="small">
+                  <el-descriptions-item v-for="(value, key) in devicePage.network_identity.manual" :key="key"
+                    :label="({name:'名称', model:'型号', note:'备注', iface:'网卡', os:'系统', sn:'SN', mac:'MAC', ip:'IP', uname:'uname'})[key] || key">{{ value }}</el-descriptions-item>
+                </el-descriptions>
+              </section>
+              <section v-if="devicePage.network_identity?.interfaces?.length" style="margin-top:16px">
+                <strong>网络接口</strong>
+                <span class="comres-muted" style="margin-left:10px">ADB 地址独立管理</span>
+                <el-table :data="devicePage.network_identity.interfaces" size="small" style="margin-top:6px">
+                  <el-table-column label="接口" width="85">
+                    <template #default="{ row }">{{ row.iface || '—' }}</template>
+                  </el-table-column>
+                  <el-table-column prop="mac" label="MAC" min-width="150" />
+                  <el-table-column label="观测 IP" min-width="125">
+                    <template #default="{ row }">{{ row.ip || '—' }}</template>
+                  </el-table-column>
+                  <el-table-column label="身份" min-width="155">
+                    <template #default="{ row }">
+                      <el-tag size="small" :type="row.primary ? 'primary' : row.confirmed ? 'success' : 'info'">
+                        {{ row.wired ? '按接线登记' : row.primary ? '主网卡' : row.confirmed ? '已确认别名' : '仅观测' }}
+                      </el-tag>
+                      <span v-if="row.local" class="comres-muted"> 本地管理地址</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column v-if="me.role === 'admin'" width="105">
+                    <template #default="{ row }">
+                      <el-button v-if="!row.primary && row.confirmed" type="primary" link size="small"
+                        :disabled="networkSaving" @click="updateNetworkIdentity('primary', row)">设为主网卡</el-button>
+                      <el-button v-else-if="!row.wired && !row.confirmed && !devicePage.network_identity.candidates.length"
+                        type="primary" link size="small" :disabled="networkSaving"
+                        @click="updateNetworkIdentity('alias', row)">确认别名</el-button>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <el-alert v-for="peer in devicePage.network_identity.candidates" :key="peer.device_id"
+                  style="margin-top:8px" type="warning" :closable="false" show-icon title="同一次探测命中其他设备，请核对">
+                  <el-button link type="primary" @click="enterDevicePage(peer.device_id)">{{ peer.name || peer.device_id }}</el-button>
+                  {{ peer.mac }} · {{ peer.ip || '无 IP' }} · {{ peer.status }}
+                  <el-button v-if="me.role === 'admin' && (peer.placeholder || devicePage.network_identity.placeholder)"
+                    size="small" :disabled="networkSaving" @click="updateNetworkIdentity('merge', peer)">合并设备</el-button>
+                </el-alert>
+              </section>
               <el-collapse style="margin-top:12px">
                 <el-collapse-item name="fw-identity">
                   <template #title>
@@ -8678,7 +8775,8 @@ const legendRole = [
                 </el-descriptions-item>
                 <el-descriptions-item label="最近在线">{{ devicePage.last_seen_at ? formatLocal(devicePage.last_seen_at) : '—' }}</el-descriptions-item>
                 <el-descriptions-item label="串口可用">{{ devicePage.serial_openable ? '是' : '否' }}（{{ devicePage.serial_ports || 0 }}）</el-descriptions-item>
-                <el-descriptions-item v-if="devicePage.status_reason && devicePage.status_reason !== 'ok'" label="状态原因">{{ ({ no_binding: "未绑定串口", node_offline: "串口节点离线", link_unknown: "链路尚未验证", endpoint_unreachable: "端点不可达", probe_no_response: "探测无响应", probe_failed: "探测失败" })[devicePage.status_reason] || devicePage.status_reason }}</el-descriptions-item>
+                <el-descriptions-item v-if="devicePage.status_reason && devicePage.status_reason !== 'ok'" label="状态原因">{{ deviceReasonText(devicePage.status_reason) }}</el-descriptions-item>
+                <el-descriptions-item v-if="devicePage.status_reason === 'ok' && devicePage.serial_status_reason && devicePage.serial_status_reason !== 'ok'" label="串口状态">{{ deviceReasonText(devicePage.serial_status_reason) }}</el-descriptions-item>
                 <el-descriptions-item label="电源绑定">{{ (devicePowerBindings || []).length }} 路</el-descriptions-item>
               </el-descriptions>
             </el-card>
@@ -9249,7 +9347,7 @@ const legendRole = [
             </el-descriptions-item>
             <el-descriptions-item label="最近心跳">
               <span :style="wlHeartbeatTimedOut(wlDetail) ? 'color:var(--el-color-danger)' : ''">
-                {{ wlDetail.last_heartbeat_at || '—' }}
+                {{ wlDetail.last_heartbeat_at ? formatLocal(wlDetail.last_heartbeat_at) : '—' }}
                 <span v-if="wlDetail.last_heartbeat_at" class="comres-muted">（{{ formatHeartbeatAge(wlDetail) }}）</span>
               </span>
               <el-tag v-if="wlHeartbeatTimedOut(wlDetail)" size="small" type="danger" style="margin-left:6px">超时</el-tag>
@@ -9398,7 +9496,7 @@ const legendRole = [
                         :type="fpVerdictMeta(row.fp_verdict).type">
                   指纹 {{ fpVerdictMeta(row.fp_verdict).text }}
                 </el-tag>
-                <el-tooltip v-if="row.reach_ok === false"
+                <el-tooltip v-if="comresReachLabel(row).ok === false"
                             :content="row.reach_error || 'unreachable'" placement="top">
                   <el-tag size="small" type="danger" style="margin-left:4px">不可达</el-tag>
                 </el-tooltip>
@@ -9561,7 +9659,7 @@ const legendRole = [
                         :type="fpVerdictMeta(row.fp_verdict).type">
                   指纹 {{ fpVerdictMeta(row.fp_verdict).text }}
                 </el-tag>
-                <el-tooltip v-if="row.reach_ok === false"
+                <el-tooltip v-if="comresReachLabel(row).ok === false"
                             :content="row.reach_error || 'unreachable'" placement="top">
                   <el-tag size="small" type="danger" style="margin-left:4px">不可达</el-tag>
                 </el-tooltip>
@@ -10387,6 +10485,7 @@ const legendRole = [
                 </template>
                 <el-option
                   v-for="d in prDeviceOptions"
+                  :disabled="d.powerBound >= 3 && d.device_id !== prBindDlg.originalDeviceId"
                   :key="d.device_id"
                   :label="d.label"
                   :value="d.device_id"

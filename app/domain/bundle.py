@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from app.domain import comres
+from app.domain import comres, lease_serial, qm10xd
 from app.models import Device, Lease, LeaseState, ProductType, WireLogNode
 
 _ACTIVE = tuple(sorted(LeaseState.ACTIVE))
@@ -19,6 +19,7 @@ def _serial_channel(item: dict, lease_id: str | None = None) -> dict:
     node = item.get("node_id")
     return {
         "channel": "serial",
+        "capabilities": item.get("serial_control") or {},
         "com": item.get("com"),
         "com_key": item.get("com_key"),
         "endpoint": item.get("tcp_port") and item.get("node_ip")
@@ -84,8 +85,8 @@ def _active_lease(session: Session, device_id: str) -> dict | None:
 def build_bundles(session: Session) -> dict:
     """全量设备资源包视图（Web 与 MCP 共用）。"""
     resources = comres.list_resources(session)
-    node_names = {
-        n.node_id: (n.display_name or n.node_id)
+    nodes = {
+        n.node_id: n
         for n in session.query(WireLogNode).all()
     }
     by_device: dict[str, list[dict]] = {}
@@ -93,7 +94,11 @@ def build_bundles(session: Session) -> dict:
         for item in resources.get(bucket, []):
             dev = item.get("bound_device_id") or item.get("device_id")
             if dev:
-                item = {**item, "node_display_name": node_names.get(item.get("node_id"))}
+                node = nodes.get(item.get("node_id"))
+                item = {**item, "node_display_name": node.display_name if node else None}
+                if bucket == "bound" and item.get("auth_status") in ("approved", "none"):
+                    item["serial_control"] = lease_serial.capabilities(
+                        node, item.get("com"), item.get("endpoint"))
                 by_device.setdefault(dev, []).append(item)
 
     devices = (
@@ -112,6 +117,10 @@ def build_bundles(session: Session) -> dict:
             _serial_channel(x, lease["lease_id"] if lease else None)
             for x in by_device.get(d.device_id, [])
         ]
+        for channel in serials:
+            recovery = qm10xd.device_hint(d, channel)
+            if recovery:
+                channel["recovery"] = recovery
         bundles.append({
             "device_id": d.device_id,
             "identity": {

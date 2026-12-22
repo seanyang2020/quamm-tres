@@ -124,6 +124,15 @@ def inventory_delete(
     )
 
 
+@router.get("/binding-counts")
+def binding_counts(session: Session = Depends(get_session), _id=Depends(web_auth.require_login)):
+    """Count enabled channels across nodes, matching the device-wide limit."""
+    from sqlalchemy import func
+    from app.models import PowerResBinding
+    return dict(session.query(PowerResBinding.device_id, func.count(PowerResBinding.id))
+                .filter_by(enabled=True).group_by(PowerResBinding.device_id).all())
+
+
 @router.get("/bindings")
 def bindings(
     node_id: str = Query(...),

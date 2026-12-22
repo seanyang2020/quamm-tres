@@ -1,0 +1,986 @@
+"""Standalone debug devices. Physical ownership stays in COMRes and PowerRes."""
+
+import logging
+import re
+from urllib.parse import urlsplit
+import hashlib
+import json
+import secrets
+from datetime import timedelta
+
+from sqlalchemy import update, func
+from app.constants import LeaseState
+from app.domain import (
+    audit,
+    comres,
+    comres_apply,
+    endpoint_update,
+    lease_serial,
+    node_res,
+    powerres,
+    powerres_lease,
+)
+from app.domain.catalog import DomainError
+from app.domain.comres_prune import node_effectively_online
+from app.models import (
+    Credential,
+    DebugInvite,
+    Principal,
+    DebugLease,
+    DeviceSerialPort,
+    PowerResBinding,
+    PowerResInventory,
+    PowerResLease,
+    WireLogNode,
+    WireLogPortBinding,
+)
+from app.runtime_config import get_runtime_value
+from app.utils import utcnow
+
+SERIAL = node_res.KIND_TCP_COM
+POWER = node_res.KIND_POWERCOM
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def require(ok, message, code="DEBUG_CONFLICT"):
+    if not ok:
+        raise DomainError(code, message)
+
+
+def _resource(node, row):
+    if isinstance(row, WireLogPortBinding):
+        item = dict(
+            kind=SERIAL,
+            key=row.com_name,
+            slot=row.slot,
+            tcp_port=row.tcp_port,
+            source=dict(node_id=node.node_id, node_ip=node.ip, slot=row.slot),
+            baud=row.baud,
+            com=row.com_name,
+            capabilities=lease_serial.capabilities(node, row.com_name, row.endpoint),
+        )
+        if item["capabilities"]:
+            item["capabilities"]["tools"].append("res_debug_read")
+        control = lease_serial._control(node, row.com_name, row.endpoint)
+        fingerprint = control[0] if control else None
+    else:
+        item = dict(
+            kind=POWER,
+            key=node_res.powercom_key(row.power_dev, row.channel),
+            power_dev=row.power_dev,
+            channel=row.channel,
+            label=row.name,
+            com=row.com,
+        )
+        fingerprint = row.driver
+    item.update(
+        node_id=node.node_id, node_name=node.display_name, endpoint=row.endpoint
+    )
+    # A stale selection must not follow a changed adapter, slot or TCP endpoint.
+    identity = [
+        node.node_id,
+        item["kind"],
+        row.id,
+        item["key"],
+        row.endpoint,
+        item.get("slot"),
+        item.get("tcp_port"),
+        item.get("com"),
+        fingerprint,
+    ]
+    item["resource_id"] = digest(json.dumps(identity))[:32]
+    return item
+
+
+def _inventory(session, nodes=None, owner=None):
+    auth_map = comres_apply.auth_status_by_node(session)
+    q = session.query(WireLogNode).filter_by(status="online")
+    if nodes is not None:
+        q = q.filter(WireLogNode.node_id.in_(nodes))
+    live = {
+        n.node_id: n
+        for n in q
+        if isinstance(n.caps_json, dict)
+        and n.caps_json.get("debug_guard") == 1
+        and node_effectively_online(n)
+        and comres_apply.is_node_pool_authorized(n.node_id, auth_map)
+    }
+    if not live:
+        return {}
+    manual = {
+        ep
+        for (ep,) in session.query(DeviceSerialPort.endpoint).filter(
+            DeviceSerialPort.enabled.is_(True), DeviceSerialPort.endpoint.isnot(None)
+        )
+    }
+    power_rows = (
+        session.query(PowerResInventory)
+        .filter(PowerResInventory.node_id.in_(live))
+        .all()
+    )
+    relay_coms = {
+        (b.node_id, b.com.strip().casefold())
+        for b in power_rows
+        if b.com and b.registered
+    }
+    relay_endpoints = {b.endpoint for b in power_rows if b.registered}
+    result = {}
+    for b in session.query(WireLogPortBinding).filter(
+        WireLogPortBinding.node_id.in_(live)
+    ):
+        if (
+            not b.com_name
+            or not b.endpoint
+            or not b.tcp_port
+            or b.endpoint in manual
+            or b.endpoint in relay_endpoints
+            or (b.node_id, b.com_name.strip().casefold()) in relay_coms
+            or b.bound_device_id
+            or b.detached_by_node
+            or not comres._is_online_binding(b)
+            or b.health_state == "no_listen"
+            or b.reach_ok is False
+            or (b.link_state or "").lower() in ("down", "failed", "offline", "error")
+            or (comres._allocation_marker_active(b) and b.allocated_by != owner)
+        ):
+            continue
+        item = _resource(live[b.node_id], b)
+        if not item["capabilities"]:
+            continue
+        result[item["resource_id"]] = (item, b)
+    bound = {
+        (b.node_id, b.power_dev, b.channel)
+        for b in session.query(PowerResBinding).filter(
+            PowerResBinding.node_id.in_(live)
+        )
+    }
+    held = {
+        (lease.node_id, lease.power_dev, lease.channel)
+        for lease in session.query(PowerResLease).filter(
+            PowerResLease.node_id.in_(live),
+            PowerResLease.state == "active",
+            PowerResLease.expire_at > utcnow(),
+        )
+        if lease.holder != owner
+    }
+    unavailable = bound | held
+    for b in power_rows:
+        if (
+            not b.endpoint
+            or b.endpoint in manual
+            or not b.registered
+            or b.detached_by_node
+            or (b.node_id, b.power_dev, b.channel) in unavailable
+            or powerres._channel_disabled_reason(session, b, None)
+        ):
+            continue
+        item = _resource(live[b.node_id], b)
+        result[item["resource_id"]] = (item, b)
+    return result
+
+
+def _ids(rows):
+    return [r["resource_id"] for r in rows]
+
+
+def _select(inventory, ids):
+    require(
+        isinstance(ids, list)
+        and 1 <= len(ids) <= 19
+        and all(isinstance(i, str) for i in ids)
+        and len(set(ids)) == len(ids),
+        "请选择不重复的资源",
+        "BAD_PARAM",
+    )
+    require(
+        all(i in inventory for i in ids), "资源已占用、绑定、离线或发生变化，请刷新"
+    )
+    selected = [inventory[i] for i in ids]
+    require(
+        sum(r["kind"] == POWER for r, _ in selected) <= powerres.MAX_POWER_CHANNELS,
+        "最多三路 PowerCom",
+        "BAD_PARAM",
+    )
+    require(
+        len({r["endpoint"] for r, _ in selected}) == len(ids), "同一地址不可重复申请"
+    )
+    return selected
+
+
+def _send_guard(session, lease, release=False):
+    groups = {}
+    for row in lease.resources:
+        groups.setdefault(row["node_id"], []).append(row)
+    for nid, resources in groups.items():
+        node = session.get(WireLogNode, nid)
+        if release:
+            try:
+                if node:
+                    lease_serial._post(
+                        node, dict(op="release", lease_id=lease.lease_id), timeout=4
+                    )
+            except DomainError:
+                logging.getLogger(__name__).warning(
+                    "debug release deferred to endpoint expiry: %s", nid
+                )
+            continue
+        items = []
+        for row in resources:
+            try:
+                port = urlsplit(row["endpoint"]).port
+            except ValueError:
+                port = None
+            require(port, "资源监听地址无效")
+            item = dict(kind=row["kind"], key=row["key"], port=port)
+            if row["kind"] == SERIAL:
+                ctrl = lease_serial._control(node, row["key"], row["endpoint"])
+                require(ctrl, "该串口无受保护的端侧控制能力")
+                item["sn"] = ctrl[0]
+            else:
+                item.update(
+                    power_dev=row["power_dev"],
+                    channel=row["channel"],
+                    access=row["access"],
+                    com=row.get("com"),
+                )
+            items.append(item)
+        response = lease_serial._post(
+            node,
+            dict(
+                op="debug_guard",
+                lease_id=lease.lease_id,
+                ttl_s=lease_serial._ttl(lease),
+                items=items,
+                active=lease.state == LeaseState.GRANTED,
+            ),
+            timeout=6,
+        )
+        require(
+            response.get("protected") is True,
+            "端侧未确认独占保护，请升级 DeskSerialHub",
+        )
+
+
+def _start(session, lease, selected, actor):
+    session.add(lease)
+    try:
+        _extend_rows(session, lease, selected, True)
+        _event(
+            session,
+            lease,
+            actor,
+            "reserve" if lease.state == LeaseState.RESERVED else "apply",
+        )
+        session.flush()
+        _send_guard(session, lease)
+        session.commit()
+    except Exception:
+        session.rollback()
+        _send_guard(session, lease, release=True)
+        raise
+
+
+def _summary(invite, lease):
+    return dict(
+        device_id=lease.device_id,
+        name=invite.name,
+        state=lease.state,
+        resources=lease.resources,
+        purpose=lease.purpose,
+        recipient=invite.recipient,
+        extended=invite.extended,
+        expires_at=lease.expires_at.isoformat() + "Z",
+        remaining_seconds=max(0, int(lease_serial._ttl(lease))),
+    )
+
+
+def _text(payload, key, limit, required=False):
+    value = payload.get(key, "")
+    require(
+        isinstance(value, str)
+        and len(value.strip()) <= limit
+        and (not required or value.strip()),
+        f"{key} 必须为{'非空' if required else ''}文本，最长 {limit} 字符",
+        "BAD_PARAM",
+    )
+    return value.strip()
+
+
+def _annotate(selected, payload):
+    labels = payload.get("labels", {})
+    roles = payload.get("roles", {})
+    ids = {r["resource_id"] for r, _ in selected}
+    for values in (labels, roles):
+        require(
+            isinstance(values, dict) and set(values) <= ids,
+            "无效的通道设置",
+            "BAD_PARAM",
+        )
+    multi = sum(r["kind"] == SERIAL for r, _ in selected) > 1
+    for row, _ in selected:
+        rid = row["resource_id"]
+        is_power = row["kind"] == POWER
+        label = _text(labels, rid, 80, is_power or multi)
+        row["label"] = label or row["key"]
+        role = _text(roles, rid, 40) or ("custom" if is_power else "uart_console")
+        if is_power:
+            require(
+                not re.fullmatch(r"ch\s*\d+", label, re.I),
+                "请填写具体电源用途",
+                "BAD_PARAM",
+            )
+            require(
+                role
+                in (
+                    "main_power",
+                    "download_mode",
+                    "board_id",
+                    "reset",
+                    "boot_select",
+                    "custom",
+                ),
+                "无效通道用途",
+                "BAD_PARAM",
+            )
+            if "板号" in label or "boardid" in re.sub(r"[\s_-]", "", label.lower()):
+                role = "board_id"
+            row["access"] = (
+                "read_only"
+                if role == "board_id"
+                else ("control" if role == "main_power" else "confirm_required")
+            )
+        row.update(
+            role=role,
+            instructions=_text(payload, "instructions", 1024),
+            product=_text(payload, "product", 80),
+        )
+
+
+def _create(session, node, payload):
+    nid = node.node_id
+    name = _text(payload, "name", 80, True)
+    purpose = _text(payload, "purpose", 256, True)
+    recipient = _text(payload, "recipient", 256).lower()
+    if recipient:
+        require(
+            session.query(Principal)
+            .filter(
+                func.lower(Principal.email) == recipient, Principal.status == "active"
+            )
+            .first(),
+            "指定账号不存在或未启用",
+            "BAD_PARAM",
+        )
+    minutes = payload.get("claim_timeout", 15)
+    require(
+        type(minutes) is int and 1 <= minutes <= 15,
+        "认领时间须为 1 至 15 分钟",
+        "BAD_PARAM",
+    )
+    endpoint_update.require_available(session, nid)
+    session.expire_all()
+    require(
+        not session.query(DebugInvite).filter_by(node_id=nid, name=name).first(),
+        "该节点已有同名临时设备",
+    )
+    selected = _select(_inventory(session, [nid]), payload.get("resource_ids"))
+    _annotate(selected, payload)
+    for row, _ in selected:
+        row["device_name"] = name
+    now = utcnow()
+    code = secrets.token_urlsafe(24)
+    lease = DebugLease(
+        lease_id="DL-" + secrets.token_hex(10),
+        device_id="DBG-" + secrets.token_hex(10),
+        principal_id=0,
+        credential_id=0,
+        origin="node",
+        purpose=purpose,
+        state=LeaseState.RESERVED,
+        resources=[r for r, _ in selected],
+        created_at=now,
+        last_heartbeat_at=now,
+        expires_at=now + timedelta(minutes=minutes),
+        handoff_hash=digest(code),
+    )
+    invite = DebugInvite(
+        device_id=lease.device_id,
+        lease_id=lease.lease_id,
+        node_id=nid,
+        name=name,
+        recipient=recipient or None,
+    )
+    session.add(invite)
+    _start(session, lease, selected, nid)
+    return dict(_summary(invite, lease), claim_code=code)
+
+
+def node_catalog(session, token, payload=None):
+    node = comres._auth_and_resolve_node(session, token, None)
+    groups = session.query(DebugInvite).filter_by(node_id=node.node_id)
+    if payload is None:
+        inv = _inventory(session, [node.node_id])
+        return dict(
+            resources=[r for r, _ in inv.values()],
+            devices=[
+                _summary(d, lease)
+                for d, lease in groups.add_entity(DebugLease)
+                .join(DebugLease, DebugLease.lease_id == DebugInvite.lease_id)
+                .filter(
+                    DebugLease.expires_at > utcnow(),
+                    DebugLease.state.in_(LeaseState.ACTIVE),
+                )
+            ],
+        )
+    operation = payload.get("operation", "create")
+    if operation == "create":
+        return _create(session, node, payload)
+    did = _text(payload, "device_id", 32, True)
+    invite = groups.filter_by(device_id=did).first()
+    require(invite, "设备不存在或不属于当前节点", "NOT_FOUND")
+    lease = _locked(session, invite.lease_id)
+    require(
+        lease.state in LeaseState.ACTIVE and lease.expires_at > utcnow(), "设备已失效"
+    )
+    if operation == "revoke":
+        require(payload.get("confirm") is True, "紧急回收必须确认", "CONFIRM_REQUIRED")
+        reason = _text(payload, "reason", 256, True)
+        audit.record(
+            session,
+            actor=node.node_id,
+            action="debug_emergency",
+            lease_id=lease.lease_id,
+            detail={"reason": reason},
+        )
+        _close(session, lease, node.node_id, LeaseState.FORCED)
+        result = dict(device_id=did, state=lease.state)
+    else:
+        require(lease.state == LeaseState.RESERVED, "设备已认领，不能修改待认领信息")
+        session.refresh(invite)
+        if operation == "cancel":
+            _close(session, lease, node.node_id, LeaseState.RELEASED)
+            result = dict(device_id=did, state=lease.state)
+        elif operation == "rotate":
+            code = secrets.token_urlsafe(24)
+            lease.handoff_hash = digest(code)
+            result = dict(_summary(invite, lease), claim_code=code)
+        elif operation == "extend":
+            require(not invite.extended, "已使用唯一的延期机会")
+            invite.extended = True
+            _renew_group(session, lease, lease.expires_at + timedelta(minutes=15))
+            result = _summary(invite, lease)
+        else:
+            raise DomainError("BAD_PARAM", "未知管理操作")
+    _event(session, lease, node.node_id, operation)
+    session.commit()
+    return result
+
+
+def _quota(session, auth):
+    from app.domain import leasing
+
+    session.query(Principal.id).filter_by(id=auth.principal.id).with_for_update().one()
+    require(
+        auth.is_admin
+        or leasing.count_active_leases(session, auth.principal.id)
+        < auth.principal.quota,
+        "已达到租约配额",
+        "QUOTA_EXCEEDED",
+    )
+
+
+def _renew_group(session, lease, expiry):
+    _lock_nodes(session, lease.resources)
+    require(lease.expires_at > utcnow(), "调试租约已过期", "LEASE_EXPIRED")
+    inv = _inventory(session, {r["node_id"] for r in lease.resources}, _owner(lease))
+    selected = _select(inv, _ids(lease.resources))
+    lease.expires_at = expiry
+    lease.last_heartbeat_at = utcnow()
+    _extend_rows(session, lease, selected)
+    _send_guard(session, lease)
+
+
+def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web=False):
+    from app.domain import leasing
+
+    denied = "认领信息无效、已过期或无权认领"
+    require(
+        isinstance(device_id, str)
+        and isinstance(claim_code, str)
+        and 1 <= len(claim_code) <= 128,
+        denied,
+        "FORBIDDEN",
+    )
+    invite = session.get(DebugInvite, device_id)
+    require(invite, denied, "FORBIDDEN")
+    lease = _locked(session, invite.lease_id)
+    require(
+        lease.state == LeaseState.RESERVED
+        and lease.expires_at > utcnow()
+        and (not invite.recipient or invite.recipient == auth.principal.email.lower())
+        and secrets.compare_digest(lease.handoff_hash or "", digest(claim_code)),
+        denied,
+        "FORBIDDEN",
+    )
+    require(
+        web or isinstance(agent_info, str) and agent_info.strip(),
+        "需要 agent_info",
+        "BAD_PARAM",
+    )
+    require(
+        minutes is None or type(minutes) is int and minutes > 0, "无效时长", "BAD_PARAM"
+    )
+    _quota(session, auth)
+    lease.principal_id = auth.principal.id
+    lease.credential_id = auth.credential.id
+    lease.origin = "web" if web else "agent"
+    lease.state = LeaseState.GRANTED
+    lease.handoff_hash = None
+    ttl = leasing._ttl_minutes(session, minutes)
+    if not web:
+        auth.credential.agent_label = agent_info[:128]
+    _renew_group(session, lease, utcnow() + timedelta(minutes=ttl))
+    _event(session, lease, auth.email, "claim")
+    session.commit()
+    return grant(session, lease)
+
+
+def force_release(session, auth, device_id, reason, confirm=False):
+    require(auth.is_admin and confirm is True, "仅管理员确认后可回收", "FORBIDDEN")
+    require(isinstance(reason, str) and reason.strip(), "请填写回收原因", "BAD_PARAM")
+    require(isinstance(device_id, str), "无效设备编号", "BAD_PARAM")
+    row = active(session).filter_by(device_id=device_id).first()
+    require(row, "未找到设备", "NOT_FOUND")
+    lease = _locked(session, row.lease_id)
+    require(lease.state in LeaseState.ACTIVE, "已释放")
+    audit.record(
+        session,
+        actor=auth.email,
+        action="debug_emergency",
+        lease_id=lease.lease_id,
+        detail={"reason": reason[:256]},
+    )
+    _close(session, lease, auth.email, LeaseState.FORCED)
+    session.commit()
+    return dict(ok=True, state=lease.state)
+
+
+def active(session):
+    return session.query(DebugLease).filter(DebugLease.state.in_(LeaseState.ACTIVE))
+
+
+def view(lease):
+    rows = [dict(r, lease_id=lease.lease_id) for r in lease.resources]
+    return dict(
+        device_id=lease.device_id,
+        lease_id=lease.lease_id,
+        state=lease.state,
+        origin=lease.origin,
+        purpose=lease.purpose,
+        expires_at=lease.expires_at.isoformat(),
+        model_class="debug",
+        name=rows[0].get("device_name", lease.device_id),
+        instructions=rows[0].get("instructions", ""),
+        product=rows[0].get("product", ""),
+        adb_address=None,
+        serial_channels=[r for r in rows if r["kind"] == SERIAL],
+        power_channels=[r for r in rows if r["kind"] == POWER],
+    )
+
+
+def mine(session, auth):
+    return [
+        view(lease)
+        for lease in active(session).filter_by(principal_id=auth.principal.id)
+    ]
+
+
+def catalog(session, auth, node_id=None, *, management=False):
+    inv = _inventory(session, [node_id] if node_id else None)
+    result = dict(
+        resources=[r for r, _ in inv.values()], devices=[], leases=mine(session, auth)
+    )
+    if management and auth.is_admin:
+        result["managed"] = [
+            dict(
+                device_id=d.device_id,
+                name=d.name,
+                node_id=d.node_id,
+                state=lease.state,
+                expires_at=lease.expires_at.isoformat() + "Z",
+            )
+            for d, lease in session.query(DebugInvite, DebugLease)
+            .join(DebugLease, DebugLease.lease_id == DebugInvite.lease_id)
+            .filter(
+                DebugLease.state.in_(LeaseState.ACTIVE),
+                DebugLease.expires_at > utcnow(),
+            )
+        ]
+    return result
+
+
+def _event(session, lease, actor, action):
+    audit.record(
+        session,
+        actor=actor,
+        action="debug_" + action,
+        lease_id=lease.lease_id,
+        detail={"debug_device": lease.device_id, "resources": _ids(lease.resources)},
+    )
+
+
+def _lock_nodes(session, rows):
+    for nid in sorted({r["node_id"] for r in rows}):
+        endpoint_update.require_available(session, nid)
+
+
+def _owner(lease):
+    return "debug:" + lease.lease_id
+
+
+def _extend_rows(session, lease, selected, create=False):
+    owner = _owner(lease)
+    now = utcnow()
+    for r, b in selected:
+        if r["kind"] == SERIAL:
+            require(create or b.allocated_by == owner, "串口已被收回")
+            b.allocated_by = owner
+            b.allocated_at = now
+            b.allocated_expire = lease.expires_at
+        else:
+            held = powerres_lease._active_lease(
+                session, b.node_id, b.power_dev, b.channel
+            )
+            if create:
+                if held and held.expire_at <= now:
+                    held.state = "expired"
+                    session.flush()
+                    held = None
+                require(not held, "电源已占用")
+                held = PowerResLease(
+                    lease_id=secrets.token_hex(16),
+                    node_id=b.node_id,
+                    power_dev=b.power_dev,
+                    channel=b.channel,
+                    holder=owner,
+                    created_at=now,
+                    created_by=owner,
+                    state="active",
+                )
+                session.add(held)
+            require(held and held.holder == owner, "电源已被收回")
+            held.expire_at = lease.expires_at
+            held.ttl_sec = max(1, int((lease.expires_at - now).total_seconds()))
+            held.updated_at = now
+            powerres_lease._record_lease_event(
+                session, held, "acquire" if create else "renew"
+            )
+
+
+def apply(
+    session,
+    auth,
+    resource_ids=None,
+    device_id=None,
+    purpose="",
+    minutes=None,
+    web=False,
+):
+    from app.domain import leasing
+
+    require(
+        bool(resource_ids) != bool(device_id), "指定资源或虚拟设备，二选一", "BAD_PARAM"
+    )
+    require(
+        minutes is None or type(minutes) is int and minutes > 0,
+        "时长必须为正整数",
+        "BAD_PARAM",
+    )
+    require(device_id is None or isinstance(device_id, str), "无效设备 ID", "BAD_PARAM")
+    require(not device_id, "临时设备请使用 res_debug_claim 和一次性认领码", "FORBIDDEN")
+
+    first = _select(_inventory(session), resource_ids)
+    _lock_nodes(session, [r for r, _ in first])
+    session.expire_all()
+    selected = _select(
+        _inventory(session, {r["node_id"] for r, _ in first}), resource_ids
+    )
+    _quota(session, auth)
+    for row, _ in selected:
+        if row["kind"] == POWER:
+            row.update(role="custom", access="confirm_required")
+
+    now = utcnow()
+    ttl = (
+        min(minutes or 5, int(get_runtime_value(session, "lease_max_minutes")))
+        if web
+        else leasing._ttl_minutes(session, minutes)
+    )
+    lid = "DL-" + secrets.token_hex(10)
+    lease = DebugLease(
+        lease_id=lid,
+        device_id="DBG-" + secrets.token_hex(10),
+        principal_id=auth.principal.id,
+        credential_id=auth.credential.id,
+        origin="web" if web else "agent",
+        purpose=str(purpose or "")[:256],
+        state=LeaseState.GRANTED,
+        resources=[r for r, _ in selected],
+        created_at=now,
+        last_heartbeat_at=now,
+        expires_at=now + timedelta(minutes=ttl),
+    )
+    _start(session, lease, selected, auth.email)
+
+    return grant(session, lease)
+
+
+def grant(session, lease):
+    data = view(lease)
+    return dict(
+        state=lease.state,
+        lease=data,
+        serial_channels=data["serial_channels"],
+        power_channels=data["power_channels"],
+        heartbeat=dict(
+            tool="res_heartbeat",
+            required=bool(get_runtime_value(session, "heartbeat_required")),
+            miss_grace_minutes=int(
+                get_runtime_value(session, "heartbeat_miss_grace_minutes")
+            ),
+            interval_minutes=int(
+                get_runtime_value(session, "heartbeat_interval_minutes")
+            ),
+        ),
+    )
+
+
+def _locked(session, lid):
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(
+            update(DebugLease)
+            .where(DebugLease.lease_id == lid)
+            .values(lease_id=lid)
+            .execution_options(synchronize_session=False)
+        )
+    lease = (
+        session.query(DebugLease)
+        .filter_by(lease_id=lid)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    require(lease, "调试租约不存在", "NOT_FOUND")
+    return lease
+
+
+def _check(lease, auth, *, owner=False):
+    require(
+        lease.principal_id == auth.principal.id
+        and (owner or lease.credential_id == auth.credential.id),
+        "需要该调试租约的授权凭据",
+        "FORBIDDEN",
+    )
+
+
+def _valid(lease):
+    require(
+        lease.state == LeaseState.GRANTED and lease.expires_at > utcnow(),
+        "调试租约已过期",
+        "LEASE_EXPIRED",
+    )
+
+
+def handoff(session, auth, lid, code=None):
+    lease = _locked(session, lid)
+    _check(lease, auth, owner=True)
+    _valid(lease)
+    require(lease.origin == "web", "仅可交接 Web 申请的租约")
+    if code is None:
+        token = secrets.token_urlsafe(24)
+        lease.handoff_hash = digest(token)
+        lease.handoff_until = min(lease.expires_at, utcnow() + timedelta(minutes=5))
+        result = dict(code=token, expires_at=lease.handoff_until.isoformat())
+    else:
+        require(
+            code
+            and lease.handoff_until
+            and lease.handoff_until > utcnow()
+            and secrets.compare_digest(lease.handoff_hash, digest(code)),
+            "交接码无效或过期",
+            "FORBIDDEN",
+        )
+        lease.handoff_hash = lease.handoff_until = None
+        lease.credential_id = auth.credential.id
+        lease.origin = "agent"
+        _renew_group(session, lease, lease.expires_at)
+        result = grant(session, lease)
+    _event(session, lease, auth.email, "handoff" if code is None else "accept")
+    session.commit()
+    return result
+
+
+def control(session, auth, lid):
+    lease = _locked(session, lid)
+    _check(lease, auth)
+    _valid(lease)
+    return lease
+
+
+def resolve(session, lease, resource_id):
+    match = next((r for r in lease.resources if r["resource_id"] == resource_id), None)
+    require(match, "资源不在调试租约内", "FORBIDDEN")
+    row, b = _select(
+        _inventory(session, [match["node_id"]], _owner(lease)), [resource_id]
+    )[0]
+    if row["kind"] == SERIAL:
+        require(
+            b.allocated_by == _owner(lease) and comres._is_allocated(b), "串口已被收回"
+        )
+    else:
+        h = powerres_lease._active_lease(session, b.node_id, b.power_dev, b.channel)
+        require(
+            h and h.holder == _owner(lease) and h.expire_at > utcnow(), "电源已被收回"
+        )
+    return row, b
+
+
+def serial_target(session, auth, lid, slot, node_id):
+    lease = control(session, auth, lid)
+    rows = [
+        r
+        for r in lease.resources
+        if r["kind"] == SERIAL
+        and r["slot"] == slot
+        and (not node_id or r["node_id"] == node_id)
+    ]
+    require(len(rows) == 1, "请指定租约内唯一的 node_id 和 slot", "SERIAL_TARGET")
+    r, b = resolve(session, lease, rows[0]["resource_id"])
+    return lease, b, session.get(WireLogNode, r["node_id"])
+
+
+def power(session, auth, lid, resource_id, action, confirm=False, hold_ms=None):
+    lease = control(session, auth, lid)
+    r, b = resolve(session, lease, resource_id)
+    require(
+        r["kind"] == POWER and (action == "power_query" or confirm is True),
+        "指定电源，写操作须 confirm=true",
+        "CONFIRM_REQUIRED",
+    )
+    require(action in powerres.CHANNEL_ACTIONS, "无效电源动作", "BAD_PARAM")
+    _event(session, lease, auth.email, "power_" + action)
+    source = next(row for row in lease.resources if row["resource_id"] == resource_id)
+    require(
+        action == "power_query" or source["access"] != "read_only",
+        "该通道只读",
+        "FORBIDDEN",
+    )
+    require(
+        hold_ms is None or type(hold_ms) is int and 500 <= hold_ms <= 30000,
+        "无效间隔",
+        "BAD_PARAM",
+    )
+    result = lease_serial._post(
+        session.get(WireLogNode, b.node_id),
+        dict(
+            op="debug_power",
+            lease_id=lid,
+            key=r["key"],
+            action=action,
+            confirm=confirm,
+            hold_ms=hold_ms,
+        ),
+        timeout=12 + (hold_ms or 0) / 1000,
+    )
+    session.commit()
+    return result
+
+
+def _close(session, lease, actor, state):
+    lease.state = state
+    lease.handoff_until = lease.handoff_hash = None
+    for b in session.query(WireLogPortBinding).filter_by(allocated_by=_owner(lease)):
+        comres._clear_allocation(b)
+    for h in session.query(PowerResLease).filter_by(
+        holder=_owner(lease), state="active"
+    ):
+        h.state = "released"
+        h.updated_at = utcnow()
+        powerres_lease._record_lease_event(session, h, "release")
+    _event(session, lease, actor, state.lower())
+    invite = session.get(DebugInvite, lease.device_id)
+    if invite:
+        session.delete(invite)
+    _send_guard(session, lease, release=True)
+
+
+def release(session, auth, lid, web=False):
+    lease = _locked(session, lid)
+    _check(lease, auth, owner=web)
+    if lease.state in LeaseState.ACTIVE:
+        _close(session, lease, auth.email, LeaseState.RELEASED)
+    session.commit()
+    return dict(lease_id=lid, state=lease.state, ok=True)
+
+
+def extend(session, auth, lid, extra=None, web=False):
+    lease = _locked(session, lid)
+    _check(lease, auth, owner=web)
+    _valid(lease)
+    require(
+        extra is None or type(extra) is int and extra > 0,
+        "续期必须为正整数",
+        "BAD_PARAM",
+    )
+
+    now = utcnow()
+    cap = now + timedelta(minutes=int(get_runtime_value(session, "lease_max_minutes")))
+    ttl = int(get_runtime_value(session, "lease_ttl_minutes"))
+    new = (
+        lease.expires_at
+        + timedelta(
+            minutes=min(extra, int(get_runtime_value(session, "lease_max_minutes")))
+        )
+        if extra
+        else max(lease.expires_at, now + timedelta(minutes=ttl))
+    )
+    _renew_group(session, lease, min(cap, new))
+
+    _event(session, lease, auth.email, "renew" if extra else "heartbeat")
+    session.commit()
+
+    interval = int(get_runtime_value(session, "heartbeat_interval_minutes"))
+    return dict(
+        view(lease),
+        last_heartbeat_at=now.isoformat(),
+        ttl_minutes=ttl,
+        next_heartbeat_by=(now + timedelta(minutes=interval)).isoformat(),
+    )
+
+
+def sweep(session):
+    now = utcnow()
+    window = sum(
+        int(get_runtime_value(session, k))
+        for k in ("heartbeat_interval_minutes", "heartbeat_miss_grace_minutes")
+    )
+    required = get_runtime_value(session, "heartbeat_required")
+    for (lid,) in active(session).with_entities(DebugLease.lease_id).all():
+        lease = _locked(session, lid)
+        if lease.state == LeaseState.RESERVED:
+            if lease.expires_at <= now:
+                _close(session, lease, "system", LeaseState.EXPIRED)
+            continue
+        cred = session.get(Credential, lease.credential_id)
+        if lease.state in LeaseState.ACTIVE and (
+            not cred
+            or not cred.active
+            or lease.expires_at <= now
+            or required
+            and lease.last_heartbeat_at <= now - timedelta(minutes=window)
+        ):
+            _close(session, lease, "system", LeaseState.EXPIRED)
+    session.commit()

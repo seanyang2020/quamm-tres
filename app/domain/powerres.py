@@ -1532,6 +1532,18 @@ def _disable_binding_for_channel(
     return [_binding_dict(binding)]
 
 
+MAX_POWER_CHANNELS = 3
+
+
+def _lock_power_target(session, device_id):
+    from sqlalchemy import update
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(update(Device).where(Device.device_id == device_id)
+                        .values(device_id=device_id).execution_options(synchronize_session=False))
+    else:
+        session.query(Device.device_id).filter_by(device_id=device_id).with_for_update().one()
+
+
 def _restore_binding_for_channel(
     session: Session,
     node_id: str,
@@ -1567,6 +1579,14 @@ def _restore_binding_for_channel(
             },
         )
         session.flush()
+        return
+    _lock_power_target(session, binding.device_id)
+    others = session.query(PowerResBinding).filter(
+        PowerResBinding.device_id == binding.device_id, PowerResBinding.id != binding.id,
+        PowerResBinding.enabled.is_(True)).all()
+    if len(others) >= MAX_POWER_CHANNELS or any(b.slot == binding.slot for b in others):
+        audit.record(session, actor="node", action="powerres_restore_conflict",
+                     detail={"device_id": binding.device_id, "slot": binding.slot})
         return
     binding.enabled = True
     if endpoint:
@@ -1692,36 +1712,20 @@ def bind(
     label_s = (str(label).strip() if label else "") or f"{power_dev} CH{channel}"
     com_s = (str(com).strip() if com else None) or None
 
-    # 0.54.48：同一 device 同时仅允许一条 enabled binding。
-    # 排除本次 bind 的 (node_id, power_dev, channel) 本身，避免幂等换绑误报；
-    # 换绑到另一台设备时，若目标已被其它通道占用 → 仍 409。
-    occupied = (
-        session.query(PowerResBinding)
-        .filter(
-            PowerResBinding.device_id == device_id,
-            PowerResBinding.enabled.is_(True),
-            ~(
-                (PowerResBinding.node_id == node_id)
-                & (PowerResBinding.power_dev == power_dev)
-                & (PowerResBinding.channel == channel)
-            ),
-        )
-        .first()
-    )
-    if occupied is not None:
-        raise DomainError(
-            "POWERRES_BIND_OCCUPIED",
-            f"该设备已绑定 {occupied.power_dev} CH{occupied.channel}，请先解绑",
-            {
-                "existing": {
-                    "node_id": occupied.node_id,
-                    "power_dev": occupied.power_dev,
-                    "channel": occupied.channel,
-                    "slot": occupied.slot,
-                    "device_id": occupied.device_id,
-                },
-            },
-        )
+    from app.domain import endpoint_update, powerres_lease
+    endpoint_update.require_available(session, node_id)
+    _lock_power_target(session, device_id)
+    held = powerres_lease._active_lease(session, node_id, power_dev, channel)
+    if held and held.expire_at > utcnow() and held.holder.startswith("debug:"):
+        raise DomainError("POWERRES_LEASE_HELD", "该通道在调试租约中")
+    occupied = session.query(PowerResBinding).filter(
+        PowerResBinding.device_id == device_id, PowerResBinding.enabled.is_(True),
+        ~((PowerResBinding.node_id == node_id) & (PowerResBinding.power_dev == power_dev)
+          & (PowerResBinding.channel == channel)),
+    ).all()
+    if len(occupied) >= MAX_POWER_CHANNELS:
+        raise DomainError("POWERRES_BIND_OCCUPIED", "该设备已绑定三路电源，请先解绑",
+                          {"existing": [_binding_dict(b) for b in occupied]})
 
     existing = (
         session.query(PowerResBinding)
@@ -2119,6 +2123,11 @@ def channel_action(
 
     # 0.54.42：已绑定通道要求业务租约；无 binding → admin 直操作（保留审计）
     # 0.54.44（P1-6）：power_query 为只读「刷新状态」，豁免租约检查。
+    if action_key != "power_query":
+        from app.domain import powerres_lease
+        held = powerres_lease._active_lease(session, node_id, power_dev, channel)
+        if held and held.expire_at > utcnow() and held.holder.startswith("debug:") and held.holder != by:
+            _reject("POWERRES_LEASE_HELD", "电源正由调试租约占用")
     if binding is not None and action_key != "power_query":
         from app.domain import powerres_lease
 
@@ -2498,7 +2507,10 @@ def _allocate_slot(
         candidates.append(pref)
     candidates.extend(s for s in range(SLOT_MIN, SLOT_MAX + 1) if s not in candidates)
 
+    reserved = {b.slot for b in session.query(PowerResBinding).filter_by(device_id=device_id)}
     for s in candidates:
+        if s in reserved:
+            continue
         existing = ports.get(s)
         if existing is None:
             return s
@@ -2550,6 +2562,16 @@ def _upsert_power_port(
             f"slot {slot} 已属于 role={port.role}，不能覆盖",
         )
 
+    # A recycled slot must never replay the old relay channel's command.
+    if port.id and port.channel != f"ch{channel}":
+        for action in session.query(SerialAction).filter_by(port_id=port.id):
+            if action.action_key in ("power_off", "power_on"):
+                op = int(action.action_key == "power_on")
+                action.steps = [{"data": _relay_frame_hex(channel, op), "encoding": "hex"}]
+            elif action.action_key == "power_cycle":
+                action.steps = None
+            else:
+                action.enabled = False
     port.role = "power"
     port.label = label
     port.transport = "tcp"

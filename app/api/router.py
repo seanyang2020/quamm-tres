@@ -1123,6 +1123,44 @@ def _auth_from_web(session: Session, identity: web_auth.WebIdentity):
     )
 
 
+@router.get("/debug/resources")
+def debug_resources(identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+                    session: Session = Depends(get_session)):
+    from app.domain import debug
+    return debug.catalog(session, _auth_from_web(session, identity), management=True)
+
+
+@router.post("/debug/{operation}")
+def debug_operate(operation: str, payload: dict = Body(...),
+                  identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+                  session: Session = Depends(get_session)):
+    from app.domain import debug
+    auth = _auth_from_web(session, identity)
+    lid = payload.get("lease_id")
+    try:
+        if operation == "claim":
+            return debug.claim(session, auth, payload.get("device_id"), payload.get("claim_code"),
+                               minutes=payload.get("minutes"), web=True)
+        if operation == "revoke":
+            return debug.force_release(session,auth,payload.get("device_id"),payload.get("reason"),payload.get("confirm"))
+        if operation == "apply":
+            return debug.apply(session, auth, payload.get("resource_ids"), payload.get("device_id"),
+                               payload.get("purpose"), payload.get("minutes"), web=True)
+        if not isinstance(lid, str) or not lid.startswith("DL-"):
+            raise HTTPException(400, "缺少调试租约 ID")
+        if operation == "handoff":
+            return debug.handoff(session, auth, lid)
+        if operation == "renew":
+            return debug.extend(session, auth, lid, payload.get("minutes", 30), web=True)
+        if operation == "release":
+            return debug.release(session, auth, lid, web=True)
+        raise HTTPException(404, "未知操作")
+    except DomainError as exc:
+        if exc.code == "DEBUG_CONFLICT":
+            raise HTTPException(409, detail={"code": exc.code, "message": exc.message}) from exc
+        raise _domain_http(exc)
+
+
 @router.post("/leases/apply")
 def web_lease_apply(
     payload: dict = Body(...),
@@ -2922,6 +2960,7 @@ def post_serial_action(
             hold_ms=payload.get("hold_ms"),
             wait_ms=payload.get("wait_ms"),
             dry_run=bool(payload.get("dry_run")),
+            slot=payload.get("slot"),
             confirm=confirm,
         )
     except DomainError as e:
@@ -3049,3 +3088,27 @@ def post_serial_release(
         )
     except DomainError as e:
         raise _domain_http(e)
+
+
+@router.post("/devices/{device_id}/network-identity")
+def update_network_identity(
+    device_id: str, payload: dict = Body(...),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
+    session: Session = Depends(get_session),
+):
+    from sqlalchemy.exc import IntegrityError
+    from app.domain import network_identity
+    try:
+        if payload.get("action") == "merge":
+            return network_identity.merge(session, device_id, str(payload.get("source") or ""), identity.email)
+        if payload.get("action") == "alias":
+            return network_identity.confirm_alias(session, device_id, payload.get("mac"), identity.email)
+        if payload.get("action") == "primary":
+            return network_identity.set_primary(session, device_id, payload.get("mac"), identity.email)
+        raise HTTPException(status_code=400, detail="不支持的网卡操作")
+    except catalog.DomainError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=exc.message) from exc
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="绑定或网卡已变化，请刷新后重试") from exc

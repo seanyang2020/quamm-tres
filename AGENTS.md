@@ -30,3 +30,8 @@ python -m pytest -q tests/test_comres_*.py tests/test_wirelog_*.py
 
 - 两个仓库独立提交。需要提交跨仓变更时，先提交端侧代码，确认该提交已在子模块远端可获取，再在主仓记录子模块引用与配套改动。
 - 升级子模块前检查目标提交和协议变更，联调通过后再更新引用。用 `git diff --submodule=log` 核对版本变化。
+
+## 编译与打包
+
+- DeskSerialHub 两个分支的 Windows 编译打包统一派发到 201 构建虚拟机。使用子模块的 `tools/build201.py`，不在本机执行 Nuitka。
+- 仅构建时传 `--no-deploy` 并省略 `--publish`。发布前先跑 main 全量回归，核对目标包库和分支，按 [201 编译打包指南](docs/201-build.md) 验收。

@@ -23,8 +23,11 @@ VER=$(tr -d '[:space:]' < VERSION)
 DEST="/opt/quamm-tres/releases/${VER}"
 STAGE="/tmp/quamm-tres-staging-${VER}"
 MODE=sync
+KEEP_OLD=0
+[[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 for a in "$@"; do
   case "$a" in
+    --keep-old) KEEP_OLD=1 ;;
     --dry-run) MODE=dry ;;
     --activate) MODE=activate ;;
     --build-only) MODE=build ;;
@@ -54,6 +57,9 @@ if [ "$MODE" = dry ]; then
   exit 0
 fi
 
+if [ "$MODE" = activate ] && ssh "$HOST" "test \"\$(readlink -f /opt/quamm-tres/current)\" = '$DEST' && test \"\$(cat '$DEST/VERSION')\" = '$VER'"; then
+  echo "== activate existing release $DEST"
+else
 echo "== upload to staging"
 ssh "$HOST" "rm -rf $STAGE && mkdir -p $STAGE"
 "${RSYNC[@]}" ./ "$HOST:$STAGE/"
@@ -62,7 +68,10 @@ echo "== install (needs sudo)"
 cat > /tmp/tres-install.sh <<EOS
 #!/bin/bash
 set -e
-rm -rf "$DEST"
+if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+  echo "目标版本目录已存在，拒绝覆盖" >&2
+  exit 1
+fi
 mkdir -p "$DEST"
 cp -a "$STAGE/." "$DEST/"
 chown -R root:root "$DEST"
@@ -76,6 +85,8 @@ if [ -n "${TRES_SUDO_PW:-}" ]; then
   printf '%s\n' "$TRES_SUDO_PW" | ssh "$HOST" "sudo -S bash /tmp/tres-install.sh"
 else
   ssh -t "$HOST" "sudo bash /tmp/tres-install.sh"
+fi
+
 fi
 
 if [ "$MODE" != activate ]; then
@@ -115,4 +126,11 @@ if [ -n "${TRES_PUBLIC_BASE:-}" ]; then
   echo "  public base smoke OK"
 fi
 
-echo "回滚：把 current 指回旧版本 + systemctl restart"
+if [ "$KEEP_OLD" = 0 ]; then
+  CLEAN="python3 -I $DEST/scripts/prune_releases.py $VER"
+  if [ -n "${TRES_SUDO_PW:-}" ]; then
+    printf '%s\n' "$TRES_SUDO_PW" | ssh "$HOST" "sudo -S $CLEAN"
+  else
+    ssh -t "$HOST" "sudo $CLEAN"
+  fi
+fi

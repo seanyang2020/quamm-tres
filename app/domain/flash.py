@@ -1081,6 +1081,8 @@ def _start_db(
 
     job_id = new_id("fj_", 6)
     log_path = str(_log_dir() / f"{job_id}.log")
+    from app.domain.endpoint_update import require_device_available
+    require_device_available(session, device.device_id)
     job = FlashJob(
         job_id=job_id,
         lease_id=lease_id,
@@ -1165,6 +1167,8 @@ def _start_local(
     )
     job_id = new_id("fj_", 6)
     log_path = str(_log_dir() / f"{job_id}.log")
+    from app.domain.endpoint_update import require_device_available
+    require_device_available(session, device.device_id)
     job = FlashJob(
         job_id=job_id,
         lease_id=lease_id,
@@ -1267,6 +1271,8 @@ def _start_build_server(
     )
     job_id = new_id("fj_", 6)
     log_path = str(_log_dir() / f"{job_id}.log")
+    from app.domain.endpoint_update import require_device_available
+    require_device_available(session, device.device_id)
     job = FlashJob(
         job_id=job_id,
         lease_id=lease_id,
