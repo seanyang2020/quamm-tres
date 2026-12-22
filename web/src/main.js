@@ -1,6 +1,15 @@
 import { createApp } from 'vue'
-import ElementPlus from 'element-plus'
-import 'element-plus/dist/index.css'
-import App from './App.vue'
 
-createApp(App).use(ElementPlus).mount('#app')
+async function mount() {
+  if (new URLSearchParams(location.search).has('feedback')) {
+    const { default: FeedbackPage } = await import('./FeedbackPage.vue')
+    createApp(FeedbackPage).mount('#app')
+    return
+  }
+  const [{ default: ElementPlus }, { default: App }] = await Promise.all([
+    import('element-plus'), import('./App.vue'), import('element-plus/dist/index.css')
+  ])
+  createApp(App).use(ElementPlus).mount('#app')
+}
+
+mount()

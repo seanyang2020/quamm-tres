@@ -450,7 +450,7 @@ class Setting(Base):
 
 
 class AgentFeedback(Base):
-    """Agent 意见收集（v0.20）：Agent 经 MCP 提交对系统的意见/建议，管理员在设置内批判性采纳。"""
+    """汇总 MCP、DeskSerialHub 和网页反馈，沿用管理员评审流程。"""
 
     __tablename__ = "agent_feedback"
 
@@ -465,6 +465,24 @@ class AgentFeedback(Base):
     admin_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime())
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+
+
+class FeedbackEvidence(Base):
+    """反馈材料仅在管理员查看详情时读取。"""
+    __tablename__ = "feedback_evidence"
+
+    feedback_id: Mapped[str] = mapped_column(ForeignKey("agent_feedback.feedback_id", ondelete="CASCADE"), primary_key=True)
+    logs: Mapped[str] = mapped_column(Text)
+    images: Mapped[str] = mapped_column(Text)
+
+
+class FeedbackTicket(Base):
+    """仅允许提交一次反馈的短期凭证。"""
+    __tablename__ = "feedback_ticket"
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(32))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(), index=True)
 
 
 class ScreenshotRecord(Base):

@@ -586,7 +586,7 @@ def res_feedback(category: str, content: str) -> dict:
 
     - category: bug（缺陷）/improvement（改进建议）/question（疑问）/praise（肯定）；
     - content: 具体描述，建议包含场景、期望行为与复现方式，不超过 4000 字；
-    - 提交后管理员会在设置「Agent 意见」中评审（采纳/暂缓/驳回）。
+    - 提交后管理员会在设置「反馈与建议」中评审（采纳/暂缓/驳回）。
     """
     return _guard(
         lambda s, auth: feedback.submit_feedback(

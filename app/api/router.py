@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from pathlib import Path
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
@@ -939,6 +940,57 @@ def prune_cache(
     dry_run = bool((payload or {}).get("dry_run"))
     result = cache_prune.prune_all(dry_run=dry_run)
     return {**result, "actor": identity.email}
+
+
+class FeedbackForm(BaseModel):
+    category: str = Field(max_length=32)
+    content: str = Field(max_length=4000)
+    logs: str = Field(default="", max_length=50000)
+    images: list[str] = Field(default_factory=list, max_length=4)
+    ticket: str | None = Field(default=None, max_length=100)
+
+
+@router.post("/feedback/ticket")
+def feedback_ticket(response: Response, node=Depends(web_auth.require_node), session=Depends(get_session)):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return feedback.issue_ticket(session, node.node_id)
+    except DomainError as exc:
+        raise HTTPException(403, exc.message) from exc
+
+
+@router.post("/feedback")
+def create_feedback(form: FeedbackForm, identity=Depends(web_auth.optional_identity),
+                    session: Session = Depends(get_session)):
+    try:
+        if form.ticket is not None:
+            label = feedback.consume_ticket(session, form.ticket)
+            cid = None
+        elif identity:
+            label = f"TRES · {identity.email}"[:128]
+            cid = identity.credential_id
+        else:
+            raise HTTPException(401, "请登录 TRES 后提交")
+        feedback.validate_images(form.images)
+        return feedback.submit_feedback(session, category=form.category, content=form.content,
+                                        logs=form.logs, images=form.images, agent_label=label,
+                                        credential_id=cid)
+    except DomainError as exc:
+        session.rollback()
+        raise HTTPException(403 if exc.code in ("INVALID_TICKET", "NODE_DENIED") else 400, exc.message) from exc
+
+
+@router.get("/feedback/{feedback_id}/evidence")
+def feedback_evidence(feedback_id: str, response: Response, identity=Depends(web_auth.require_admin),
+                      session: Session = Depends(get_session)):
+    import json
+    from app.models import FeedbackEvidence
+
+    row = session.get(FeedbackEvidence, feedback_id)
+    if not row:
+        raise HTTPException(404, "未找到反馈材料")
+    response.headers["Cache-Control"] = "no-store"
+    return {"logs": row.logs, "images": json.loads(row.images)}
 
 
 @router.get("/feedback")

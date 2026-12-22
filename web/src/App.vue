@@ -490,7 +490,19 @@ const queueData = ref(null)
 const anomalies = ref(null)
 const audit = ref(null)
 const auditAction = ref('')
+const feedbackUrl = appUrl('?feedback=web', window.location.pathname)
+const feedbackTypes = { bug: '问题', improvement: '建议', question: '疑问', praise: '鼓励' }
+const feedbackDetail = ref(null)
 const feedbackList = ref([])
+
+async function viewFeedback(row) {
+  try {
+    const materials = row.has_evidence ? await api('/api/feedback/' + row.feedback_id + '/evidence') : {}
+    feedbackDetail.value = { ...row, ...materials }
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
 const feedbackStatus = ref('')
 const settings = ref(null)
 const settingsForm = ref({
@@ -2313,6 +2325,7 @@ async function loadAudit() {
 }
 
 async function loadFeedback() {
+  if (me.value?.role !== "admin") return
   const q = feedbackStatus.value ? '?status=' + encodeURIComponent(feedbackStatus.value) : ''
   feedbackList.value = await api('/api/feedback' + q)
 }
@@ -2320,7 +2333,7 @@ async function loadFeedback() {
 async function reviewFeedback(row, status) {
   let note = ''
   try {
-    const r = await ElMessageBox.prompt('可填写评审意见（采纳理由/驳回原因，可留空）', '评审 Agent 意见', {
+    const r = await ElMessageBox.prompt('可填写评审意见（采纳理由/驳回原因，可留空）', '评审反馈', {
       confirmButtonText: '确定', cancelButtonText: '取消', inputType: 'textarea',
       inputValue: row.admin_note || '',
     })
@@ -2340,7 +2353,7 @@ async function deleteFeedback(row) {
   try {
     await ElMessageBox.confirm(
       '确认删除这条无效反馈？删除后不可恢复。',
-      '删除 Agent 意见',
+      '删除反馈',
       { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
     )
   } catch (e) { return }
@@ -7665,6 +7678,11 @@ const legendRole = [
       <el-menu :default-active="active === 'device' ? 'devices' : active" @select="switchPage" style="flex: 1; min-width: 0">
         <el-menu-item v-for="p in pages.filter(x => !x.admin || me.role === 'admin')" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
       </el-menu>
+      <a class="feedback-entry" :href="feedbackUrl" target="_blank" rel="noopener">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h6"/>
+        </svg>问题反馈<span aria-hidden="true">↗</span>
+      </a>
       <div class="user-box">
         <template v-if="userDisplay.showName">
           <div class="user-name">{{ userDisplay.name }}</div>
@@ -11147,8 +11165,10 @@ const legendRole = [
             </el-table>
           </el-tab-pane>
 
-          <el-tab-pane v-if="me.role === 'admin'" label="Agent 意见" name="feedback">
+          <el-tab-pane v-if="me.role === 'admin'" label="反馈与建议" name="feedback">
             <div style="margin-bottom: 12px">
+              <el-button type="primary" tag="a" :href="feedbackUrl" target="_blank" rel="noopener" style="margin-right:12px;text-decoration:none">提交反馈 ↗</el-button>
+              <el-button @click="loadFeedback" style="margin-right:12px">刷新</el-button>
               <el-select v-model="feedbackStatus" placeholder="按状态筛选（全部）" clearable @change="loadFeedback" style="width: 220px">
                 <el-option label="待处理" value="pending" />
                 <el-option label="已采纳" value="accepted" />
@@ -11160,15 +11180,17 @@ const legendRole = [
               <el-table-column label="时间" width="170"><template #default="{ row }">{{ formatLocal(row.created_at) }}</template></el-table-column>
               <el-table-column label="类别" width="100">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="row.category === 'bug' ? 'danger' : (row.category === 'praise' ? 'success' : 'info')">{{ row.category }}</el-tag>
+                  <el-tag size="small" :type="row.category === 'bug' ? 'danger' : (row.category === 'praise' ? 'success' : 'info')">{{ feedbackTypes[row.category] || row.category }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column prop="agent_label" label="Agent" width="150">
+              <el-table-column prop="agent_label" label="来源 / 提交人" width="180">
                 <template #default="{ row }">{{ row.agent_label || '-' }}</template>
               </el-table-column>
-              <el-table-column label="意见 / 评审备注">
+              <el-table-column label="反馈内容 / 评审备注" min-width="240">
                 <template #default="{ row }">
-                  <div>{{ row.content }}</div>
+                  <div class="feedback-summary">{{ row.content }}</div>
+                  <el-button link type="primary" @click="viewFeedback(row)">{{ row.has_evidence ? '查看详情与附件' : '查看详情' }}</el-button>
+                  <small style="color:#687789">{{ row.feedback_id }}</small>
                   <div v-if="row.admin_note" style="color: #909399; font-size: 12px; margin-top: 4px">评审：{{ row.admin_note }}</div>
                 </template>
               </el-table-column>
@@ -11189,6 +11211,26 @@ const legendRole = [
                 </template>
               </el-table-column>
             </el-table>
+            <el-drawer :model-value="!!feedbackDetail" title="反馈详情" size="min(680px, 96vw)" @close="feedbackDetail = null">
+              <template v-if="feedbackDetail">
+                <el-tag>{{ feedbackTypes[feedbackDetail.category] }}</el-tag>
+                {{ feedbackDetail.agent_label }} · {{ formatLocal(feedbackDetail.created_at) }}
+                <p>{{ feedbackDetail.feedback_id }}</p>
+                <h3>问题描述</h3>
+                <p style="white-space:pre-wrap">{{ feedbackDetail.content }}</p>
+                <template v-if="feedbackDetail.images?.length">
+                  <h3>截图</h3>
+                  <el-image v-for="(img,i) in feedbackDetail.images" :key="i" :src="img" fit="contain"
+                    style="width:46%;height:155px;margin:1%;background:#f5f7fa;border-radius:8px"
+                    :preview-src-list="feedbackDetail.images" :initial-index="i" preview-teleported />
+                </template>
+                <template v-if="feedbackDetail.logs">
+                  <h3>相关日志</h3>
+                  <pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6fa;padding:14px;border-radius:8px">{{ feedbackDetail.logs }}</pre>
+                </template>
+                <p v-if="feedbackDetail.admin_note">评审备注：{{ feedbackDetail.admin_note }}</p>
+              </template>
+            </el-drawer>
           </el-tab-pane>
 
           <!-- v0.24 截图存储管理：概况 + 保留策略 + 立即清理 -->
@@ -11979,6 +12021,13 @@ const legendRole = [
   min-width: 0;
 }
 .app-brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feedback-entry {
+  display:flex; align-items:center; gap:9px; margin:10px 12px; padding:11px 12px;
+  border-radius:8px; color:#245a9f; background:#edf5ff; font-size:14px; text-decoration:none;
+}
+.feedback-entry:hover { background:#deedff; color:#174eae }
+.feedback-entry span { margin-left:auto }
+.feedback-summary { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; white-space:pre-wrap }
 .user-box {
   padding: 12px 16px; border-top: 1px solid #eee;
   min-width: 0; overflow: hidden;
