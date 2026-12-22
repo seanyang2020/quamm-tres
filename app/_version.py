@@ -1,1 +1,1 @@
-__version__ = "1.2.38"  # config-literal: package semver (not an IPv4)
+__version__ = "1.2.39"  # config-literal: package semver (not an IPv4)
