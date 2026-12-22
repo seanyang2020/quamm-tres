@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { creationPayload, nodeOptions, sections } from '../src/debug-resources.mjs'
+import { claimInstruction, creationPayload, nodeOptions, sections } from '../src/debug-resources.mjs'
 
 const rows = ['n1', 'n2', 'n3'].flatMap(node_id => [
   { node_id, node_name: 'desk', kind: 'tcp-com', key: 'COM3', resource_id: node_id + 's' },
@@ -20,4 +20,13 @@ test('creation needs no text and does not send notes from unselected rows', () =
   const data = creationPayload(rows, { n1p: ' debug ' }, { n1p: true, n1s: true }, 'create-2')
   assert.deepEqual(data.labels, { n1p: 'debug' })
   assert.deepEqual(data.roles, { n1p: 'board_id' })
+})
+
+test('node invitation uses claim and excludes device notes', () => {
+  const data = { device_id: 'D1', claim_code: 'secret', expires_at: '2030-01-01T12:00:00Z', name: 'untrusted' }
+  const text = claimInstruction(data)
+  assert.ok(text.includes('res_debug_claim(device_id="D1", claim_code="secret", agent_info='))
+  assert.ok(text.includes(data.expires_at))
+  assert.doesNotMatch(text, /指定账号|untrusted|res_debug_accept/)
+  assert.match(claimInstruction({ ...data, targeted: true }), /指定账号/)
 })

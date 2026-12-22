@@ -217,7 +217,14 @@ def test_private_reservation(session, setup_debug):
     assert manage("extend")["remaining_seconds"] > 1790
     with pytest.raises(DomainError):
         manage("extend")
+    recipient = replace(auth, is_admin=False)
+    web_code = debug.copy_invitation(session, recipient, did)["claim_code"]
+    with pytest.raises(DomainError):
+        debug.claim(session, replace(auth, principal=Principal(id=-1, email="other@corp")), did, web_code, "test")
     rotated = manage("rotate")
+    with pytest.raises(DomainError):
+        debug.claim(session, auth, did, web_code, "test")
+    debug.copy_invitation(session, recipient, did)
     for user, code in [
         (auth, invite["claim_code"]),
         (
@@ -255,8 +262,13 @@ def test_pending_cleanup(session, setup_debug, monkeypatch):
     invite = debug.node_catalog(session, token, data)
     debug.sweep(session)
     lease = debug.active(session).one()
+    web_code = debug.copy_invitation(session, auth, invite["device_id"])["claim_code"]
     lease.expires_at = utcnow() - timedelta(seconds=1)
     session.commit()
+    with pytest.raises(DomainError):
+        debug.copy_invitation(session, auth, invite["device_id"])
+    with pytest.raises(DomainError):
+        debug.claim(session, auth, invite["device_id"], web_code, "test")
     with pytest.raises(DomainError):
         debug.claim(session, auth, invite["device_id"], invite["claim_code"], "test")
     debug.sweep(session)
@@ -492,3 +504,34 @@ def test_desktop_and_web_race_one_group(session, db, setup_debug):
         .count()
         == 2
     )
+
+
+def test_web_copy_node_invitation(session, client, db, setup_debug):
+    from dataclasses import replace
+
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"])
+    group = debug.node_catalog(session, node["node_token"], dict(resource_ids=ids[:1]))
+    did = group["device_id"]
+    user = replace(auth, is_admin=False)
+    with pytest.raises(DomainError):
+        debug.copy_invitation(session, user, did)
+    session.rollback()
+    client.cookies.update(_cookie(db, True))
+    url = "/api/debug/copy_invitation"
+    response = client.post(url, json={"device_id": did})
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    code = response.json()["claim_code"]
+    assert code != group["claim_code"]
+    assert client.post(url, json={"device_id": did}).json()["claim_code"] == code
+    catalog = debug.catalog(session, auth, management=True)
+    assert catalog["cards"][0]["can_copy_invitation"]
+    assert code not in str(catalog)
+    user.principal.quota = 5
+    debug.claim(session, user, did, code, "tester")
+    assert not debug.catalog(session, auth, management=True)["cards"][0]["can_copy_invitation"]
+    with pytest.raises(DomainError):
+        debug.claim(session, auth, did, group["claim_code"], "tester")
+    session.rollback()
+    assert client.post(url, json={"device_id": did}).status_code == 403

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { creationPayload, nodeOptions, sections } from './debug-resources.mjs'
+import { claimInstruction, creationPayload, nodeOptions, sections } from './debug-resources.mjs'
 
 const props = defineProps({ admin: Boolean, api: { type: Function, required: true } })
 const open = ref(false), creating = ref(false), busy = ref(false)
@@ -66,7 +66,7 @@ async function refresh() {
     nodes.value = nodes.value.filter(id => options.value.some(o => o.id === id))
     if (!nodes.value.length && options.value.length === 1) nodes.value = [options.value[0].id]
     cards.value = (data.cards || []).map(c => ({ ...c, until: Date.now() + c.remaining_seconds * 1000 }))
-    if (instruction.value && !cards.value.some(c => c.lease_id === instruction.value.id && c.origin === 'web' && c.state === 'GRANTED')) instruction.value = null
+    if (instruction.value && !cards.value.some(matchesInstruction)) instruction.value = null
     lastRefresh = Date.now()
   } catch (e) {
     if (current === version) { lastRefresh = Date.now(); error.value = e.message }
@@ -123,12 +123,23 @@ function create() {
   const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
   operate('apply', creationPayload(picked.value, notes.value, board.value, id), '已创建虚拟设备')
 }
+function matchesInstruction(c) {
+  const item = instruction.value
+  if (!item) return false
+  if (item.deviceId) return c.can_copy_invitation && item.deviceId === c.device_id
+  return c.owned && c.origin === 'web' && c.state === 'GRANTED' && item.id === c.lease_id
+}
 async function copy(c) {
   if (busy.value) return
   busy.value = true
   manual.value = false
   try {
-    if (instruction.value?.id !== c.lease_id || instruction.value.until <= Date.now()) {
+    if (c.can_copy_invitation) {
+      instruction.value = null
+      const data = await post('copy_invitation', { device_id: c.device_id })
+      if (!open.value) return
+      instruction.value = { deviceId: c.device_id, until: Date.parse(data.expires_at), text: claimInstruction(data) }
+    } else if (!matchesInstruction(c) || instruction.value.until <= Date.now()) {
       const data = await post('handoff', { lease_id: c.lease_id })
       if (!open.value) return
       instruction.value = { id: c.lease_id, until: Date.parse(data.expires_at + 'Z'),
@@ -137,8 +148,11 @@ async function copy(c) {
     }
     try {
       await navigator.clipboard.writeText(instruction.value.text)
-      ElMessage.success('已复制给 Agent，请在交接码到期前接入')
-    } catch { manual.value = true }
+      ElMessage.success('已复制给 Agent，请在到期前接入')
+    } catch {
+      manual.value = true
+      ElMessage.warning('浏览器未允许复制，请手动复制下方接入指令')
+    }
   } catch (e) { error.value = e.message }
   finally { busy.value = false }
 }
@@ -243,6 +257,7 @@ onUnmounted(() => { clearInterval(timer); version++ })
               {{ r.capabilities?.modem?.protocols?.join(' / ') }}</p>
           </details>
           <div v-if="!c.masked" class="row tags">
+            <el-button v-if="c.can_copy_invitation" type="primary" :disabled="busy || !left(c)" @click="copy(c)">复制给 Agent</el-button>
             <template v-if="c.owned && c.state === 'GRANTED'">
               <el-button v-if="c.origin === 'web'" type="primary" :disabled="busy" @click="copy(c)">复制给 Agent</el-button>
               <el-button :disabled="busy" @click="manage('renew',c)">续期</el-button>
@@ -256,7 +271,7 @@ onUnmounted(() => { clearInterval(timer); version++ })
               </el-dropdown-menu></template>
             </el-dropdown>
           </div>
-          <el-input v-if="manual && instruction && instruction.id === c.lease_id && c.owned" type="textarea" readonly :rows="4"
+          <el-input v-if="manual && matchesInstruction(c)" type="textarea" readonly :rows="4"
             :model-value="instruction.text" @focus="e => e.target.select()" />
         </article>
       </div>

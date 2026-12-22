@@ -1237,13 +1237,16 @@ def debug_resources(identity: web_auth.WebIdentity = Depends(web_auth.require_lo
 
 
 @router.post("/debug/{operation}")
-def debug_operate(operation: str, payload: dict = Body(...),
+def debug_operate(operation: str, response: Response, payload: dict = Body(...),
                   identity: web_auth.WebIdentity = Depends(web_auth.require_login),
                   session: Session = Depends(get_session)):
     from app.domain import debug
     auth = _auth_from_web(session, identity)
     lid = payload.get("lease_id")
     try:
+        if operation == "copy_invitation":
+            response.headers["Cache-Control"] = "no-store"
+            return debug.copy_invitation(session, auth, payload.get("device_id"))
         if operation == "claim":
             return debug.claim(session, auth, payload.get("device_id"), payload.get("claim_code"),
                                minutes=payload.get("minutes"), web=True)

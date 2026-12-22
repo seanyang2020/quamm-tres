@@ -4,6 +4,8 @@ import logging
 import re
 from urllib.parse import urlsplit
 import hashlib
+import hmac
+from app.session_key import get_session_secret
 import json
 import secrets
 from datetime import timedelta
@@ -564,6 +566,33 @@ def _renew_group(session, lease, expiry):
     _send_guard(session, lease)
 
 
+def _web_claim_code(lease):
+    # Bind this alternate code to the current node invitation, including rotations.
+    message = f"debug-web-claim:v1:{lease.lease_id}:{lease.device_id}:{lease.handoff_hash}"
+    return "web_" + hmac.new(get_session_secret().encode(), message.encode(), "sha256").hexdigest()
+
+
+def _can_copy_invitation(auth, invite, lease):
+    return bool(
+        invite and lease.state == LeaseState.RESERVED and lease.handoff_hash
+        and lease.expires_at > utcnow()
+        and (auth.is_admin or invite.recipient == auth.principal.email.lower())
+    )
+
+
+def copy_invitation(session, auth, device_id):
+    denied = "接入信息无效、已过期或无权复制"
+    invite = session.get(DebugInvite, device_id) if isinstance(device_id, str) else None
+    require(invite, denied, "FORBIDDEN")
+    lease = _locked(session, invite.lease_id)
+    require(_can_copy_invitation(auth, invite, lease), denied, "FORBIDDEN")
+    result = dict(device_id=device_id, claim_code=_web_claim_code(lease),
+                  expires_at=lease.expires_at.isoformat() + "Z", targeted=bool(invite.recipient))
+    _event(session, lease, auth.email, "copy_invitation")
+    session.commit()
+    return result
+
+
 def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web=False):
     from app.domain import leasing
 
@@ -582,7 +611,13 @@ def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web
         lease.state == LeaseState.RESERVED
         and lease.expires_at > utcnow()
         and (not invite.recipient or invite.recipient == auth.principal.email.lower())
-        and secrets.compare_digest(lease.handoff_hash or "", digest(claim_code)),
+        and lease.handoff_hash
+        and (
+            secrets.compare_digest(lease.handoff_hash, digest(claim_code))
+            or (claim_code.startswith("web_") and secrets.compare_digest(
+                _web_claim_code(lease).encode(), claim_code.encode()
+            ))
+        ),
         denied,
         "FORBIDDEN",
     )
@@ -715,6 +750,7 @@ def catalog(session, auth, node_id=None, *, management=False):
             card.update(
                 owned=mine_lease,
                 source="node" if invite else "tres",
+                can_copy_invitation=_can_copy_invitation(auth, invite, lease),
                 remaining_seconds=max(0, int(lease_serial._ttl(lease))),
                 request_id=lease.resources[0].get("request_id") if mine_lease else None,
             )
