@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 
@@ -28,7 +29,7 @@ from app.config import settings
 from app.session_key import get_session_secret
 from app.db import get_session
 from app.domain.catalog import DomainError
-from app.models import Contact, Credential, Principal, WireLogNode
+from app.models import Contact, Credential, Principal, WireLogNode, LoginAssist
 from app.utils import token_prefix, utcnow
 
 SESSION_COOKIE = "quamm_session"
@@ -52,6 +53,8 @@ class WebIdentity:
     role: str                 # admin | user
     principal_id: int
     credential_id: int
+    assist_id: str | None = None
+    phone_login: bool | None = None
 
 
 @dataclass
@@ -79,14 +82,33 @@ def _b64d(text: str) -> bytes:
     return base64.urlsafe_b64decode(text.encode("ascii"))
 
 
-def make_session(credential_id: int) -> str:
+def is_phone(request: Request) -> bool:
+    # 仅用于选择界面和会话策略，UA 不作为身份凭据。
+    ua = request.headers.get("user-agent", "")
+    return bool(re.search(r"iPhone|iPod|Android.*Mobile", ua, re.I) and "Windows" not in ua)
+
+
+def make_session(credential_id: int, *, hours=None, assist_id=None, phone_login=None) -> str:
     payload = {
         "cid": credential_id,
-        "exp": int(time.time()) + settings.web_session_hours * 3600,
+        "exp": int(time.time()) + (hours or settings.web_session_hours) * 3600,
     }
+    if phone_login is not None:
+        payload["phone"] = phone_login
+    if assist_id:
+        payload["assist"] = assist_id
     body = _b64e(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     sig = _b64e(hmac.new(_secret(), body.encode("ascii"), hashlib.sha256).digest())
     return f"{body}.{sig}"
+
+
+def set_session_cookie(request, response, credential_id, hours, assist_id=None):
+    response.set_cookie(
+        SESSION_COOKIE, make_session(credential_id, hours=hours, assist_id=assist_id,
+                                     phone_login=is_phone(request) and not assist_id),
+        max_age=hours * 3600, httponly=True, secure=request.url.scheme == "https",
+        samesite="lax", path="/",
+    )
 
 
 def read_session(token: str | None) -> dict | None:
@@ -112,30 +134,38 @@ def contact_name(session: Session, email: str) -> str | None:
     return c.name if c and c.name else None
 
 
+def session_identity(session: Session, data: dict | None) -> WebIdentity | None:
+    if not data:
+        return None
+    assist_id = data.get("assist")
+    if assist_id:
+        grant = session.get(LoginAssist, assist_id)
+        if (not grant or grant.state != "active" or grant.expires_at <= utcnow()
+                or grant.credential_id != data.get("cid")):
+            return None
+    cred = session.get(Credential, data.get("cid"))
+    if not cred or not cred.active:
+        return None
+    principal = session.get(Principal, cred.principal_id)
+    if not principal or principal.status != "active":
+        return None
+    admin = not assist_id and (cred.role == _ROLE_ADMIN or principal.is_admin)
+    return WebIdentity(email=principal.email, name=principal.name or contact_name(session, principal.email),
+                       role=_ROLE_ADMIN if admin else _ROLE_USER, principal_id=principal.id,
+                       credential_id=cred.id, assist_id=assist_id, phone_login=data.get("phone"))
+
+
 def optional_identity(
     request: Request, session: Session = Depends(get_session)
 ) -> WebIdentity | None:
     """解析 cookie；无 / 无效 / 凭据已吊销 -> None（不抛错，供只读展示接口使用）。"""
     data = read_session(request.cookies.get(SESSION_COOKIE))
-    if data is None:
-        return None
-    cred = session.get(Credential, data.get("cid"))
-    if cred is None or cred.revoked:
-        return None
-    if cred.expires_at is not None and cred.expires_at <= utcnow():
-        return None
-    principal = session.get(Principal, cred.principal_id)
-    if principal is None or principal.status != "active":
-        return None
-    role = _ROLE_ADMIN if (cred.role == _ROLE_ADMIN or principal.is_admin) else _ROLE_USER
-    name = principal.name or contact_name(session, principal.email)
-    return WebIdentity(
-        email=principal.email,
-        name=name,
-        role=role,
-        principal_id=principal.id,
-        credential_id=cred.id,
-    )
+    identity = session_identity(session, data)
+    if data and data.get("assist") and not identity and request.url.path != "/api/auth/logout":
+        raise HTTPException(401, "临时登录已失效")
+    if identity and identity.assist_id and request.url.path.startswith("/api/credentials"):
+        raise HTTPException(403, "临时登录不支持凭据管理")
+    return identity
 
 
 def require_login(identity: WebIdentity | None = Depends(optional_identity)) -> WebIdentity:

@@ -476,6 +476,23 @@ class FeedbackEvidence(Base):
     images: Mapped[str] = mapped_column(Text)
 
 
+class LoginAssist(Base):
+    """登录请求兑换后，保留至临时会话过期以便手机撤销。"""
+    __tablename__ = "login_assist"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    browser_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    scan_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    code: Mapped[str | None] = mapped_column(String(6), unique=True)
+    check_number: Mapped[str] = mapped_column(String(3))
+    client: Mapped[str] = mapped_column(String(64))
+    address: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(16), default="waiting")
+    credential_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    hours: Mapped[int] = mapped_column(Integer, default=1)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(), index=True)
+
+
 class FeedbackTicket(Base):
     """仅允许提交一次反馈的短期凭证。"""
     __tablename__ = "feedback_ticket"

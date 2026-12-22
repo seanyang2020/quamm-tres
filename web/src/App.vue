@@ -1,6 +1,9 @@
 <script setup>
 import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
 import DebugResources from './DebugResources.vue'
+import ComputerLogin from './ComputerLogin.vue'
+import PhoneAssist from './PhoneAssist.vue'
+import { phoneBrowser } from './loginAssist.js'
 function deviceReasonText(reason) {
   return ({ no_binding: "未绑定串口", node_offline: "串口节点离线", link_unknown: "链路尚未验证", endpoint_unreachable: "端点不可达", probe_no_response: "探测无响应", probe_failed: "探测失败" })[reason] || reason
 }
@@ -113,6 +116,10 @@ const COMRES_TABS = [
 const booting = ref(true)
 const me = ref(null)                 // {email, name, role} | null
 const needsSetup = ref(false)
+const phone = phoneBrowser(navigator.userAgent)
+const phoneMenu = ref(false)
+const rememberPhone = ref(false)
+const qrLogin = ref(false)
 const loginToken = ref('')
 const loginError = ref('')
 const setupEmail = ref('')
@@ -6928,6 +6935,7 @@ async function openDeviceWlBindings(row) {
 }
 
 function switchPage(key) {
+  phoneMenu.value = false
   if (LEGACY_BOARD_KEYS.has(key)) key = 'devices'
   // 旧导航 key 兼容（概览卡片 / 外部入口）
   if (key === 'wirelog') { key = 'ctrlres'; ctrlresCard.value = 'comres' }
@@ -7062,13 +7070,39 @@ async function offerBrowserSave(email, password) {
   } catch (e) { /* 用户拒绝或不支持，忽略 */ }
 }
 
+async function finishAssist() {
+  try {
+    me.value = await api('/api/auth/me')
+    qrLogin.value = false
+    loginToken.value = ''
+    enterWorkspaceAfterAuth()
+  } catch (e) {
+    loginError.value = e.message
+    qrLogin.value = false
+  }
+}
+
+let assistMonitor
+watch(me, user => {
+  clearInterval(assistMonitor)
+  if (user?.temporary) {
+    assistMonitor = setInterval(async () => {
+      try {
+        const response = await fetch(apiUrl('/api/auth/me'), { cache:'no-store' })
+        if (response.status === 401 && me.value === user) location.reload()
+      } catch { /* 网络恢复后重新校验 */ }
+    }, 10000)
+  }
+})
+onUnmounted(() => clearInterval(assistMonitor))
+
 async function doLogin() {
   loginError.value = ''
   const token = loginToken.value.trim()
   try {
     me.value = await api('/api/auth/login', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({ token, remember: phone && rememberPhone.value }),
     })
     await offerBrowserSave(me.value.email, token)
     loginToken.value = ''
@@ -7085,6 +7119,9 @@ watch(me, (cur, prev) => {
 async function doLogout() {
   try { await api('/api/auth/logout', { method: 'POST' }) } catch (e) { /* ignore */ }
   me.value = null
+  phoneMenu.value = false
+  rememberPhone.value = false
+  qrLogin.value = false
   active.value = 'devices'
   setupResult.value = null
 }
@@ -7651,22 +7688,41 @@ const legendRole = [
   </div>
 
   <!-- 登录页 -->
-  <div v-else-if="!me" class="auth-screen">
-    <el-card class="auth-card">
-      <h2>Quamm TRES 登录</h2>
-      <p>请输入你的 rr_ 接入凭据（与 MCP 同一套 token）。</p>
-      <form autocomplete="on" @submit.prevent="doLogin">
-        <el-input v-model="loginToken" type="password" show-password name="token"
-          autocomplete="current-password" placeholder="rr_..." />
-        <div style="margin-top: 12px"><el-button type="primary" native-type="submit">登录</el-button></div>
+  <div v-else-if="!me" class="auth-screen login-bg">
+    <section class="login-panel">
+      <header>
+        <b><span>Q</span> Quamm TRES</b>
+        <button v-if="!phone" @click="qrLogin = !qrLogin; loginError = ''">
+          <svg v-if="!qrLogin" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M2 2h6v6H2zM12 2h6v6h-6zM2 12h6v6H2zM12 11v4h6v4M17 11h2M12 18h2"/>
+          </svg>{{ qrLogin ? 'Token 登录' : '扫码登录' }}
+        </button>
+      </header>
+      <h2>{{ qrLogin ? '手机扫码登录' : '登录控制台' }}</h2>
+      <ComputerLogin v-if="qrLogin && !phone" @login="finishAssist" />
+      <form v-else autocomplete="on" @submit.prevent="doLogin">
+        <p>{{ phone ? '输入邮件中的 Token，登录后可为电脑扫码授权。' : '使用与 MCP 相同的接入凭据，或用手机扫码。' }}</p>
+        <label for="login-token">接入凭据</label>
+        <el-input id="login-token" v-model="loginToken" type="password" show-password name="token"
+          size="large" autocomplete="current-password" placeholder="rr_..." />
+        <el-checkbox v-if="phone" v-model="rememberPhone">在此手机上保持登录 30 天</el-checkbox>
+        <el-button type="primary" size="large" native-type="submit" :disabled="!loginToken.trim()">登录</el-button>
       </form>
-      <p v-if="loginError" class="err">{{ loginError }}</p>
-    </el-card>
+      <p v-if="loginError" class="err" role="alert">{{ loginError }}</p>
+    </section>
   </div>
 
   <!-- 主界面 -->
-  <el-container v-else class="app-shell" style="height: 100vh">
-    <el-aside width="200px" class="app-aside" style="border-right: 1px solid #eee; display: flex; flex-direction: column">
+  <el-container v-else class="app-shell" :class="{ 'phone-shell': phone && !me.temporary }" style="height: 100vh">
+    <template v-if="phone && !me.temporary">
+      <div class="phone-top">
+        <button aria-label="导航菜单" :aria-expanded="phoneMenu" @click="phoneMenu = !phoneMenu">{{ phoneMenu ? '×' : '☰' }}</button>
+        <b>Quamm TRES</b>
+        <PhoneAssist :email="me.email" />
+      </div>
+      <button v-if="phoneMenu" class="phone-mask" aria-label="收起导航" @click="phoneMenu = false"></button>
+    </template>
+    <el-aside width="200px" class="app-aside" :class="{ expanded: phoneMenu }" style="border-right: 1px solid #eee; display: flex; flex-direction: column">
       <div class="app-brand">
         <span class="app-brand-name">Quamm TRES</span>
         <span
@@ -7676,7 +7732,7 @@ const legendRole = [
         >{{ versionLabel.text }}</span>
       </div>
       <el-menu :default-active="active === 'device' ? 'devices' : active" @select="switchPage" style="flex: 1; min-width: 0">
-        <el-menu-item v-for="p in pages.filter(x => !x.admin || me.role === 'admin')" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
+        <el-menu-item v-for="p in pages.filter(x => (!x.admin || me.role === 'admin') && (!me.temporary || x.key !== 'credentials'))" :key="p.key" :index="p.key">{{ p.label }}</el-menu-item>
       </el-menu>
       <a class="feedback-entry" :href="feedbackUrl" target="_blank" rel="noopener">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
@@ -7684,6 +7740,7 @@ const legendRole = [
         </svg>问题反馈<span aria-hidden="true">↗</span>
       </a>
       <div class="user-box">
+        <el-tag v-if="me.temporary" type="warning" size="small">临时登录</el-tag>
         <template v-if="userDisplay.showName">
           <div class="user-name">{{ userDisplay.name }}</div>
           <div class="user-email" :title="userDisplay.email">{{ userDisplay.email }}</div>
@@ -12005,6 +12062,29 @@ const legendRole = [
 .wl-endpoint { font-family: Consolas, Monaco, "Courier New", monospace; font-size: 12px; }
 .wl-source-link { padding: 0 !important; font-size: 13px; font-weight: 600; }
 .auth-screen { display: flex; align-items: center; justify-content: center; min-height: 100vh; background: #f5f7fa; }
+.login-bg {background:radial-gradient(ellipse at 50% 0,#e6f1ff,transparent 70%),#f5f8fc; font-family:system-ui,sans-serif; color:#152e4c}
+.login-panel {box-sizing:border-box; width:min(432px,92vw); margin:22px 0; padding:30px; border:1px solid #dfe8f2; border-radius:20px; background:white; box-shadow:0 14px 46px #223b6010}
+.login-panel header,.login-panel header b,.login-panel header button{display:flex;align-items:center;gap:7px}
+.login-panel header{justify-content:space-between}
+.login-panel header b span{background:#1862cc;color:white;padding:4px 9px;border-radius:9px}
+.login-panel header button{border:0;color:#175ab8;font-size:14px;background:#eef5ff;padding:8px 10px;border-radius:9px;cursor:pointer}
+.login-panel header button:hover{background:#daebff}
+.login-panel h2{font-size:23px;margin:26px 0 8px}
+.login-panel form p{font-size:14px;line-height:1.6;color:#536981;margin:0 0 22px}
+.login-panel form label[for]{display:block;font-size:14px;font-weight:600;margin:0 0 8px}
+.login-panel form .el-button{margin-top:18px;width:100%;background:#1964cc;border:none;border-radius:9px}
+.login-panel .el-checkbox{margin-top:12px}
+.login-panel form .el-button.is-disabled{background:#789ecf}
+.phone-top{position:fixed;top:0;left:0;right:0;height:58px;display:flex;align-items:center;gap:9px;padding-left:12px;background:white;border-bottom:1px solid #e6edf4;z-index:1001;color:#153351;font:16px system-ui,sans-serif}
+.phone-top > button:first-child{font:23px system-ui,sans-serif;background:none;border:0;color:inherit;padding:6px}
+.phone-mask{position:fixed;inset:58px 0 0;z-index:998;background:#172c4777;border:0}
+.phone-shell .app-aside{position:fixed;inset:58px auto 0 0;z-index:999;background:white;width:min(280px,80vw)!important}
+.phone-shell .app-aside:not(.expanded),.phone-shell .app-brand{display:none!important}
+.phone-shell .app-main{padding:70px 12px 12px}
+.phone-shell .device-stats-grid > .ov-card{flex:1 1 28%;max-width:calc((100% - 24px)/3)}
+.phone-shell .ov-card .el-card__body{padding:12px}
+.phone-shell .device-status-bar{font-size:11px}
+@media(max-width:480px){.login-panel{padding:22px}.login-panel header b{font-size:14px}}
 .auth-card { width: 420px; }
 .auth-card h2 { margin-top: 0; }
 .err { color: #f56c6c; font-size: 13px; }

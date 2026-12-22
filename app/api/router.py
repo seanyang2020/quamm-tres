@@ -30,6 +30,7 @@ from app.constants import (
     is_claimable,
     version_info,
 )
+from app.api.login_assist import router as assist_router
 from app.db import get_session
 from app.domain import catalog, credentials, feedback, leasing, patrol
 from app.domain import audit as audit_log
@@ -66,6 +67,7 @@ from app.security import AuthError, resolve_token
 from app.utils import hash_token, new_id, new_token, token_prefix, utcnow
 
 router = APIRouter(prefix="/api")
+router.include_router(assist_router)
 
 
 def _iso(dt) -> str | None:
@@ -179,11 +181,12 @@ def auth_setup(payload: dict = Body(...), session: Session = Depends(get_session
 
 @router.post("/auth/login")
 def auth_login(
+    request: Request,
     response: Response,
     payload: dict = Body(...),
     session: Session = Depends(get_session),
 ):
-    """用 rr_ token 换 8 小时 HttpOnly 会话 cookie；token 校验复用 MCP 同一套逻辑。"""
+    """用 rr_ token 换 HttpOnly 会话 cookie；token 校验复用 MCP 同一套逻辑。"""
     token = str(payload.get("token") or "").strip()
     if not token.startswith(settings.token_prefix):
         raise HTTPException(status_code=401, detail="无效的 rr_ token")
@@ -194,14 +197,8 @@ def auth_login(
 
     role = "admin" if (auth.credential.role == "admin" or auth.principal.is_admin) else "user"
     name = auth.principal.name or _contact_name(session, auth.principal.email)
-    response.set_cookie(
-        web_auth.SESSION_COOKIE,
-        web_auth.make_session(auth.credential.id),
-        max_age=settings.web_session_hours * 3600,
-        httponly=True,
-        samesite="lax",
-        path="/",
-    )
+    hours = 720 if web_auth.is_phone(request) and payload.get("remember") is True else settings.web_session_hours
+    web_auth.set_session_cookie(request, response, auth.credential.id, hours)
     return {"email": auth.principal.email, "name": name, "role": role,
             "principal_id": auth.principal.id}
 
@@ -209,11 +206,15 @@ def auth_login(
 @router.get("/auth/me")
 def auth_me(identity: web_auth.WebIdentity = Depends(web_auth.require_login)):
     return {"email": identity.email, "name": identity.name, "role": identity.role,
-            "principal_id": identity.principal_id}
+            "principal_id": identity.principal_id, "temporary": bool(identity.assist_id)}
 
 
 @router.post("/auth/logout")
-def auth_logout(response: Response):
+def auth_logout(response: Response, identity=Depends(web_auth.optional_identity), session=Depends(get_session)):
+    if identity and identity.assist_id:
+        from app.models import LoginAssist
+        session.query(LoginAssist).filter_by(id=identity.assist_id, state="active").update({"state": "revoked"})
+        session.commit()
     response.delete_cookie(web_auth.SESSION_COOKIE, path="/")
     return {"ok": True}
 

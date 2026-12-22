@@ -338,24 +338,11 @@ def _resolve_shell_target(node, binding, slot: int) -> tuple[str, int, str]:
 def _ws_identity(session, ws):
     """WebSocket 里的登录态校验（cookie 与 HTTP 同源，逻辑对齐 optional_identity）。"""
     data = web_auth.read_session(ws.cookies.get(web_auth.SESSION_COOKIE))
-    if data is None:
+    identity = web_auth.session_identity(session, data)
+    if not identity:
         return None
-    cred = session.get(Credential, data.get("cid"))
-    if cred is None or cred.revoked:
-        return None
-    if cred.expires_at is not None and cred.expires_at <= utcnow():
-        return None
-    principal = session.get(Principal, cred.principal_id)
-    if principal is None or principal.status != "active":
-        return None
-    role = "admin" if (cred.role == "admin" or principal.is_admin) else "user"
-    # principal_id = Principal.id（模型无 principal.principal_id；对齐 WebIdentity）
-    return {
-        "email": principal.email,
-        "role": role,
-        "credential_id": cred.id,
-        "principal_id": principal.id,
-    }
+    return {"email": identity.email, "role": identity.role, "credential_id": identity.credential_id,
+            "principal_id": identity.principal_id, "assist_id": identity.assist_id}
 
 
 @router.websocket("/nodes/{node_id}/ports/{slot}/shell")
@@ -577,7 +564,16 @@ async def node_port_shell(ws: WebSocket, node_id: str, slot: int):
             elif kind == "ping":
                 await send({"type": "pong"})
 
+    async def watch_temporary_session():
+        while True:
+            await asyncio.sleep(3)
+            with SessionLocal() as check:
+                if not _ws_identity(check, ws):
+                    return
+
     tasks = [asyncio.create_task(pump_out()), asyncio.create_task(pump_in())]
+    if ident.get("assist_id"):
+        tasks.append(asyncio.create_task(watch_temporary_session()))
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in tasks:

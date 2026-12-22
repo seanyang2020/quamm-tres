@@ -1,0 +1,238 @@
+<script setup>
+import { ref, nextTick, onUnmounted } from 'vue'
+import { assist, scanPrefix } from './loginAssist.js'
+
+defineProps({ email: String })
+const modal = ref(), video = ref(), album = ref(), mode = ref(''), error = ref('')
+const pending = ref(null), hours = ref(1), code = ref(''), busy = ref(false)
+const sessions = ref([]), left = ref(0)
+let stream, frame, timer, epoch = 0
+function stop() {
+  epoch++
+  clearTimeout(frame)
+  clearInterval(timer)
+  stream?.getTracks().forEach(t => t.stop())
+  stream = null
+}
+function change(page) {
+  stop()
+  mode.value = page
+  error.value = ''
+  busy.value = false
+}
+function close() {
+  if (pending.value) assist('confirm', { id:pending.value.id, approve:false }).catch(() => {})
+  pending.value = null
+  code.value = ''
+  change('')
+}
+onUnmounted(close)
+async function lookup(value) {
+  if (busy.value) return
+  stop()
+  const current = epoch
+  busy.value = true
+  error.value = ''
+  try {
+    const data = await assist('scan',{value})
+    if (current !== epoch) {
+      assist('confirm', { id:data.id, approve:false }).catch(() => {})
+      return
+    }
+    pending.value = data
+    hours.value = 1
+    code.value = ''
+    change('confirm')
+    left.value = data.ttl
+    const until = Date.now() + data.ttl * 1000
+    timer = setInterval(() => {
+      left.value = Math.max(0, Math.ceil((until - Date.now())/1000))
+      if (!left.value) {
+        pending.value = null
+        change('number')
+        error.value = '已过期，请刷新电脑登录码。'
+      }
+    }, 500)
+  } catch (e) {
+    if (current !== epoch) return
+    change('number')
+    error.value = e.message
+  }
+}
+const canvas = document.createElement('canvas')
+const ctx = canvas.getContext('2d', {willReadFrequently:true})
+function decode(jsQR, source, w, h) {
+  const scale = Math.min(1, 1440 / Math.max(w,h))
+  canvas.width = w * scale
+  canvas.height = h * scale
+  ctx.drawImage(source,0,0,canvas.width,canvas.height)
+  const image = ctx.getImageData(0,0,canvas.width,canvas.height)
+  const result = jsQR(image.data, image.width, image.height)
+  if (!result) return false
+  const value = result.data.slice(scanPrefix.length)
+  if (!result.data.startsWith(scanPrefix) || !/^[a-zA-Z0-9_-]{43}$/.test(value))
+    throw Error('请扫描电脑上 TRES 登录页的二维码。')
+  lookup(value)
+  return true
+}
+async function camera() {
+  change('camera')
+  const current = epoch
+  if (!navigator.mediaDevices?.getUserMedia) {
+    change('number')
+    error.value = '当前浏览器无法使用相机。可直接输入电脑上的六位码，或从相册识别。'
+    return
+  }
+  try {
+    await nextTick()
+    if (current !== epoch) return
+    const media = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false})
+    if (current !== epoch) { media.getTracks().forEach(t=>t.stop()); return }
+    stream = media
+    video.value.srcObject = media
+    await video.value.play()
+    const {default: jsQR} = await import('jsqr')
+    function tick() {
+      if (current !== epoch) return
+      const el = video.value
+      try {
+        if (el?.readyState >= 2 && decode(jsQR, el, el.videoWidth, el.videoHeight)) return
+      } catch(e) { error.value = e.message }
+      frame = setTimeout(tick,250)
+    }
+    tick()
+  } catch {
+    if (current !== epoch) return
+    change('number')
+    error.value = '无法打开相机，可允许相机权限后重试，或输入六位码。'
+  }
+}
+async function fromAlbum(event) {
+  const file = event.target.files[0]
+  if (!file) return
+  event.target.value = ''
+  change('number')
+  busy.value = true
+  const current = epoch
+  const url = URL.createObjectURL(file)
+  try {
+    const img = new Image()
+    img.src = url
+    const [{default: jsQR}] = await Promise.all([import('jsqr'),img.decode()])
+    if (current !== epoch) return
+    busy.value = false
+    if (!decode(jsQR, img, img.naturalWidth, img.naturalHeight)) error.value = '没有识别到二维码，请换一张图片。'
+  } catch(e) {
+    if (current === epoch) { error.value = e.message; busy.value = false }
+  } finally { URL.revokeObjectURL(url) }
+}
+async function decide(approve) {
+  if (!pending.value || busy.value) return
+  const current = epoch
+  busy.value = true
+  try {
+    await assist('confirm', {id:pending.value.id, hours:hours.value, approve})
+    if (current !== epoch) return
+    pending.value = null
+    change(approve ? 'done':'denied')
+  } catch(e) {
+    if (current === epoch) { error.value = e.message; busy.value = false }
+  }
+}
+async function manage(id) {
+  change('sessions')
+  const current = epoch
+  busy.value = true
+  try {
+    if (id) await assist('sessions/'+id+'/revoke',{})
+    const rows = await assist('sessions')
+    if (current === epoch) sessions.value = rows
+  } catch(e) { if (current === epoch) error.value = e.message }
+  finally { if (current === epoch) busy.value = false }
+}
+function open() {
+  modal.value.showModal()
+  camera()
+}
+</script>
+
+<template>
+  <button class="scan-open" @click="open">
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <path d="M3 9V4h6M15 4h6v5M21 15v5h-6M9 20H3v-5M2 12h20"/>
+    </svg>扫一扫
+  </button>
+  <dialog ref="modal" @close="close" class="assist">
+    <header><b>{{ mode==='sessions'?'已授权电脑':mode==='confirm'?'确认电脑登录':'电脑登录协助' }}</b>
+      <button aria-label="关闭" @click="modal.close()">×</button>
+    </header>
+    <template v-if="['camera','number'].includes(mode)">
+      <nav>
+        <button :class="{on:mode==='camera'}" @click="camera">扫码</button>
+        <button :class="{on:mode==='number'}" @click="change('number')">数字码</button>
+      </nav>
+      <template v-if="mode==='camera'">
+        <div class="lens"><video ref="video" muted autoplay playsinline></video></div>
+        <p>对准电脑上 TRES 登录页的二维码</p>
+      </template>
+      <form v-else @submit.prevent="lookup(code)">
+        <p>输入电脑登录页显示的 6 位数字码</p>
+        <input aria-label="六位数字码" type="text" inputmode="numeric" autocomplete="off" placeholder="000 000"
+          :value="code" @input="code = $event.target.value.replace(/\D/g,'').slice(0,6); $event.target.value = code">
+        <button class="primary" :disabled="code.length!==6 || busy">下一步</button>
+      </form>
+      <input hidden type="file" ref="album" accept="image/*" @change="fromAlbum">
+      <button class="link" :disabled="busy" @click="album.click()">从相册识别</button>
+      <button class="link" @click="manage()">已授权电脑</button>
+    </template>
+    <template v-else-if="mode==='confirm'">
+      <div class="match">请核对电脑上的数字<strong>{{ pending.check }}</strong>剩余 {{ left }} 秒</div>
+      <dl><dt>登录账号</dt><dd>{{ email }}</dd><dt>登录设备</dt><dd>{{ pending.client }}</dd><dt>网络地址</dt><dd>{{ pending.address }}</dd></dl>
+      <nav><button v-for="h in [1,8]" :key="h" :class="{on:hours===h}" @click="hours=h">{{ h }} 小时</button></nav>
+      <p>仅授权你面前的电脑。临时会话仅有普通用户权限，不能管理凭据或授权其他设备。</p>
+      <button class="primary" :disabled="busy || !left" @click="decide(true)">确认登录</button>
+      <button :disabled="busy" @click="decide(false)">拒绝登录</button>
+    </template>
+    <template v-else-if="mode==='sessions'">
+      <p v-if="busy">正在更新…</p>
+      <p v-else-if="!sessions.length && !error">没有正在使用的临时会话</p>
+      <div class="session" v-for="row in sessions" :key="row.id">
+        <b>{{ row.client }}</b><br>{{ row.address }}<br>{{ new Date(row.expires).toLocaleString() }} 到期
+        <button :disabled="busy" @click="manage(row.id)">退出此电脑</button>
+      </div>
+      <button @click="manage()">刷新</button><button @click="change('number')">返回</button>
+    </template>
+    <template v-else-if="mode">
+      <h3>{{ mode==='done'?'已确认，请返回电脑':'已拒绝本次登录' }}</h3>
+      <button class="primary" @click="modal.close()">完成</button>
+    </template>
+    <p role="alert" v-if="error">{{ error }}</p>
+  </dialog>
+</template>
+
+<style scoped>
+.scan-open{position:fixed;top:10px;right:12px;z-index:1000;display:flex;align-items:center;gap:6px;border:0;border-radius:10px;background:#1763cb;color:#fff;padding:10px 14px;box-shadow:0 3px 12px #00347729;font-size:15px}
+.assist{width:min(410px,94vw);box-sizing:border-box;max-height:93dvh;padding:20px;border:none;border-radius:20px;color:#192f4e;text-align:center;font:15px/1.55 system-ui,sans-serif;overflow:auto}
+.assist::backdrop{background:#101e36aa}
+header,nav{display:flex;align-items:center;justify-content:space-between}
+header{font-size:18px;margin-bottom:16px}
+.assist button{border:0;background:none;color:#1c5ab5;font:inherit;padding:11px;cursor:pointer;border-radius:10px}
+header button{font-size:26px!important;padding:0 6px!important;color:#567!important}
+nav{background:#eef3f9;border-radius:12px;padding:4px}
+nav button{flex:1;color:#52647a!important;padding:7px!important}
+nav .on{background:white;color:#145abb!important;box-shadow:0 2px 5px #18395a18}
+.lens{overflow:hidden;background:#132235;border-radius:14px;aspect-ratio:1;margin:18px auto 0;max-width:280px}
+video{width:100%;height:100%;object-fit:cover}
+p{font-size:14px;color:#566a82}
+.assist .primary{display:block;width:100%;color:white;background:#1662cd;font-weight:600;margin-top:14px}
+button:disabled{opacity:.5}
+input[type=text]{width:100%;box-sizing:border-box;padding:14px;border:1px solid #a6bcd5;border-radius:10px;text-align:center;letter-spacing:6px;font:600 26px monospace;color:#23496e}
+.match{background:#edf6ff;color:#315983;border-radius:14px;padding:14px}
+strong{display:block;letter-spacing:7px;font:700 44px/1.45 monospace;color:#1355aa}
+dl{display:grid;grid-template-columns:auto 1fr;gap:10px;text-align:left}
+dt{color:#5d7088}
+dd{text-align:right;margin:0;overflow-wrap:anywhere}
+.session{padding:14px;border-bottom:1px solid #e2eaf3}
+.session button{display:block;margin:auto;color:#b32626}
+[role=alert]{color:#a53d1c}
+</style>
