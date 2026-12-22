@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pathlib import Path
 from sqlalchemy import func
@@ -373,6 +373,59 @@ def device_detail(
         )
     except catalog.DomainError as e:
         raise HTTPException(status_code=404, detail=e.message)
+
+
+@router.get("/devices/{device_id}/lease-history")
+def device_lease_history(
+    device_id: str,
+    page: int = Query(1, ge=1, le=1_000_000),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+    session: Session = Depends(get_session),
+):
+    """最近 72 小时内实际占用过该设备的租约。续租只更新原租约。"""
+    if session.get(Device, device_id) is None:
+        raise HTTPException(status_code=404, detail="设备不存在")
+    now = utcnow()
+    since = now - timedelta(hours=72)
+    # 预留未确认时没有 granted_at。宽限期仍占用设备，以实际回收时间为准。
+    q = session.query(Lease).filter(
+        Lease.device_id == device_id,
+        Lease.granted_at <= now,
+        (Lease.released_at > since) | Lease.state.in_([LeaseState.GRANTED, LeaseState.EXPIRING]),
+    )
+    if _is_user_view(identity):
+        q = q.filter(Lease.principal_id == identity.principal_id)
+    size = 6
+    total = q.count()
+    rows = (
+        q.add_columns(Principal.email, Principal.name, Contact.name, Credential.agent_label)
+        .join(Principal, Principal.id == Lease.principal_id)
+        .outerjoin(Contact, Contact.email == Principal.email)
+        .outerjoin(Credential, Credential.id == Lease.credential_id)
+        .order_by(Lease.granted_at.desc(), Lease.lease_id.desc())
+        .offset((page - 1) * size).limit(size).all()
+    )
+    return {
+        "total": total,
+        "page_size": size,
+        "items": [
+            {
+                "lease_id": lease.lease_id,
+                "state": lease.state,
+                "name": contact or name,
+                "email": email,
+                "agent_label": agent,
+                "origin": lease.origin,
+                "purpose": lease.purpose,
+                "granted_at": _iso(lease.granted_at),
+                "expires_at": _iso(lease.expires_at),
+                "released_at": _iso(lease.released_at),
+                "end_reason": lease.end_reason,
+                "duration_seconds": max(0, int(((lease.released_at or now) - lease.granted_at).total_seconds())),
+            }
+            for lease, email, name, contact, agent in rows
+        ],
+    }
 
 
 @router.get("/devices/{device_id}/capabilities")

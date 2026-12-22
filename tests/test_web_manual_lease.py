@@ -310,3 +310,54 @@ def test_web_apply_idempotent_own_lease(client, session, db):
         .count()
     )
     assert active == 1
+
+
+def test_device_lease_history_window_and_visibility(client, session, db, monkeypatch):
+    from datetime import timedelta
+
+    now = utcnow()
+    monkeypatch.setattr("app.api.router.utcnow", lambda: now)
+    device = _add_device(session, "history-test")
+    _add_device(session, "history-other")
+    principals = {p.email: p.id for p in session.query(Principal)}
+    user = "user01@corp.com"
+    other = "user02@corp.com"
+
+    def add(key, start, end, owner=user, target=device.device_id):
+        session.add(Lease(
+            lease_id=key, device_id=target, principal_id=principals[owner],
+            granted_at=now - timedelta(hours=start) if start else None,
+            released_at=now - timedelta(hours=end) if end else None,
+            expires_at=now + timedelta(hours=2), created_at=now - timedelta(days=5),
+            state=LeaseState.RELEASED if end else LeaseState.GRANTED,
+            ttl_minutes=60, purpose="串口回归", serial_token_label="private",
+        ))
+
+    add("outside", 90, 72)
+    add("overlap", 80, 70, other)
+    add("unconfirmed", None, 68)
+    add("elsewhere", 2, 1, target="history-other")
+    for i in range(6):
+        add(f"past-{i}", 4 + i * 2, 3 + i * 2)
+    add("active", 1, None)
+    session.commit()
+    url = "/api/devices/history-test/lease-history"
+    assert client.get(url).status_code == 401
+    admin = _cookie(db, "admin@corp.com")
+    result = client.get(url, cookies=admin).json()
+    assert result["total"] == 8
+    assert len(result["items"]) == result["page_size"] == 6
+    first = result["items"][0]
+    assert first["lease_id"] == "active"
+    assert first["duration_seconds"] == 3600
+    assert first["purpose"] == "串口回归"
+    assert first["released_at"] is None
+    assert "serial_token_label" not in first
+    last = client.get(url + "?page=2", cookies=admin).json()["items"]
+    assert [r["lease_id"] for r in last] == ["past-5", "overlap"]
+    assert last[-1]["duration_seconds"] == 36000
+    mine = client.get(url, cookies=_cookie(db, other)).json()
+    assert mine["total"] == 1
+    assert mine["items"][0]["lease_id"] == "overlap"
+    assert client.get(url + "?page=0", cookies=admin).status_code == 422
+    assert client.get("/api/devices/missing/lease-history", cookies=admin).status_code == 404

@@ -1,4 +1,5 @@
 <script setup>
+import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
 import DebugResources from './DebugResources.vue'
 function deviceReasonText(reason) {
   return ({ no_binding: "未绑定串口", node_offline: "串口节点离线", link_unknown: "链路尚未验证", endpoint_unreachable: "端点不可达", probe_no_response: "探测无响应", probe_failed: "探测失败" })[reason] || reason
@@ -8780,6 +8781,8 @@ const legendRole = [
                 <el-descriptions-item label="电源绑定">{{ (devicePowerBindings || []).length }} 路</el-descriptions-item>
               </el-descriptions>
             </el-card>
+            <DeviceLeaseHistory :key="devicePage.device_id" :device="devicePage"
+              :api="api" :format-local="formatLocal" :admin="me.role === 'admin'" />
           </el-col>
         </el-row>
       </div>
