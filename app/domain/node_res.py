@@ -288,6 +288,7 @@ def _tcp_com_item(
         "purpose": (lease.purpose if (occupied and lease is not None) else None),
         "expires_at": _iso(binding.allocated_expire) if occupied else None,
         "origin": (lease.origin if (occupied and lease is not None) else None),
+        "health_state": binding.health_state,
         # 1.2.3：TRES→endpoint 可达性（未测为 null）
         "reach_ok": binding.reach_ok,
         "reach_error": binding.reach_error,
@@ -421,13 +422,13 @@ def resource_status(
         device = devices.get(b.bound_device_id) if b.bound_device_id else None
         add_resource(_tcp_com_item(b, lease=lease, device=device, now=now), b.allocated_by)
 
-    leased_keys: set[str] = set()
+    leased_items: dict[str, dict] = {}
     for row in power_leases:
         pb = power_bind_by_ch.get((row["power_dev"], int(row["channel"])))
         bound_id = pb.device_id if pb is not None else None
         device = devices.get(bound_id) if bound_id else None
         item = _powercom_item(row, bound_device_id=bound_id, device=device)
-        leased_keys.add(item["key"])
+        leased_items[item["key"]] = item
         add_resource(item, row.get("holder"))
 
     # 未占用的电源通道也进清单（与 counts.total 对齐）
@@ -439,14 +440,16 @@ def resource_status(
     )
     for inv in inv_rows:
         k = powercom_key(inv.power_dev, inv.channel)
-        if k in leased_keys:
-            continue
-        pb = power_bind_by_ch.get((inv.power_dev, int(inv.channel)))
-        bound_id = pb.device_id if pb is not None else None
-        device = devices.get(bound_id) if bound_id else None
-        resources.append(
-            _powercom_idle_item(inv, bound_device_id=bound_id, device=device)
-        )
+        item = leased_items.get(k)
+        if item is None:
+            pb = power_bind_by_ch.get((inv.power_dev, int(inv.channel)))
+            bound_id = pb.device_id if pb is not None else None
+            device = devices.get(bound_id) if bound_id else None
+            item = _powercom_idle_item(inv, bound_device_id=bound_id, device=device)
+            resources.append(item)
+        # 复用 powerres/sync 的设备探测快照，不读取继电器，也不推断 TCP 可达性。
+        item.update(device_state=inv.device_state, last_probe_at_ms=inv.probe_at,
+                    error_code=inv.error_code)
 
     occupied_n = sum(1 for r in resources if r.get("occupied"))
     total = len(resources)

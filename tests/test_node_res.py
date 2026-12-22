@@ -213,6 +213,18 @@ def test_16_status_both(client, session):
     kinds = {(x["kind"], x["key"]) for x in body["resources"] if x["occupied"]}
     assert ("tcp-com", "COM5") in kinds
     assert ("powercom", "relay1:CH2") in kinds
+    rows = {r["key"]: r for r in body["resources"]}
+    assert rows["COM5"]["health_state"] == "online"
+    assert rows["relay1:CH2"]["device_state"] is None  # 旧端只报通道 on
+    powerres.sync_inventory(session, nid, [{
+        "id": "relay1", "device_state": "absent", "error_code": "NO_PORT",
+        "last_probe_at_ms": 1780000000123,
+        "channels": [{"ch": 2, "state": "on", "endpoint": "tcp://127.0.0.1:9902"}],
+    }])
+    body = node_res.resource_status(session, prov["node_token"])
+    power, = [r for r in body["resources"] if r["key"] == "relay1:CH2"]
+    assert power["occupied"] and power["device_state"] == "absent"
+    assert power["error_code"] == "NO_PORT" and power["last_probe_at_ms"] == 1780000000123
 
 
 # ---- 17：detach tcp-com 不影响同 device 其它 COM；power CH 互不影响 ----------

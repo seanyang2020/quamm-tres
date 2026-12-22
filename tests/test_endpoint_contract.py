@@ -65,7 +65,7 @@ def test_power_reporter_to_tres(db, monkeypatch):
 
     from starlette.testclient import TestClient
     from registrar.config import TresConfig
-    from registrar.powerres import PowerResReporter
+    from registrar.powerres import PowerResReporter, power_snapshot
     from registrar.tres_client import TresClient
     from app.main import app
     from app.models import PowerResInventory
@@ -89,11 +89,21 @@ def test_power_reporter_to_tres(db, monkeypatch):
     monkeypatch.setattr(transport, "_open_split", forward)
     reporter = PowerResReporter(transport)
     assert reporter.sync(nid, [], revision=1)
-    rows = [{"id": "rack", "channels": [{"ch": 1, "endpoint": "tcp://127.0.0.1:9200"}]}]
+    rows = power_snapshot({"enabled": True, "devices": [{
+        "id": "rack", "device_state": "ok", "last_probe_at_ms": 1780000000123,
+        "channels": [{"ch": 1, "state": "off", "endpoint": "tcp://127.0.0.1:9200"}],
+    }]})
     assert reporter.sync(nid, rows, revision=2)
     assert transport.powerres_sync(json.loads(sent[0].data))["ignored"]
     with db.session() as s:
         assert s.query(PowerResInventory).one().power_dev == "rack"
+    status = client.get("/api/node-res/resource-status", headers={
+        "Authorization": "Bearer " + host["node_token"],
+    })
+    assert status.status_code == 200
+    power = status.json()["resources"][0]
+    assert power["key"] == "rack:CH1" and power["device_state"] == "ok"
+    assert power["last_probe_at_ms"] == 1780000000123 and "reach_ok" not in power
     assert reporter.sync(nid, [], revision=3)
     with db.session() as s:
         assert s.query(PowerResInventory).count() == 0
