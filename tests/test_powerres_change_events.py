@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import json
-import time
+from datetime import timedelta
 
 import pytest
 
@@ -26,6 +26,19 @@ from app.models import (
     PowerResLease,
 )
 from app.utils import utcnow
+
+
+@pytest.fixture
+def advance_events(monkeypatch):
+    """仅控制电源事件合并的时钟，避免并发回归和系统校时影响 1 秒边界。"""
+    now = utcnow()
+    monkeypatch.setattr(powerres, "utcnow", lambda: now)
+
+    def advance(seconds=2):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    return advance
 
 
 @pytest.fixture
@@ -93,15 +106,15 @@ def test_upsert_payload_minimal_keys(session):
 
 # ---- P1-6：lease 事件写入点 -------------------------------------------------
 
-def test_lease_events_acquire_renew_release(session):
+def test_lease_events_acquire_renew_release(session, advance_events):
     node = _add_node(session, "pwr-ev-lease")
     nid = node["node_id"]
     _sync_node(session, nid)
     session.commit()
     powerres_lease.acquire(session, nid, "relay1", 1, "web:a@x")
-    time.sleep(1.05)
+    advance_events()
     powerres_lease.renew(session, nid, "relay1", 1, "web:a@x")
-    time.sleep(1.05)
+    advance_events()
     powerres_lease.release(session, nid, "relay1", 1, "web:a@x")
     evs = _events(session, nid, op="lease")
     assert [json.loads(r.payload_json)["event"] for r in evs] == [
@@ -111,19 +124,19 @@ def test_lease_events_acquire_renew_release(session):
         assert set(_payload(r).keys()) == MIN_KEYS | {"event"}
 
 
-def test_lease_force_steal_and_forced_by_node_events(session):
+def test_lease_force_steal_and_forced_by_node_events(session, advance_events):
     node = _add_node(session, "pwr-ev-steal")
     nid = node["node_id"]
     _sync_node(session, nid)
     session.commit()
     powerres_lease.acquire(session, nid, "relay1", 1, "web:a@x")
-    time.sleep(1.05)
+    advance_events()
     # admin 抢租：旧 holder forced_release + 新 acquire（同事务、1s 窗口内
     # 合并为一行，最终态 = acquire，前端反正整行替换）
     powerres_lease.force_steal(session, nid, "relay1", 1, "web:b@x", "urgent")
     evs = _events(session, nid, op="lease")
     assert [json.loads(r.payload_json)["event"] for r in evs] == ["acquire", "acquire"]
-    time.sleep(1.05)
+    advance_events()
     # 节点强制释放
     powerres_lease.release_forced_by_node(session, nid, "relay1", 1)
     session.commit()
@@ -131,21 +144,20 @@ def test_lease_force_steal_and_forced_by_node_events(session):
     assert json.loads(evs[-1].payload_json)["event"] == "forced_release"
 
 
-def test_expire_lazy_writes_event_and_commits(db, session):
+def test_expire_lazy_writes_event_and_commits(db, session, advance_events):
     """P0-2：GET 读路径到期 → 独立短事务落库 + lease 事件（跨会话可见）。"""
     node = _add_node(session, "pwr-ev-expire")
     nid = node["node_id"]
     _sync_node(session, nid)
     session.commit()
-    time.sleep(1.05)  # 与 sync 的 upsert 事件错开合并窗口
+    advance_events()  # 与 sync 的 upsert 事件错开合并窗口
     powerres_lease.acquire(session, nid, "relay1", 1, "web:a@x", ttl_sec=1)
-    time.sleep(1.05)  # expire 事件与 acquire 错开窗口
+    advance_events()  # expire 事件与 acquire 错开窗口
     # 人为把 expire_at 拨到过去（另一个会话里写，模拟已提交的旧状态）
     s2 = db.session()
     try:
         lease = s2.query(PowerResLease).filter_by(
             node_id=nid, power_dev="relay1", channel=1).one()
-        from datetime import timedelta
         lease.expire_at = utcnow() - timedelta(seconds=5)
         s2.commit()
     finally:
@@ -173,34 +185,29 @@ def test_expire_lazy_writes_event_and_commits(db, session):
 
 # ---- P1-6：binding 事件写入点 ----------------------------------------------
 
-def test_binding_events_bind_unbind_disable_restore(session, monkeypatch):
-    # Drive the same UTC clock as the event merger. A short real sleep can
-    # straddle a clock adjustment on the build host and coalesce two events.
-    from datetime import timedelta
-    now = utcnow()
-    monkeypatch.setattr(powerres, "utcnow", lambda: now)
+def test_binding_events_bind_unbind_disable_restore(session, advance_events):
     node = _add_node(session, "pwr-ev-bind")
     nid = node["node_id"]
     _add_device(session, "dev_ev")
     session.commit()
     _sync_node(session, nid)
-    now += timedelta(seconds=2)
+    advance_events()
     powerres.bind(session, nid, "relay1", 1, "tcp://127.0.0.1:9901", device_id="dev_ev")
-    now += timedelta(seconds=2)
+    advance_events()
     # 注册 true→false：binding disable + lease forced_release
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",
         "channels": [{"ch": 1, "endpoint": "tcp://127.0.0.1:9901",
                       "state": "on", "register": False}],
     }], mode="delta")
-    now += timedelta(seconds=2)
+    advance_events()
     # 注册 false→true：restore
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",
         "channels": [{"ch": 1, "endpoint": "tcp://127.0.0.1:9901",
                       "state": "on", "register": True}],
     }], mode="delta")
-    now += timedelta(seconds=2)
+    advance_events()
     powerres.unbind(session, nid, "relay1", 1)
     evs = _events(session, nid, op="binding")
     assert [json.loads(r.payload_json)["event"] for r in evs] == [
@@ -222,7 +229,7 @@ def test_upsert_inventory_item_manual_path_writes_event(session):
     assert len(_events(session, nid, op="upsert")) == 1
 
 
-def test_device_purge_cascades_binding_delete_event(session):
+def test_device_purge_cascades_binding_delete_event(session, advance_events):
     """retired/删除自动解绑：设备物理删除时级联写 binding delete 事件。"""
     from app.domain.catalog import device_purge
 
@@ -248,7 +255,7 @@ def test_device_purge_cascades_binding_delete_event(session):
     powerres.bind(session, nid, "relay1", 1, "tcp://127.0.0.1:9901", device_id="dev_purge_ev")
     assert len(_events(session, nid, op="binding")) == 1
 
-    time.sleep(1.05)
+    advance_events()
     device_purge(session, "dev_purge_ev", "t@x", is_admin=True)
     evs = _events(session, nid, op="binding")
     assert json.loads(evs[-1].payload_json)["event"] == "delete"
@@ -256,28 +263,35 @@ def test_device_purge_cascades_binding_delete_event(session):
 
 # ---- 1s 合并 ---------------------------------------------------------------
 
-def test_change_merge_window_same_channel(session):
+def test_change_merge_window_same_channel(session, advance_events):
     node = _add_node(session, "pwr-ev-merge")
     nid = node["node_id"]
     _sync_node(session, nid)
     session.commit()
     powerres.record_change_event(session, nid, "relay1", 1, "lease", "acquire")
+    advance_events(0.999)
     powerres.record_change_event(session, nid, "relay1", 1, "lease", "release")
     session.commit()
     rows = _events(session, nid, op="lease")
     assert len(rows) == 1
     assert json.loads(rows[0].payload_json)["event"] == "release"
+    # 恰好 1 秒已离开合并窗口。
+    advance_events(1)
+    powerres.record_change_event(session, nid, "relay1", 1, "lease", "acquire")
+    session.commit()
+    assert len(_events(session, nid, op="lease")) == 2
     # 不同通道不合并
     powerres.record_change_event(session, nid, "relay1", 2, "lease", "acquire")
     session.commit()
-    assert len(_events(session, nid, op="lease")) == 2
+    assert len(_events(session, nid, op="lease")) == 3
 
 
-def test_sync_merge_within_window(session):
+def test_sync_merge_within_window(session, advance_events):
     """同通道连续两次 sync（同一秒）→ change_log 收敛为一行，最后一次 op 生效。"""
     node = _add_node(session, "pwr-ev-merge2")
     nid = node["node_id"]
     _sync_node(session, nid, state="on")
+    advance_events(0.5)
     _sync_node(session, nid, state="off")
     rows = _events(session, nid, power_dev="relay1", channel=1)
     assert len(rows) == 1
