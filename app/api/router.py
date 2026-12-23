@@ -1295,6 +1295,9 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
     try:
         if operation in ("device_extend", "device_edit", "device_delete"):
             from app.domain import debug_device
+            if operation == "device_delete":
+                return debug_device.manage(session, auth, payload.get("device_id"), "delete",
+                                           confirm=payload.get("confirm") is True)
             changes = payload.get("changes", {})
             allowed = {"name", "purpose", "instructions", "product", "labels"}
             if operation == "device_edit":

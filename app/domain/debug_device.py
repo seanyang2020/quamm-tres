@@ -153,13 +153,17 @@ def _annotate_rewire(selected, profile, fields):
 
 def manage(session, auth, device_id, action, minutes=None, **fields):
     from app.domain.debug import require, _text, _ids, _select
-    admin_edit = action == "edit" and auth.is_admin
-    profile, lease = locked(session, auth, device_id, allow_admin=admin_edit)
+    admin_manage = action in ("edit", "delete") and auth.is_admin
+    profile, lease = locked(session, auth, device_id, allow_admin=admin_manage)
     require(lease.state != "RELEASING", "设备正在释放，请稍后再试")
     owner = profile.principal_id == auth.principal.id
     if action == "delete":
-        require(owner, "虚拟设备不存在或无权操作", "FORBIDDEN")
-        require(lease.state not in BUSY, "请先释放使用租约")
+        require(owner or admin_manage, "虚拟设备不存在或无权操作", "FORBIDDEN")
+        require(lease.state in IDLE, "请先结束租约或取消邀请")
+        require(owner or fields.get("confirm") is True, "管理员删除他人配置需要确认", "CONFIRM_REQUIRED")
+        require(not session.query(DebugLease.lease_id).filter(
+            DebugLease.device_id == device_id, DebugLease.state.in_(BUSY)).first(),
+            "此设备仍有未结束的租约")
         from app.domain import debug_binding
         debug_binding.drop(session, profile.device_id)
         session.delete(profile)
@@ -179,7 +183,7 @@ def manage(session, auth, device_id, action, minutes=None, **fields):
             require(lease.state in IDLE, "请先释放使用租约")
             require(owner or auth.is_admin, "虚拟设备不存在或无权操作", "FORBIDDEN")
             resource_ids = _select_rewire(session, profile, resource_ids)
-            profile, lease = locked(session, auth, device_id, allow_admin=admin_edit)
+            profile, lease = locked(session, auth, device_id, allow_admin=admin_manage)
             require(lease.state in IDLE, "请先释放使用租约")
             inventory = _inventory_for(session, profile)
             if isinstance(resource_ids, list) and all(isinstance(i, str) for i in resource_ids):
@@ -229,7 +233,12 @@ def manage(session, auth, device_id, action, minutes=None, **fields):
     else:
         require(False, "未知设备操作", "BAD_PARAM")
     result = dict(ok=True, device_id=device_id, device_expires_at=profile.expires_at.isoformat() + "Z")
+    detail = {"device_id": device_id, "minutes": minutes, "fields": sorted(fields)}
+    if action == "delete":
+        detail.update(owner_id=profile.principal_id, admin_override=not owner,
+                      name=profile.resources[0]["device_name"],
+                      channels=[dict(node_id=r["node_id"], key=r["key"]) for r in profile.resources])
     audit.record(session, auth.email, "debug_device_" + action, lease_id=lease.lease_id,
-                 detail={"device_id": device_id, "minutes": minutes, "fields": sorted(fields)})
+                 device_id=device_id, detail=detail)
     session.commit()
     return result

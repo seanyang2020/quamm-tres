@@ -197,9 +197,16 @@ async function extendDevice(c, days) {
   await operate('device_extend', { device_id:c.device_id, minutes:days * 1440 }, '设备保留期限已延长 ' + days + ' 天')
 }
 async function forget(c) {
-  try { await ElMessageBox.confirm('删除此配置后无法通过原 ID 再次申请。', '删除虚拟设备') }
+  const affected = channels(c).map(r => [r.node_name, r.key].filter(Boolean).join(' · ')).join('、')
+  const scope = c.owns_device ? '删除虚拟设备' : '管理员删除其他账号的虚拟设备'
+  try {
+    await ElMessageBox.confirm(
+      [c.name, c.device_id, affected, '仅删除这份配置，保留历史记录和其他设备的绑定。原 ID 将无法再次申请。'].join('\n'),
+      scope, { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消',
+        customStyle: { whiteSpace: 'pre-line' } })
+  }
   catch { return }
-  await operate('device_delete', {device_id:c.device_id}, '已删除虚拟设备')
+  await operate('device_delete', {device_id:c.device_id, confirm:true}, '已删除虚拟设备')
 }
 
 async function operate(op, data, msg) {
@@ -479,9 +486,10 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
                 </el-dropdown-menu></template>
               </el-dropdown>
               <el-button v-if="!c.shared" link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
-              <el-button v-if="c.state === 'IDLE'" link type="danger" @click="forget(c)">删除</el-button>
             </template>
             <el-button v-if="canEditBinding(c, admin) && !c.owns_device" link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
+            <el-button v-if="canEditBinding(c, admin) && Date.parse(c.device_expires_at) > now"
+              link type="danger" :disabled="busy" @click="forget(c)">删除</el-button>
             <el-dropdown v-if="!['RELEASING','IDLE'].includes(c.state) && admin" @command="op => manage(op,c)">
               <el-button text :disabled="busy">更多</el-button>
               <template #dropdown><el-dropdown-menu>

@@ -331,3 +331,50 @@ def test_http_and_mcp_pass_full_rewire_payload(session, setup_debug, client, db,
     session.expire_all()
     assert session.get(DebugDevice, did).resources[0]["device_name"] == "MCP Lab"
     debug_device.manage(session, owner, did, "edit", name="still-ok")
+
+
+def test_admin_delete_other_idle_keeps_active_overlap_and_history(session, setup_debug, client, db):
+    from app.domain import debug_binding
+    from app.models import AuditEvent
+    _, admin = setup_debug
+    owner = _owner(session)
+    ids = _ids(session, owner)
+    idle = _idle(session, owner, [ids[1]])
+    did = idle["device_id"]
+    # Reproduce a legacy overlap: CH1 alone and an active UART+CH1 configuration.
+    debug_binding.drop(session, did)
+    live = debug.apply(session, owner, ids[:2])["lease"]
+    debug_binding.backfill(session)
+    session.commit()
+    path = "/api/debug/device_delete"
+    client.cookies.update(_cookie(db, False))
+    assert not client.post(path, json=dict(device_id=did, confirm=True)).is_success
+    client.cookies.update(_cookie(db, True))
+    assert client.post(path, json=dict(device_id=did)).status_code == 409
+    assert client.post(path, json=dict(device_id=live["device_id"], confirm=True)).status_code == 409
+    result = client.post(path, json=dict(device_id=did, confirm=True))
+    assert result.is_success, result.text
+    session.expire_all()
+    assert session.get(DebugDevice, did) is None
+    assert session.get(DebugLease, idle["lease_id"]).state == "RELEASED"
+    assert session.get(DebugLease, live["lease_id"]).state == "GRANTED"
+    rows = session.query(DebugResourceBinding).all()
+    assert len(rows) == 2 and all(debug_binding.ids(r) == [live["device_id"]] for r in rows)
+    audit = session.query(AuditEvent).filter_by(device_id=did, action="debug_device_delete").one()
+    assert audit.detail["admin_override"] and audit.detail["owner_id"] == owner.principal.id
+
+
+def test_admin_delete_rechecks_invitation_and_releasing(session, setup_debug):
+    from app.domain import debug_device
+    owner = _owner(session)
+    _, admin = setup_debug
+    did = _idle(session, owner, _ids(session, owner)[:1])["device_id"]
+    debug.apply(session, owner, device_id=did, web=True, share=True)
+    for state in ("RESERVED", "RELEASING", "EXPIRING"):
+        row = session.get(DebugDevice, did)
+        session.get(DebugLease, row.lease_id).state = state
+        session.commit()
+        with pytest.raises(DomainError):
+            debug_device.manage(session, admin, did, "delete", confirm=True)
+        session.rollback()
+        assert session.get(DebugDevice, did)
