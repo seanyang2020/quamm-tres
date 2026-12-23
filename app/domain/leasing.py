@@ -345,9 +345,10 @@ def _find_available(
     # v0.54.35：重复登记闸（第二道，与 _public_device 展示口径并行）——
     # 同 ADB 地址/MAC 存在其它非 retired 设备的，不进分配候选池。
     from app.domain import consistency as _consistency
+    from app.domain.device_review import pending
     candidates = [
         d for d in candidates
-        if can_apply(session, d) and not _consistency.find_adb_duplicate_ids(session, d)
+        if not pending(d) and can_apply(session, d) and not _consistency.find_adb_duplicate_ids(session, d)
     ]
     if not candidates:
         return None, False, None
@@ -427,6 +428,9 @@ def _offer_to(session: Session, device: Device, entry: QueueEntry) -> Lease:
 def _wake_queue(session: Session, device: Device) -> None:
     """设备空闲后，只向队首发 offer；无人排队则转 available。"""
     from app.domain.serial_link import can_apply
+    from app.domain.device_review import pending
+    if pending(device):
+        return
     if not can_apply(session, device):
         device.status = DeviceStatus.OFFLINE
         device.health_level = HealthLevel.L0
@@ -704,6 +708,9 @@ def web_apply(
         )
 
     from app.domain.serial_link import can_apply
+    from app.domain.device_review import pending
+    if pending(device):
+        raise DomainError("DEVICE_PENDING_REVIEW", "串口发现的设备尚未确认品类")
     if not can_apply(session, device):
         raise DomainError("DEVICE_NOT_READY", "无有效串口链路")
     if not (
@@ -853,6 +860,9 @@ def apply(
                     "（相同 ADB 地址/MAC），请先由管理员合并后再申请",
                     {"device_id": target_device.device_id, "duplicate_of": dup_ids[0]},
                 )
+            from app.domain.device_review import pending
+            if pending(target_device):
+                raise DomainError("DEVICE_PENDING_REVIEW", "串口发现的设备尚未确认品类")
             if not (
                 target_device.status == DeviceStatus.AVAILABLE
                 and target_device.health_level == HealthLevel.L3

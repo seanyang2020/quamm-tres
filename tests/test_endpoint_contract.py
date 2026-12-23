@@ -451,3 +451,44 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
         assert created["state"] == "RESERVED" and "COM7" in created["name"]
         debug.node_catalog(session, host["node_token"], dict(operation="cancel", device_id=created["device_id"]))
     assert not guard.owner("tcp-com:COM7")
+
+
+@pytest.mark.register_reach
+@pytest.mark.parametrize("state", [None, "fresh", "unknown"])
+def test_ip_only_inventory_requires_fresh_adb_mac(db, monkeypatch, state):
+    from elsb.core.probe.fingerprint import build_fingerprint
+    from registrar.collector import StandaloneCollector
+    from app.domain import serial_link
+    from app.domain.probe import ProbeResult
+
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    fp = build_fingerprint({}, raw={
+        "net_fallback": "eth0 Link encap:Ethernet HWaddr 00:0E:C6:7B:24:BA\n inet addr:172.16.10.192\n UP BROADCAST",
+    }, pattern_id="nuttx-nsh")
+    port = dict(com="COM16", sn="0403:6001:BRIDGE", online=True,
+                tcp_endpoint="tcp://127.0.0.1:9260", fingerprint=fp)
+    with db.session() as session:
+        migrate(session)
+        host = wirelog.provision_host(session, display_name="test", operator="t")
+        d = Device(device_id="dev_early", display_name="original", ip="172.16.10.192",
+                   owner="t", status="available", source="real", created_at=utcnow())
+        session.add(d)
+        session.commit()
+        for fn in (comres.register, comres.heartbeat):
+            rows = StandaloneCollector.build_ports([port])
+            if state is None:
+                rows[0].pop("identity_state", None)
+            else:
+                rows[0]["identity_state"] = state
+            fn(session, host["node_token"], {"node_id": host["node_id"], "ports": rows})
+            session.expire_all()
+            assert session.query(Device).count() == 1 and not d.sn
+            bound = session.query(WireLogPortBinding).one().bound_device_id
+            if fn == comres.register:
+                assert not bound and not d.mac
+                serial_link.record_adb_probe(d, utcnow(), ProbeResult("L3", mac="00:0e:c6:7b:24:ba"))
+                session.commit()
+            elif state == "unknown":
+                assert not bound and not d.mac
+            else:
+                assert bound == d.device_id and d.mac == "00:0e:c6:7b:24:ba"

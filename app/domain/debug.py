@@ -16,6 +16,7 @@ from app.domain import (
     audit,
     comres,
     comres_apply,
+    debug_device,
     endpoint_update,
     lease_serial,
     node_res,
@@ -26,6 +27,7 @@ from app.domain.catalog import DomainError
 from app.domain.comres_prune import node_effectively_online
 from app.models import (
     Credential,
+    DebugDevice,
     DebugInvite,
     Principal,
     DebugLease,
@@ -307,7 +309,7 @@ def _defer(session, lease, final_state):
     session.flush()
 
 
-def _start(session, lease, selected, actor, *, force_target=None):
+def _start(session, lease, selected, actor, profile=None, *, force_target=None):
     session.add(lease)
     guarding = False
     try:
@@ -326,6 +328,12 @@ def _start(session, lease, selected, actor, *, force_target=None):
                          detail={"resource_id": force_target["resource_id"],
                                  "node_id": force_target["node_id"], "com": force_target["key"]})
         _send_guard(session, lease, force_target=force_target)
+        if lease.state == LeaseState.GRANTED:
+            if profile is None:
+                debug_device.remember(session, lease)
+            else:
+                profile.lease_id = lease.lease_id
+                profile.resources = lease.resources
         session.commit()
     except Exception:
         if not guarding:
@@ -462,10 +470,10 @@ def _create(session, node, payload):
             "指定账号不存在或未启用",
             "BAD_PARAM",
         )
-    minutes = payload.get("claim_timeout", 15)
+    minutes = payload.get("claim_timeout", 30)
     require(
-        type(minutes) is int and 1 <= minutes <= 15,
-        "认领时间须为 1 至 15 分钟",
+        type(minutes) is int and 1 <= minutes <= 30,
+        "认领时间须为 1 至 30 分钟",
         "BAD_PARAM",
     )
     endpoint_update.require_available(session, nid)
@@ -554,9 +562,10 @@ def node_catalog(session, token, payload=None):
             lease.handoff_hash = digest(code)
             result = dict(_summary(invite, lease), claim_code=code)
         elif operation == "extend":
-            require(not invite.extended, "已使用唯一的延期机会")
+            limit = lease.created_at + timedelta(minutes=30)
+            require(not invite.extended and lease.expires_at < limit, "认领窗口最多 30 分钟")
             invite.extended = True
-            _renew_group(session, lease, lease.expires_at + timedelta(minutes=15))
+            _renew_group(session, lease, limit)
             result = _summary(invite, lease)
         else:
             raise DomainError("BAD_PARAM", "未知管理操作")
@@ -662,6 +671,7 @@ def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web
     if not web:
         auth.credential.agent_label = agent_info[:128]
     _renew_group(session, lease, utcnow() + timedelta(minutes=ttl))
+    debug_device.remember(session, lease)
     _event(session, lease, auth.email, "claim")
     session.commit()
     return grant(session, lease)
@@ -692,6 +702,9 @@ def active(session):
 
 
 def view(lease):
+    from sqlalchemy.orm import object_session
+    session = object_session(lease)
+    profile = session.get(DebugDevice, lease.device_id) if session and lease.state == LeaseState.GRANTED else None
     rows = [dict(r, lease_id=lease.lease_id) for r in lease.resources]
     return dict(
         device_id=lease.device_id,
@@ -701,6 +714,7 @@ def view(lease):
         purpose=lease.purpose,
         expires_at=lease.expires_at.isoformat(),
         model_class="debug",
+        device_expires_at=profile.expires_at.isoformat() + "Z" if profile else None,
         name=rows[0].get("device_name", lease.device_id),
         instructions=rows[0].get("instructions", ""),
         product=rows[0].get("product", ""),
@@ -720,7 +734,7 @@ def mine(session, auth):
 def catalog(session, auth, node_id=None, *, management=False):
     inv = _inventory(session, [node_id] if node_id else None)
     result = dict(
-        resources=[r for r, _ in inv.values()], devices=[], leases=mine(session, auth)
+        resources=[r for r, _ in inv.values()], devices=list(debug_device.idle(session, auth, node_id)), leases=mine(session, auth)
     )
     if management:
         result["cards"] = []
@@ -793,6 +807,7 @@ def catalog(session, auth, node_id=None, *, management=False):
                         expires_at=lease.expires_at.isoformat() + "Z",
                     )
                 )
+        result["cards"].extend(result["devices"])
     return result
 
 
@@ -879,7 +894,11 @@ def apply(
         "BAD_PARAM",
     )
     require(device_id is None or isinstance(device_id, str), "无效设备 ID", "BAD_PARAM")
-    require(not device_id, "临时设备请使用 res_debug_claim 和一次性认领码", "FORBIDDEN")
+    profile = None
+    if device_id:
+        profile, previous = debug_device.locked(session, auth, device_id)
+        require(previous.state in (LeaseState.RELEASED, LeaseState.EXPIRED), "设备仍在使用或释放中")
+        resource_ids = _ids(profile.resources)
 
     first = _select(_inventory(session), resource_ids)
     _lock_nodes(session, [r for r, _ in first])
@@ -894,14 +913,22 @@ def apply(
         require(confirm is True and force_target is not None,
                 "需明确确认并指定本次申请中的一个串口资源", "BAD_PARAM")
     _quota(session, auth)
-    name = _describe(
-        selected,
-        dict(
-            labels={} if labels is None else labels,
-            roles={} if roles is None else roles,
-            request_id=request_id,
-        ),
-    )
+    if profile:
+        require(profile.expires_at > utcnow(), "设备已过期")
+        name = profile.resources[0]["device_name"]
+        purpose = profile.purpose
+        # Re-check current controller hints. A renamed Board ID must stay read-only.
+        _annotate(selected, {
+            "labels": {r["resource_id"]: r.get("note", "") for r in profile.resources},
+            "roles": {r["resource_id"]: r["role"] for r in profile.resources},
+            "product": profile.resources[0].get("product", ""),
+            "instructions": profile.resources[0].get("instructions", ""),
+        })
+        for row, _ in selected:
+            row["device_name"] = name
+    else:
+        name = _describe(selected, dict(labels={} if labels is None else labels,
+                         roles={} if roles is None else roles, request_id=request_id))
 
     now = utcnow()
     ttl = (
@@ -912,7 +939,7 @@ def apply(
     lid = "DL-" + secrets.token_hex(10)
     lease = DebugLease(
         lease_id=lid,
-        device_id="DBG-" + secrets.token_hex(10),
+        device_id=device_id or "DBG-" + secrets.token_hex(10),
         principal_id=auth.principal.id,
         credential_id=auth.credential.id,
         origin="web" if web else "agent",
@@ -923,7 +950,9 @@ def apply(
         last_heartbeat_at=now,
         expires_at=now + timedelta(minutes=ttl),
     )
-    _start(session, lease, selected, auth.email, force_target=force_target)
+    if profile and profile.node_id:
+        session.add(DebugInvite(device_id=device_id, lease_id=lid, node_id=profile.node_id, name=name))
+    _start(session, lease, selected, auth.email, profile, force_target=force_target)
 
     return grant(session, lease)
 
@@ -933,6 +962,12 @@ def grant(session, lease):
     return dict(
         state=lease.state,
         lease=data,
+        device_retention=dict(
+            expires_at=data["device_expires_at"],
+            renew_tool="res_debug_device_renew",
+            max_extra_minutes=debug_device.MAX_EXTENSION,
+            reuse_tool="res_apply",
+        ),
         serial_channels=data["serial_channels"],
         power_channels=data["power_channels"],
         heartbeat=dict(
@@ -1105,6 +1140,9 @@ def rename(session, auth, lid, payload):
     _valid(lease)
     name = _text(payload, "name", 80, True)
     lease.resources = [dict(r, device_name=name) for r in lease.resources]
+    profile = session.get(DebugDevice, lease.device_id)
+    if profile:
+        profile.resources = lease.resources
     invite = session.get(DebugInvite, lease.device_id)
     if invite:
         invite.name = name
@@ -1117,6 +1155,11 @@ def _close(session, lease, actor, state):
     if not _send_guard(session, lease, release=True) and lease.expires_at > utcnow():
         _defer(session, lease, state)
         return
+    profile = session.get(DebugDevice, lease.device_id)
+    if state == LeaseState.FORCED and profile:
+        session.delete(profile)
+    elif not profile and lease.state == LeaseState.GRANTED and state != LeaseState.FORCED:
+        debug_device.remember(session, lease)
     lease.state = state
     lease.handoff_until = lease.handoff_hash = None
     for b in session.query(WireLogPortBinding).filter_by(allocated_by=_owner(lease)):
@@ -1194,6 +1237,9 @@ def sweep(session):
             if lease.expires_at <= now:
                 _close(session, lease, "system", LeaseState.EXPIRED)
             continue
+        if lease.state == LeaseState.GRANTED and not session.get(DebugDevice, lease.device_id):
+            debug_device.remember(session, lease)
+            session.flush()
         cred = session.get(Credential, lease.credential_id)
         if lease.state in LeaseState.ACTIVE and (
             not cred
@@ -1203,4 +1249,9 @@ def sweep(session):
             and lease.last_heartbeat_at <= now - timedelta(minutes=window)
         ):
             _close(session, lease, "system", LeaseState.EXPIRED)
+    # Do not cancel a valid lease when its reusable configuration expires.
+    session.flush()
+    busy = session.query(DebugLease.lease_id).filter(DebugLease.state.in_(debug_device.BUSY))
+    session.query(DebugDevice).filter(DebugDevice.expires_at <= now,
+        ~DebugDevice.lease_id.in_(busy)).delete(synchronize_session=False)
     session.commit()

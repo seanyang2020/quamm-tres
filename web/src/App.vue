@@ -138,7 +138,7 @@ const detailOsKindFilter = ref('all')  // 1.2.10：固件类型筛选
 const detailFwFamilyFilter = ref('all')  // 1.2.11：品类二级筛选
 const ALL_DEVICES = '__all__'       // 概况「全部设备」明细的特殊标识，不是真实机型
 const UNCLASSIFIED = '__unclassified__'  // model_class 为空的非 retired 设备伪分组
-const UNCLASSIFIED_LABEL = '未分类'
+const UNCLASSIFIED_LABEL = '待确认设备'
 const selectedDeviceType = ref(null) // null=概况、'__all__'=全部设备、其它=具体机型
 
 function modelClassKey(d) {
@@ -1402,7 +1402,8 @@ async function loadDevices() {
     const list = await api('/api/devices')
     if (seq !== devicesReqSeq) return // 已有更新的请求在飞，丢弃旧响应，避免旧数据覆盖新数据
     const arr = Array.isArray(list) ? list : (list && Array.isArray(list.items) ? list.items : [])
-    devices.value = arr
+    devices.value = arr.map(d => d.review && d.status === 'available'
+      ? { ...d, status: 'pending' } : d)
     if (!arr.length) ElMessage.warning('设备列表返回为空，请稍后重试或检查登录状态')
   } catch (e) {
     ElMessage.error('设备列表加载失败：' + e.message)
@@ -1937,7 +1938,25 @@ function resolveLegacyRoute(dry = false) {
   } catch (e) { /* ignore */ }
   return false
 }
-async function loadLeases() { leases.value = await api('/api/leases') }
+let leaseRequest = 0
+async function loadLeases() {
+  const request = ++leaseRequest
+  const rows = await api('/api/leases')
+  if (request === leaseRequest) leases.value = rows
+}
+watch([active, schedulingTab], ([page, tab], _, cleanup) => {
+  if (page !== 'scheduling' || tab !== 'leases') return
+  loadLeases()
+  const timer = setInterval(() => {
+    if (!document.hidden) loadLeases().catch(() => {})
+  }, 15000)
+  cleanup(() => clearInterval(timer))
+})
+function showDebugLease(row) {
+  switchPage('devices')
+  openDeviceType('__debug__')
+  deviceSearch.value = row.device_id
+}
 async function loadCredentials() { credentials.value = await api('/api/credentials') }
 async function loadNotices() { notices.value = await api('/api/notices') }
 async function loadPatrol() { patrolRuns.value = await api('/api/patrol/runs') }
@@ -3914,6 +3933,7 @@ function leaseOriginLabel(origin) {
   const o = String(origin || '').trim().toLowerCase()
   if (o === 'web' || o === 'web_admin') return 'Web'
   if (o === 'agent') return 'Agent'
+  if (o === 'node') return '端侧'
   return o ? o : '—'
 }
 
@@ -4184,17 +4204,16 @@ function leaseComSummary(row) {
   const com = first.com || ('slot' + first.slot)
   const role = first.role ? ('@' + first.role) : ''
   const head = 'COM' + String(com).replace(/^COM/i, '') + role
-  const extra = coms.length > 2 ? (' +' + (coms.length - 1)) : (coms.length > 1 ? (' +' + (coms.length - 1)) : '')
+  const extra = coms.length > 1 ? ' +' + (coms.length - 1) : ''
   const tip = coms.map((c) => {
     const name = c.com || ('slot' + c.slot)
-    const parts = [name]
+    const parts = c.node_name ? [c.node_name, name] : [name]
     if (c.role) parts.push('role=' + c.role)
     if (c.baud != null) parts.push('baud=' + c.baud)
     return parts.join(' ')
   }).join('\n')
-  // COM>2 → COM30@log +N；≤2 只展示首路（tooltip 仍含全部）
-  const label = coms.length > 2 ? (head + ' +' + (coms.length - 1)) : head
-  return { label: label || head + extra, tip }
+  const label = row.virtual ? com + extra : (coms.length > 2 ? head + extra : head)
+  return { label, tip }
 }
 
 function leasePwrSummary(row) {
@@ -4204,6 +4223,7 @@ function leasePwrSummary(row) {
   const head = 'PWR ' + (first.power_dev || '—') + (first.channel != null ? (' CH' + first.channel) : '')
   const tip = pwrs.map((p) => {
     const parts = [p.power_dev || '—']
+    if (p.node_name) parts.unshift(p.node_name)
     if (p.channel != null) parts.push('CH' + p.channel)
     if (p.label) parts.push(p.label)
     if (p.endpoint) parts.push(p.endpoint)
@@ -6958,7 +6978,7 @@ function switchPage(key) {
     loadComresResources()
   }
   else if (key === 'scheduling') {
-    loadLeases(); loadQueue(); loadAnomalies(); loadNotices(); loadPatrol()
+    loadQueue(); loadAnomalies(); loadNotices(); loadPatrol()
   }
   else if (key === 'onboarding') loadContacts()
   else if (key === 'credentials') loadCredentials()
@@ -7635,9 +7655,37 @@ const statusTag = {
   ignored: 'info', // 已忽略：灰色 info + plain 空心（与 retired 的 light 实心、offline 的 danger 区分）
 }
 function statusText(row) { return row.status === 'ignored' ? '已忽略' : row.status }
+const reviewBusy = ref(false)
+const reviewChoice = ref({})
+function reviewTarget(row) {
+  const ids = row.review?.duplicates || []
+  if (ids.length !== 1) return null
+  return devices.value.find(d => d.device_id === ids[0] && d.model_class && d.ip === row.ip)
+}
+async function resolveReview(row, peer) {
+  if (reviewBusy.value) return
+  const code = reviewChoice.value[row.device_id]
+  const text = peer
+    ? `实时核对 ADB 网卡和串口 MAC，匹配后保留 ${peer.device_id}（${peer.model_class}），迁移串口和电源，归档 ${row.device_id}。历史记录保留在原 ID 下。`
+    : `将 ${row.display_name || row.device_id} 归入「${code}」并纳入该品类调度？`
+  try {
+    await ElMessageBox.confirm(text, peer ? '核实并合并设备' : '确认归类', { type: 'warning' })
+  } catch { return }
+  reviewBusy.value = true
+  try {
+    await api('/api/devices/' + encodeURIComponent(row.device_id) + (peer ? '/merge' : ''), {
+      method: peer ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(peer ? { target_id: peer.device_id } : { model_class: code }),
+    })
+    ElMessage.success(peer ? '已合并，保留 ' + peer.device_id : '已归入 ' + code)
+    delete reviewChoice.value[row.device_id]
+    await Promise.all([loadDevices(), loadDashboard()])
+  } catch (e) { ElMessage.error(e.message) }
+  finally { reviewBusy.value = false }
+}
 function isComresPlaceholder(row) {
   return !!(row && row.register_channel === 'comres_tcp'
-    && row.display_name && String(row.display_name).startsWith('comres-'))
+    && (!row.model_class || String(row.display_name || '').startsWith('comres-')))
 }
 const legendHealth = [
   { level: 'L3', meaning: '健康，默认可申请' },
@@ -7858,7 +7906,7 @@ const legendRole = [
           <p style="color: #909399; margin: 12px 0 8px">共 {{ deviceOverview.length + 1 }} 个品类，点击卡片或上方机型 chip 查看明细。</p>
           <el-row :gutter="12">
             <el-col :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
-              <DebugResources :api="api" :admin="me?.role === 'admin'" />
+              <DebugResources :api="api" :admin="me?.role === 'admin'" @open="openDeviceType('__debug__')" />
             </el-col>
             <el-col v-for="g in deviceOverview" :key="g.type" :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
               <el-card shadow="hover" class="cat-card" @click="openDeviceType(g.type)">
@@ -7878,6 +7926,8 @@ const legendRole = [
 
         </div>
 
+        <DebugResources v-else-if="selectedDeviceType === '__debug__'" detail :api="api" :initial-search="deviceSearch"
+          :admin="me?.role === 'admin'" @back="backToOverview" />
         <!-- 品类详情 -->
         <div v-else>
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
@@ -7885,7 +7935,8 @@ const legendRole = [
             <h2 style="margin: 0">{{ detailTitle }}</h2>
             <el-tag size="small" type="info">共 {{ detailCounts.all }} 台</el-tag>
             <el-button size="small" plain :loading="cfgAuditBusy" @click="showConfigAudit">配置体检</el-button>
-            <el-button type="primary" style="margin-left: auto"
+            <span v-if="selectedDeviceType === UNCLASSIFIED">串口自动发现的设备确认品类后才能申请。请先处理重复登记。</span>
+            <el-button v-else type="primary" style="margin-left: auto"
               @click="openDeviceAdd(prefillType)">＋ 添加 {{ detailTitle }} 设备</el-button>
           </div>
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 10px 0">
@@ -7951,6 +8002,30 @@ const legendRole = [
                     @click="ignoreDevicePort(row)">忽略此端口</el-button>
                 </template>
                 <el-button v-else-if="me.role === 'admin'" link type="danger" size="small" @click="removeDevice(row)">移除</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="selectedDeviceType === UNCLASSIFIED" label="身份确认" width="298">
+              <template #default="{ row }">
+                <div style="font-size:12px;color:var(--el-text-color-secondary)">
+                  {{ row.register_channel === 'comres_tcp' ? '串口发现' : row.register_channel }}
+                  {{ row.review ? formatLocal(row.review.created_at) : '' }}
+                </div>
+                <template v-if="row.review?.duplicates.length">
+                  <div style="color:var(--el-color-warning-dark-2)">疑似重复 · {{ reviewTarget(row)?.model_class }} {{ row.review.duplicates.join('、') }}</div>
+                  <el-button v-if="me.role === 'admin' && reviewTarget(row)" link type="primary"
+                    :disabled="reviewBusy" @click="resolveReview(row, reviewTarget(row))">核实并合并</el-button>
+                </template>
+                <template v-else-if="row.review">
+                  <div>{{ row.review.basis }}{{ row.review.candidates.length ? ' · 推荐 ' + row.review.candidates.join('、') : '' }}</div>
+                  <div v-if="me.role === 'admin'" style="display:flex;gap:6px;align-items:center">
+                    <el-select v-model="reviewChoice[row.device_id]" size="small" filterable placeholder="选择品类" style="width:164px">
+                      <el-option v-for="p in enabledProductTypes" :key="p.type_code" :value="p.type_code"
+                        :label="p.type_code + (row.review.candidates.includes(p.type_code) ? '（推荐）' : '')" />
+                    </el-select>
+                    <el-button size="small" type="primary" :disabled="reviewBusy || !reviewChoice[row.device_id]"
+                      @click="resolveReview(row, null)">确认归类</el-button>
+                  </div>
+                </template>
               </template>
             </el-table-column>
             <el-table-column prop="device_id" label="ID" width="115" show-overflow-tooltip>
@@ -8882,7 +8957,7 @@ const legendRole = [
           <el-table-column label="租约" width="120">
             <template #default="{ row }">
               <el-tooltip :content="row.lease_id || '-'" placement="top" :disabled="!row.lease_id">
-                <span class="sched-lease-id">{{ row.lease_id || '-' }}</span>
+                <span class="sched-lease-id">{{ row.virtual ? 'DL' + leaseIdShort(row.lease_id) : row.lease_id || '-' }}</span>
               </el-tooltip>
             </template>
           </el-table-column>
@@ -8893,7 +8968,7 @@ const legendRole = [
                   <span v-if="healthDotClass(row.health_level)" :class="healthDotClass(row.health_level)" :title="row.health_level"></span>
                   <el-link v-if="row.device_id" type="primary" :underline="false"
                            class="sched-dev-id"
-                           @click="enterDevicePage(row.device_id)">{{ row.device_id }}</el-link>
+                           @click="row.virtual ? showDebugLease(row) : enterDevicePage(row.device_id)">{{ row.device_id }}</el-link>
                   <span v-else class="sched-dev-id">-</span>
                   <el-tooltip :content="row.display_name || '未命名设备'" placement="top" :disabled="!(row.display_name)">
                     <span class="sched-dev-name">{{ row.display_name || '未命名设备' }}</span>
@@ -8901,6 +8976,7 @@ const legendRole = [
                   <span v-if="row.device_ip" class="sched-dev-ip">· {{ row.device_ip }}</span>
                 </div>
                 <div class="sched-dev-r3">
+                  <el-tag v-if="row.virtual" size="small" class="sched-dev-chip">虚拟设备</el-tag>
                   <el-tooltip v-if="leaseComSummary(row)" :content="leaseComSummary(row).tip" placement="top">
                     <el-tag size="small" effect="plain" class="sched-dev-chip">{{ leaseComSummary(row).label }}</el-tag>
                   </el-tooltip>
@@ -8987,7 +9063,8 @@ const legendRole = [
           </el-table-column>
           <el-table-column label="操作" width="190" fixed="right">
             <template #default="{ row }">
-              <div class="sched-lease-ops">
+              <el-button v-if="row.virtual" size="small" type="primary" link @click="showDebugLease(row)">查看设备</el-button>
+              <div v-else class="sched-lease-ops">
                 <template v-if="isMyLeaseRow(row)">
                   <el-tooltip :content="leaseMaxTip() + ' · 到期 ' + formatLocal(row.expires_at)" placement="top">
                     <el-button size="small" type="primary" link :loading="leaseRenewBusy" @click="renewLeaseById(row.lease_id)">续租</el-button>

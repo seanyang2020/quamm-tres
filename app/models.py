@@ -1182,3 +1182,15 @@ class DebugInvite(Base):
     name: Mapped[str] = mapped_column(String(80))
     recipient: Mapped[str | None] = mapped_column(String(256), nullable=True)
     extended: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class DebugDevice(Base):
+    """A user's reusable configuration, independent of resource ownership."""
+    __tablename__ = "debug_device"
+    device_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    principal_id: Mapped[int] = mapped_column(Integer, index=True)
+    lease_id: Mapped[str] = mapped_column(String(32), unique=True)
+    node_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(), index=True)
+    purpose: Mapped[str] = mapped_column(String(256))
+    resources: Mapped[list] = mapped_column(JSON)

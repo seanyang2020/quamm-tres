@@ -240,7 +240,7 @@ def set_primary(session, did, mac, actor):
 
 
 def merge(session, target, source, actor):
-    from app.domain import comres, powerres
+    from app.domain import comres
     if not source or target == source:
         reject("请指定独立的重复记录")
     devices = lock_idle(session, {target, source})
@@ -261,11 +261,123 @@ def merge(session, target, source, actor):
     if session.query(DeviceMacAlias).filter(DeviceMacAlias.mac_key.in_(proof),
                                             ~DeviceMacAlias.device_id.in_(devices)).first():
         reject("另有网卡别名冲突")
+    return _transfer(session, keep, drop, actor, proof, keys)
+
+
+def read_adb_macs(ip, port):
+    """仅在管理员请求核实时读取内核网卡地址。禁止从串口或历史快照填充此证据。"""
+    from app.domain import prober_real
+    if not management_ip(ip) or not 1 <= port <= 65535:
+        reject("ADB 地址无效")
+    address = f"{ip}:{port}"
+    rc, output = prober_real._run(["connect", address], 5)
+    if rc or not any(line.lower().startswith(("connected to ", "already connected to ")) for line in output.splitlines()):
+        reject("无法连接设备核实网卡")
+    rc, output = prober_real._run(
+        ["-s", address, "shell", "cat /sys/class/net/*/address"], 5)
+    if rc or not any(is_usable_mac(line.strip()) for line in output.splitlines()):
+        # 精简 shell 可能不展开通配符。
+        outputs = []
+        for iface in ("eth0", "wlan0"):
+            rc, value = prober_real._run(["-s", address, "shell", f"cat /sys/class/net/{iface}/address"], 5)
+            if not rc:
+                outputs.append(value)
+        output = "\n".join(outputs)
+    return {mac_match_key(line.strip()) for line in output.splitlines() if is_usable_mac(line.strip())}
+
+
+def _unregistered_origin(session, drop, key):
+    """端侧可能已经取消共享。仅核实历史自动建档证据，不恢复端口。"""
+    from app.domain import comres
+    from app.domain.serial_link import _json_obj
+    from app.models import WireLogAudit
+    origin = (_json_obj(drop.eng_config) or {}).get("comres_origin") or {}
+    node, com = origin.get("node_id"), origin.get("com_name")
+    if (not node or not com or comres._tombstoned_port(
+            session, node, origin.get("usb_serial"), com)
+            or session.query(WireLogPortBinding).filter_by(node_id=node, com_name=com).first()):
+        reject("来源端口缺失、已忽略或接线已变化")
+    events = session.query(WireLogAudit).filter_by(node_id=node, action="comres_device_register",
+        result="ok").filter(WireLogAudit.detail.contains(drop.device_id)).order_by(WireLogAudit.id)
+    for event in events.limit(5):
+        info = _json_obj(event.detail) or {}
+        if (info.get("basis") == "created" and info.get("device_id") == drop.device_id
+                and info.get("com") == com and info.get("ip") == drop.ip
+                and mac_match_key(info.get("mac")) == key):
+            return (None, node, com)
+    reject("原始串口注册记录无法核实")
+
+
+def _check_pair(session, target, source):
+    from app.domain import device_review
+    from app.domain.serial_link import _json_obj
+    from app.models import PortIdentity
+    devices = lock_idle(session, {target, source})
+    keep, drop = devices[target], devices[source]
+    if (not placeholder(drop) or not device_review.pending(drop) or drop.asset_tag
+            or not keep.model_class or keep.source != "real" or keep.register_channel == "comres_tcp"
+            or (keep.sn and drop.sn and keep.sn != drop.sn)
+            or (drop.project_name and keep.project_name and drop.project_name != keep.project_name)
+            or any((_json_obj(d.eng_config) or {}).get("manual_identity") for d in devices.values())
+            or session.query(PortIdentity).filter(PortIdentity.device_id.in_(devices),
+                                                  PortIdentity.correction.isnot(None)).first()):
+        reject("只允许将未分类的串口占位合并到同一设备的正式档案，请核实身份和人工校正")
+    if (not keep.ip or keep.ip != drop.ip or (keep.adb_port or 5555) != (drop.adb_port or 5555)
+            or session.query(Device).filter(Device.ip == keep.ip, Device.status.notin_(INACTIVE),
+                                           ~Device.device_id.in_(devices)).first()):
+        reject("ADB 地址不一致或还涉及其他设备")
+    key = mac_match_key(drop.mac)
+    if (not key or not is_usable_mac(drop.mac) or local(key) or int(key[:2], 16) & 1
+            or (keep.mac and mac_match_key(keep.mac) != key)
+            or session.query(DeviceMacAlias).filter(DeviceMacAlias.mac_key == key,
+                                                    DeviceMacAlias.device_id != source).first()):
+        reject("板卡 MAC 缺失、冲突或为本地地址")
     bindings = session.query(WireLogPortBinding).filter(WireLogPortBinding.bound_device_id.in_(devices)).all()
+    from app.domain import comres
+    if len(bindings) > 1 or any(
+            b.bound_device_id != source or not comres._automatic_relation(b) or b.detached_by_node
+            or mac_match_key(b.shell_mac) != key or b.shell_ip != keep.ip for b in bindings):
+        reject("缺少唯一的自动串口绑定，或接线身份不一致")
+    if bindings:
+        b = bindings[0]
+        origin = (b.id, b.node_id, b.com_name)
+    else:
+        origin = _unregistered_origin(session, drop, key)
+    if comres._tombstoned_identity(session, mac=drop.mac, sn=drop.sn):
+        reject("设备在忽略名单中")
+    return keep, drop, (keep.ip, keep.adb_port or 5555, key, *origin,
+                        keep.sn, drop.sn, keep.model_class)
+
+
+def merge_adb(session, target, source, actor):
+    """独立读板卡后重新加锁验证，网络 I/O 不占用数据库写锁。"""
+    if not source or source == target:
+        reject("请选择独立的重复记录")
+    _, _, before = _check_pair(session, target, source)
+    session.rollback()
+    macs = read_adb_macs(*before[:2])
+    keep, drop, now = _check_pair(session, target, source)
+    if before != now or now[2] not in macs:
+        reject("实时 ADB 网卡未匹配串口 MAC，或核实期间设备发生变化")
+    return _transfer(session, keep, drop, actor, {now[2]: {"mac": drop.mac}}, {now[2]}, adb=now[3:6])
+
+
+def _transfer(session, keep, drop, actor, proof, keys, adb=None):
+    from app.domain import comres, powerres
+    target, source = keep.device_id, drop.device_id
+    bindings = session.query(WireLogPortBinding).filter(WireLogPortBinding.bound_device_id.in_((target, source))).all()
     if len(bindings) > 1 or any(not comres._automatic_relation(b) for b in bindings):
         reject("存在多个串口绑定或人工绑定，请先核实")
     if any(comres._tombstoned_identity(session, mac=proof[key]["mac"]) for key in keys):
         reject("网卡已加入忽略名单")
+    history = {"source": source, "mac": drop.mac, "ip": drop.ip, "target": target}
+    if adb:
+        history.update(basis="live_adb_mac", com=adb[2], node_id=adb[1], binding_moved=bool(bindings))
+        sn = drop.sn
+        drop.mac = drop.sn = None
+        session.flush()  # release unique keys before assigning them to the retained row
+        keep.mac = history["mac"]
+        keep.sn = keep.sn or sn
     for b in bindings:
         b.bound_device_id = b.auto_device_id = target
         b.shell_mac, b.shell_ip = keep.mac, keep.ip
@@ -274,6 +386,8 @@ def merge(session, target, source, actor):
     if slots.intersection(ports):
         reject("串口槽位冲突，未执行合并")
     powers = session.query(PowerResBinding).filter_by(device_id=source).all()
+    if len(powers) + session.query(PowerResBinding).filter_by(device_id=target).count() > 3:
+        reject("合并后电源超过三路")
     for power in powers:
         port = ports.get(power.slot)
         if not port or port.role != "power" or port.endpoint != power.endpoint:
@@ -286,8 +400,8 @@ def merge(session, target, source, actor):
         powerres.record_change_event(session, power.node_id, power.power_dev, power.channel, "binding", "create")
     for a in session.query(DeviceMacAlias).filter_by(device_id=source):
         a.device_id = target
-    remember(session, keep, {key: proof[key] for key in keys}, manual=True)
-    history = {"source": source, "mac": drop.mac, "ip": drop.ip, "target": target}
+    if not adb:
+        remember(session, keep, {key: proof[key] for key in keys}, manual=True)
     drop.status, drop.retired_at = DeviceStatus.RETIRED, utcnow()
     drop.mac = drop.ip = drop.sn = None
     audit.record(session, actor, "device_merge", target, detail=history)

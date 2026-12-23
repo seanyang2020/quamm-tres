@@ -2260,6 +2260,26 @@ def _register_wired_observation(session, b, port, card, busy):
     return "wired_port"
 
 
+def _verified_ip_candidate(session, candidates, port, busy):
+    """IP 只缩小范围，串口 MAC 必须由同一地址最近的 ADB 探测独立确认。"""
+    from app.domain import serial_link
+    sn, mac, ip = _port_identity(port)
+    key = mac_match_key(mac)
+    if (len(candidates) != 1 or not netid.management_ip(ip) or not key
+            or not is_usable_mac(mac) or netid.local(key) or int(key[:2], 16) & 1):
+        return None
+    d = candidates[0]
+    config = serial_link._json_obj(d.eng_config) or {}
+    if (d.source != "real" or d.locked or d.device_id in busy or d.mac or d.sn
+            or d.status not in ("available", "offline", "pending") or config.get("manual_identity")
+            or not serial_link.adb_verified_recently(d)
+            or key not in (config.get("adb_verified_macs") or [])
+            or _other_binding_for_device(session, d.device_id, None)
+            or _tombstoned_identity(session, mac=mac, sn=sn)):
+        return None
+    return d
+
+
 def _plan_identity_batch(session, node, touched, ports):
     """在同一事务中先解析全批身份，再释放可移动的自动关系。"""
     from collections import Counter
@@ -2321,6 +2341,11 @@ def _plan_identity_batch(session, node, touched, ports):
                  for bid, (_, _, _, key) in observations.items()}
     repeated = Counter(k for keys in addresses.values() for k in keys)
     targets = {}
+    ips = Counter(ip for _, p, _, _ in observations.values() if (ip := _port_identity(p)[2]))
+    by_ip = {}
+    if ips:
+        for d in session.query(Device).filter(Device.ip.in_(list(ips)), Device.status.notin_(netid.INACTIVE)):
+            by_ip.setdefault(d.ip, []).append(d)
     for bid, (b, p, sn, key) in observations.items():
         if not (sn or key or nics[bid]):
             card = _wired_observation(p)
@@ -2360,7 +2385,23 @@ def _plan_identity_batch(session, node, touched, ports):
                      or _tombstoned_port(session, node.node_id, usb, b.com_name)):
             p["_decision"] = "tombstoned"
             continue
-        if hits:
+        if (not hits and nics[bid] and not b.bound_device_id and p.get("identity_state") == "fresh"
+                and not netid.management_ip(b.shell_ip)):
+            b.shell_mac = _fp_identity(p).get("mac") or b.shell_mac
+            b.shell_ip = _fp_identity(p).get("ip") or b.shell_ip
+        ip = _port_identity(p)[2]
+        same_ip = by_ip.get(ip)
+        if not hits and ips[ip] > 1 and netid.management_ip(ip):
+            p["_decision"] = "network_conflict"
+            continue
+        if not hits and same_ip:
+            d = _verified_ip_candidate(session, same_ip, p, busy)
+            if (not d or _tombstoned_port(session, node.node_id, usb, b.com_name)):
+                p["_decision"] = "network_conflict"
+                continue
+            targets[bid] = d.device_id
+            p["_target"] = (d, "adb_mac")
+        elif hits:
             d = hits[0]
             netid.select_network(p, mac_match_key(d.mac))
             if nics[bid]:
@@ -2533,6 +2574,17 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
         }
 
     device, basis = target or _match_device(session, port, local_ip)
+    # 旧端仍可用已确认的强身份；不能把桥接主机地址当作板卡身份。
+    if basis in ("ip", "fp_ip") and (sn or mac):
+        peers = session.query(Device).filter(Device.ip == _ip, Device.status.notin_(netid.INACTIVE)).all() if _ip else []
+        if not peers:
+            device, basis = None, "miss"
+        else:
+            device = _verified_ip_candidate(session, peers, port, netid.active_ids(session))
+            if not device:
+                return {"basis": "conflict", "device_id": prev_device_id,
+                        "allocated": False, "bound": bool(prev_device_id)}
+            basis = "adb_mac"
     if target is None and device and device.device_id in netid.active_ids(session):
         return {"basis": "in_use", "device_id": binding.bound_device_id,
                 "allocated": False, "bound": bool(binding.bound_device_id)}
@@ -2671,7 +2723,12 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "conflict_device_id": device.device_id,
         }
 
-    filled = _fill_device_missing(session, device, port)
+    if basis == "adb_mac":
+        # ADB 仅佐证 MAC，不能据此把未经证实的串口 SN 升格为主身份。
+        device.mac = mac
+        filled = ["mac"]
+    else:
+        filled = _fill_device_missing(session, device, port)
     netid.remember(session, device, netid.interfaces(port.get("fingerprint")))
     # 本端口已绑同一 device，或尚未绑定：幂等绑定 + auto 占位
     binding.bound_device_id = device.device_id
