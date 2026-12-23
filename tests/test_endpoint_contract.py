@@ -180,6 +180,10 @@ def test_desk_only_lease_capabilities_and_control(db, monkeypatch):
     assert [x["op"] for x in calls] == ["status"]
     ep = reg["caps"]["serial_control"]["ports"]["COM7"]["endpoint"]
     assert db.call("user02@corp.com", server.res_serial_stream, endpoint=ep)["error"] == "SERIAL_TARGET"
+    owned, = db.call(user, server.res_serial_targets)["ports"]
+    assert owned["state"] == "owned" and owned["com"] == "COM7" and owned["endpoint"] == ep
+    assert not db.call("user02@corp.com", server.res_serial_targets)["ports"]
+    assert db.call(user, server.res_serial_stream, endpoint=ep, resource_id="stale")["error"] == "PORT_CHANGED"
     assert db.call(user, server.res_serial_stream, endpoint=ep)["ok"]
     assert calls[-1]["op"] == "stream" and calls[-1]["port_sn"] == "bridge7"
     assert db.call(user, server.res_serial_set_params, params={"baud": 921600}, **args)["ok"]
@@ -417,12 +421,15 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     params = dict(device_id=invite["device_id"], claim_code=invite["claim_code"], agent_info="tester/1")
     user = "user01@corp.com"
     assert not db.call(user, server.res_debug_resources)["resources"]
+    assert not db.call(user, server.res_serial_targets)["ports"]
     assert db.call("user02@corp.com", server.res_debug_claim, **params)["error"] == "FORBIDDEN"
     grant = db.call(user, server.res_debug_claim, **params)
     assert grant["state"] == "GRANTED", grant
     lid = grant["lease"]["lease_id"]
     assert guard.owner("tcp-com:COM7") == lid
-    assert db.call(user, server.res_serial_stream, endpoint=row["endpoint"])["ok"]
+    selected_port, = db.call(user, server.res_serial_targets)["ports"]
+    assert selected_port["state"] == "owned" and selected_port["resource_id"] == row["resource_id"]
+    assert db.call(user, server.res_serial_stream, endpoint=row["endpoint"], resource_id=selected_port["resource_id"])["ok"]
     assert db.call(user, server.res_debug_claim, **params)["error"] == "FORBIDDEN"
     assert db.call(user, server.res_serial_open, lease_id=lid, slot=row["slot"])["ok"]
     assert db.call(user, server.res_debug_read, lease_id=lid, slot=row["slot"])["ok"]
@@ -430,6 +437,8 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     assert db.call(user, server.res_release, lease_id=lid)["ok"]
     assert not guard.owner("tcp-com:COM7")
     # Zero-input MCP creation uses the same identity and guard as desktop publication.
+    available, = db.call(user, server.res_serial_targets)["ports"]
+    assert available == dict(selected_port, state="available")
     direct = db.call(user, server.res_debug_apply, resource_ids=[row["resource_id"]])
     assert direct["state"] == "GRANTED", direct
     assert "COM7" in direct["lease"]["name"]

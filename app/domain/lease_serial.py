@@ -1,6 +1,7 @@
 """DeskSerialHub control through TRES. A passive TCP binding never grants control."""
 from __future__ import annotations
 
+from collections import Counter
 import base64
 import logging
 
@@ -141,6 +142,11 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
         raise DomainError("PORT_BUSY", "该串口有独立分配")
     if op == "stream" and binding.endpoint != args.pop("endpoint"):
         raise DomainError("PORT_CHANGED", "串口地址已变化")
+    if op == "stream":
+        from app.domain import debug
+        selected = args.pop("resource_id", None)
+        if selected is not None and selected != debug._resource(node, binding)["resource_id"]:
+            raise DomainError("PORT_CHANGED", "所选工位或串口已变化，请刷新列表")
     sn, cap = control
     if op == "stream" and cap.get("stream") != "qms2":
         raise DomainError("SERIAL_UNSUPPORTED", "请升级 DeskSerialHub 并重新注册")
@@ -195,7 +201,50 @@ def lifecycle(session, lease, op):
     except Exception:
         log.exception("serial lease cleanup unavailable")
 
-def stream(session, auth, endpoint):
+def targets(session, auth):
+    """List only selectable serial resources. No port opens, leases or node secrets."""
+    from app.domain import debug
+
+    rows = []
+    authorized = comres_apply.auth_status_by_node(session)
+
+    def add(item, state):
+        if item["kind"] != debug.SERIAL or not (item.get("endpoint") or "").startswith("tcp://"):
+            return
+        if "res_serial_stream" not in item.get("capabilities", {}).get("tools", []):
+            return
+        rows.append({key: item.get(key) for key in (
+            "node_id", "node_name", "com", "endpoint", "resource_id", "baud"
+        )} | {"state": state})
+
+    for lease in session.query(Lease).filter_by(principal_id=auth.principal.id, state=LeaseState.GRANTED):
+        if _ttl(lease) <= 0 or lease.credential_id not in (None, auth.credential.id):
+            continue
+        for binding, node in serial_link.links(session, lease.device_id):
+            if (node and node_effectively_online(node) and comres._is_online_binding(binding)
+                    and not comres._is_allocated(binding)
+                    and comres_apply.is_node_pool_authorized(node.node_id, authorized)):
+                add(debug._resource(node, binding), "owned")
+    for lease in debug.active(session).filter_by(principal_id=auth.principal.id,
+                                                credential_id=auth.credential.id, state=LeaseState.GRANTED):
+        if _ttl(lease) <= 0:
+            continue
+        for channel in lease.resources:
+            if channel["kind"] != debug.SERIAL:
+                continue
+            try:
+                item, _ = debug.resolve(session, lease, channel["resource_id"])
+            except DomainError:
+                continue  # A revoked or remapped UART is no longer a choice.
+            add(item, "owned")
+    for item, _ in debug._inventory(session).values():
+        add(item, "available")
+    counts = Counter(r["endpoint"] for r in rows)
+    return {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
+                            key=lambda r: (r["node_name"] or "", r["node_id"], r["com"]))}
+
+
+def stream(session, auth, endpoint, resource_id=None):
     """Resolve only within active leases. invoke rechecks the exact credential and live binding."""
     from app.domain import debug
 
@@ -212,4 +261,4 @@ def stream(session, auth, endpoint):
                 matches.append((lease["lease_id"], channel["slot"], channel["node_id"]))
     if not endpoint.startswith("tcp://") or len(matches) != 1:
         raise DomainError("SERIAL_TARGET", "地址必须唯一匹配当前凭据持有的串口租约")
-    return invoke(session, auth, *matches[0], "stream", endpoint=endpoint)
+    return invoke(session, auth, *matches[0], "stream", endpoint=endpoint, resource_id=resource_id)

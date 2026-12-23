@@ -1615,9 +1615,15 @@ def res_serial_status(lease_id: str, slot: int, node_id: str | None = None) -> d
 
 
 @mcp.tool()
-def res_serial_stream(endpoint: str) -> dict:
+def res_serial_targets() -> dict:
+    """按当前凭据列出可选直连工位与串口。owned 已持有，available 需先 res_debug_apply。"""
+    return _guard(lease_serial.targets)
+
+
+@mcp.tool()
+def res_serial_stream(endpoint: str, resource_id: str | None = None) -> dict:
     """由下载程序申请本租约 TCP-COM 一次性二进制通道。票据仅供程序使用，不要打印或转发。"""
-    return _guard(lease_serial.stream, endpoint)
+    return _guard(lease_serial.stream, endpoint, resource_id)
 
 
 @mcp.tool()

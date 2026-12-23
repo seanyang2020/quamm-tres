@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.2.44 — 租约串口直连
+- 新增 res_serial_targets，按当前凭据枚举已持有和可申请的下载串口。连接时可传入 resource_id 校验选中时的绑定。
 
 - 新增 res_serial_stream，通过 TCP-COM 地址核对租约并签发端侧一次性 QMS2 通道。旧端保留原有串口和 Modem 功能。
 
