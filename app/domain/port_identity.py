@@ -1,4 +1,4 @@
-"""端侧主动矫正与短时串口探测，不接受客户端指定节点或设备 ID。"""
+"""端侧主动矫正与短时串口探测，节点只能确认本机唯一匹配的共享设备。"""
 from datetime import timedelta
 import ipaddress
 import json
@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from app import serial_tcp
 from app.domain import audit, endpoint_update, network_identity as net, serial
 from app.domain.catalog import DomainError
-from app.domain.identity import is_usable_mac, mac_match_key
+from app.domain.identity import board_sn, is_usable_mac, mac_match_key
 from app.models import Device, DeviceSerialPort, DeviceMacAlias, PortIdentity, WireLogNode, WireLogPortBinding
 from app.utils import utcnow, new_device_id
 
@@ -42,6 +42,9 @@ def observe(session, b, p):
         if rec.correction:
             rec.reason = "manual_binding"
         return False
+    if rec.reason == "manual_detach" and not b.bound_device_id:
+        p["_decision"] = "manual"
+        return True
     if not rec.correction:
         return False
     data = json.loads(rec.correction)
@@ -144,6 +147,30 @@ def handle(session, node_id, body):
         result = {"ticket": rec.ticket}
         session.commit()
         return result
+    if action in ("preview", "associate"):
+        from app.domain import association, wirelog
+        fields = validate(body.get("fields"))
+        sn, mac = fields.get("sn"), fields.get("mac")
+        if sn and (sn in (usb, usb.split(":")[-1]) or not board_sn(sn)):
+            reject("请移除串口桥或通用 SN，改用板卡 MAC")
+        hits = association.matches(session, mac, sn)
+        if not hits and action == "preview":
+            return {"candidate": None}
+        if len(hits) != 1:
+            reject("身份冲突或匹配已变化，请由管理员在 TRES 设备页指定串口")
+        d = hits[0]
+        if (d.share_scope != "shared" or not node.ip or node.ip != d.ip or declared
+                or (b.bound_device_id and b.bound_device_id != d.device_id)
+                or comres._tombstoned_port(session, node_id, usb, com)
+                or comres._other_binding_for_device(session, d.device_id, b.id)):
+            reject("请由管理员在 TRES 设备页确认关联或改绑")
+        if action == "preview":
+            return {"candidate": {"device_id": d.device_id, "name": d.display_name,
+                                   "bound": b.bound_device_id, "ip": d.ip, "port": d.adb_port}}
+        if body.get("confirm") is not True or body.get("target") != d.device_id:
+            reject("请先核实并确认目标设备")
+        return wirelog.bind_port(session, node_id, b.slot, d.device_id, node_id, confirm=True,
+                                 expected={"expected_device_id": body.get("previous"), "expected_usb": usb, "expected_com": com})
     if action not in ("save", "clear"):
         reject("未知操作")
     if declared or (b.bound_device_id and (b.bound_device_id != rec.device_id or b.allocated_by != "auto:corrected")):
@@ -154,6 +181,9 @@ def handle(session, node_id, body):
     did = rec.device_id
     if action == "clear":
         if not did:
+            if rec.reason == "manual_detach":
+                rec.reason = None
+                session.commit()
             return {"ok": True}
         d = session.get(Device, did)
         if not d or d.status != "pending" or comres._other_binding_for_device(session, did, b.id):
@@ -169,7 +199,7 @@ def handle(session, node_id, body):
     else:
         fields = validate(body.get("fields"))
         sn, mac = fields.get("sn"), fields.get("mac")
-        if (sn and sn in (usb, usb.split(":")[-1])) or comres._tombstoned_identity(session, mac, sn) or comres._tombstoned_port(session, node_id, usb, com):
+        if (sn and (not board_sn(sn) or sn in (usb, usb.split(":")[-1]))) or comres._tombstoned_identity(session, mac, sn) or comres._tombstoned_port(session, node_id, usb, com):
             reject("串口桥 SN 或已忽略的设备不能登记")
         if sn or is_usable_mac(mac):
             alias = session.get(DeviceMacAlias, mac_match_key(mac)) if is_usable_mac(mac) else None

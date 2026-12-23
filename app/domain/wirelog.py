@@ -618,15 +618,20 @@ def _maybe_auto_bind(session, binding, port):
     mac = (port.get("shell_mac") or "").strip().lower()
     if not mac or binding.bound_device_id:
         return
-    device = _device_by_usable_mac(session, mac)
-    if device is not None:
+    from app.domain import association, network_identity
+    hits = association.matches(session, mac, None)
+    if len(hits) == 1:
+        device = hits[0]
+        info = association.inspect_port(session, binding, device, network_identity.active_ids(session))
+        if info["busy"] or info["detached"] or info["conflict"]:
+            return
         binding.bound_device_id = device.device_id
         binding.health_state = "ok"
         _audit(session, binding.node_id, "auto_bind",
                detail={"slot": binding.slot, "device": device.device_id})
 
 
-def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False):
+def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False, *, expected=None, unbind=False):
     binding = (session.query(WireLogPortBinding)
                .filter_by(node_id=node_id, slot=int(slot)).one_or_none())
     if binding is None:
@@ -634,16 +639,20 @@ def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False)
     from app.domain import comres
     if (binding.allocated_by or "").startswith("debug:") and comres._is_allocated(binding):
         raise DomainError("PORT_BUSY", "调试租约占用中，不能改绑")
-    if device_id is None:
-        if not binding.shell_mac:
-            raise DomainError("WL_NO_MAC", "该路无 shell MAC，无法自动匹配")
-        device = _device_by_usable_mac(session, binding.shell_mac)
-        if device is None:
-            raise DomainError("WL_DEVICE_NOT_FOUND", "MAC 未匹配到注册设备")
-        device_id = device.device_id
-    if session.get(Device, device_id) is None:
-        raise DomainError("WL_DEVICE_NOT_FOUND", "目标设备不存在")
+    from app.domain import association
     from app.domain.serial_link import reconcile_devices
+    if device_id is None:
+        if unbind or expected is not None or not binding.shell_mac:
+            raise DomainError("WL_NO_MAC", "缺少目标设备或 MAC")
+        hits = association.matches(session, binding.shell_mac, None)
+        if len(hits) != 1:
+            raise DomainError("WL_DEVICE_NOT_FOUND", "MAC 未唯一匹配到注册设备")
+        device_id = hits[0].device_id
+    if not isinstance(device_id, str) or session.get(Device, device_id) is None:
+        raise DomainError("WL_DEVICE_NOT_FOUND", "目标设备不存在")
+    evidence = association.guard(session, binding, device_id, expected, confirm, unbind)
+    if unbind:
+        device_id = None
     old = binding.bound_device_id
     binding.auto_device_id = None
     binding.bound_device_id = device_id
@@ -651,7 +660,7 @@ def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False)
         binding.allocated_by = binding.allocated_at = binding.allocated_expire = None
     reconcile_devices(session, [old, device_id])
     _audit(session, node_id, "bind_port", actor=actor,
-           detail={"slot": slot, "device": device_id})
+           detail={"slot": slot, "device": device_id, "previous": old, "evidence": evidence})
     session.commit()
     return {"node_id": node_id, "slot": slot, "device_id": device_id}
 
@@ -1300,9 +1309,14 @@ def detach_binding(session, node_id, slot, actor=None):
     """解绑：把该路串口从设备上摘下来（设备本体不删）。"""
     binding = _get_binding_or_raise(session, node_id, slot)
     old = binding.bound_device_id
-    binding.auto_device_id = binding.bound_device_id = None
-    from app.domain.serial_link import reconcile_devices
-    reconcile_devices(session, [old])
+    if old:
+        from app.domain import association
+        from app.domain.serial_link import reconcile_devices
+        association.guard(session, binding, old, None, True, True)
+        binding.auto_device_id = binding.bound_device_id = None
+        if (binding.allocated_by or "").startswith("auto:"):
+            binding.allocated_by = binding.allocated_at = binding.allocated_expire = None
+        reconcile_devices(session, [old])
     _audit(session, node_id, "detach_serial_slot", actor=actor,
            detail={"slot": slot, "detached_device_id": old})
     session.commit()

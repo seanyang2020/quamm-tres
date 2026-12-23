@@ -523,3 +523,39 @@ def test_ip_only_inventory_requires_fresh_adb_mac(db, monkeypatch, state):
                 assert not bound and not d.mac
             else:
                 assert bound == d.device_id and d.mac == "00:0e:c6:7b:24:ba"
+
+
+@pytest.mark.register_reach
+def test_confirm_shared_adb_from_node(db, monkeypatch):
+    from registrar.collector import StandaloneCollector
+    from app.domain import port_identity
+    from app.domain.catalog import DomainError
+    from app.models import WireLogNode
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *a: (True, None))
+    with db.session() as s:
+        migrate(s)
+        host = wirelog.provision_host(s, display_name="HAPS", operator="t")
+        n = host["node_id"]
+        port = dict(com="COM30", sn="1209:0001:BRIDGE", online=True, fingerprint=None,
+                    tcp_endpoint="tcp://172.16.10.74:9260")
+        body = {"node_id": n, "ports": StandaloneCollector.build_ports([port])}
+        comres.register(s, host["node_token"], body)
+        s.get(WireLogNode, n).ip = "172.16.10.74"
+        did = "dev_34d3282911"
+        mac = "72:da:a2:5a:82:72"
+        s.add(Device(device_id=did, display_name="HAPS", ip="172.16.10.74", adb_port=16555,
+                     sn="0123456789", mac=mac, owner="t", source="real", status="pending",
+                     health_level="L0", created_at=utcnow()))
+        s.commit()
+        def act(action, **kw):
+            return port_identity.handle(s, n, dict(action=action, com="COM30", usb=port["sn"],
+                                                   fields={"mac": mac}, **kw))
+        assert act("preview")["candidate"]["device_id"] == did
+        with pytest.raises(DomainError):
+            act("associate", target=did)
+        with pytest.raises(DomainError):
+            act("associate", target="other", confirm=True)
+        assert act("associate", target=did, confirm=True)["device_id"] == did
+        comres.heartbeat(s, host["node_token"], body)
+        assert act("status")["device_id"] == did
+        assert s.get(Device, did).adb_port == 16555

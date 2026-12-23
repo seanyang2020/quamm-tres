@@ -26,6 +26,20 @@ import {
   loadChipUse,
   bumpChipUse,
 } from './productChips.js'
+import {
+  associationAction,
+  associationActionLabel,
+  associationBindBody,
+  associationBlockedReason,
+  associationConfirmText,
+  associationConfirmTitle,
+  associationMatchText,
+  associationOwnerText,
+  canAssociatePort,
+  filterAssociationOptions,
+  isDeviceLeased,
+  sortAssociationOptions,
+} from './wirelogAssociation.js'
 
 const pages = [
   { key: 'devices', label: '设备中心' },
@@ -6962,6 +6976,90 @@ async function openDeviceWlBindings(row) {
   finally { wlBindDlg.loading = false }
 }
 
+const wlAssocDlg = reactive({
+  visible: false, loading: false, saving: false, device: null, rows: [], keyword: '',
+})
+const wlAssocRows = computed(() => filterAssociationOptions(
+  sortAssociationOptions(wlAssocDlg.rows, wlAssocDlg.device && wlAssocDlg.device.device_id),
+  wlAssocDlg.keyword,
+))
+
+function canManageWirelogAssociation() {
+  return !!(me.value && me.value.role === 'admin')
+}
+
+async function loadWirelogAssociation() {
+  const device = wlAssocDlg.device
+  if (!device || !device.device_id) return
+  wlAssocDlg.loading = true
+  try {
+    const r = await api('/api/wirelog/association-options?device_id=' + encodeURIComponent(device.device_id))
+    wlAssocDlg.rows = Array.isArray(r && r.items) ? r.items : []
+  } catch (e) {
+    wlAssocDlg.rows = []
+    ElMessage.error(String(e.message || e))
+  } finally { wlAssocDlg.loading = false }
+}
+
+async function openWirelogAssociation(row) {
+  if (!canManageWirelogAssociation()) {
+    ElMessage.error('仅管理员可用')
+    return
+  }
+  if (!row || !row.device_id) return
+  wlAssocDlg.visible = true
+  wlAssocDlg.device = row
+  wlAssocDlg.keyword = ''
+  wlAssocDlg.rows = []
+  await loadWirelogAssociation()
+}
+
+function wlAssocAction(row) {
+  return associationAction(row, wlAssocDlg.device && wlAssocDlg.device.device_id)
+}
+
+function wlAssocBlocked(row) {
+  return associationBlockedReason(row, wlAssocDlg.device)
+}
+
+async function submitWirelogAssociation(row) {
+  const device = wlAssocDlg.device
+  if (!canManageWirelogAssociation() || !device || !row) return
+  const blocked = associationBlockedReason(row, device)
+  if (blocked) {
+    ElMessage.warning(blocked)
+    return
+  }
+  const action = associationAction(row, device.device_id)
+  try {
+    await ElMessageBox.confirm(
+      associationConfirmText(action, row, device),
+      associationConfirmTitle(action),
+      { type: 'warning', confirmButtonText: '确认' + associationActionLabel(action), cancelButtonText: '取消' },
+    )
+  } catch { return }
+  wlAssocDlg.saving = true
+  try {
+    await api('/api/wirelog/nodes/' + row.node_id + '/bind', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(associationBindBody(row, device.device_id, action === 'unbind')),
+    })
+    ElMessage.success('已' + associationActionLabel(action))
+    await loadWirelogAssociation()
+    loadDevices()
+    if (devicePage.value && devicePage.value.device_id === device.device_id) {
+      refreshDevicePage()
+    }
+    if (wlBindDlg.visible && wlBindDlg.device && wlBindDlg.device.device_id === device.device_id) {
+      openDeviceWlBindings(wlBindDlg.device)
+    }
+  } catch (e) {
+    ElMessage.error(String((e && (e.apiMessage || e.message)) || e))
+    await loadWirelogAssociation()
+  } finally { wlAssocDlg.saving = false }
+}
+
 function switchPage(key) {
   phoneMenu.value = false
   if (LEGACY_BOARD_KEYS.has(key)) key = 'devices'
@@ -8012,7 +8110,7 @@ const legendRole = [
           </div>
           <div class="device-table-wrap">
           <el-table v-if="detailFilteredDevices.length" :data="detailDevices" border size="small" class="device-table" height="min(70vh, 640px)" @sort-change="onDeviceSortChange">
-            <el-table-column label="操作" :width="selectedDeviceType === UNCLASSIFIED ? 280 : 220">
+            <el-table-column label="操作" :width="selectedDeviceType === UNCLASSIFIED ? 320 : 260">
               <template #default="{ row }">
                 <el-button v-if="canProbeDevice()" link type="primary" size="small"
                   :loading="probeBusy === row.device_id" @click="probeOne(row)">探测</el-button>
@@ -8031,6 +8129,8 @@ const legendRole = [
                       @click="openDeviceWlBindings(row)">串口</el-button>
                   </span>
                 </el-tooltip>
+                <el-button v-if="canManageWirelogAssociation()" link type="primary" size="small"
+                  @click="openWirelogAssociation(row)">接线</el-button>
                 <template v-if="me.role === 'admin' && isComresPlaceholder(row)">
                   <el-button link type="danger" size="small" @click="ignoreDeviceByIdentity(row)">忽略此设备</el-button>
                   <el-button link type="warning" size="small"
@@ -8351,6 +8451,8 @@ const legendRole = [
               @click="openScreenshotHistory(devicePage)">记录</el-button>
             <el-button size="small" :disabled="!devicePage.serial_openable"
               @click="openDeviceWlBindings(devicePage)">串口控制台</el-button>
+            <el-button v-if="canManageWirelogAssociation()" size="small"
+              @click="openWirelogAssociation(devicePage)">接线</el-button>
             <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="danger"
               @click="ignoreDeviceByIdentity(devicePage)">忽略此设备（按 MAC/SN）</el-button>
             <el-button v-if="me.role === 'admin' && isComresPlaceholder(devicePage)" size="small" type="warning"
@@ -12049,7 +12151,62 @@ const legendRole = [
           <el-table-column prop="shell_ip" label="实测 IP" width="130" />
         </el-table>
         <el-empty v-if="!wlBindDlg.rows.length && !wlBindDlg.loading" description="该设备当前未绑定任何 WireLog 串口" />
-        <template #footer><el-button @click="wlBindDlg.visible = false">关闭</el-button></template>
+        <template #footer>
+          <el-button v-if="canManageWirelogAssociation() && wlBindDlg.device"
+            @click="openWirelogAssociation(wlBindDlg.device)">接线</el-button>
+          <el-button @click="wlBindDlg.visible = false">关闭</el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog v-model="wlAssocDlg.visible" width="1080px" :close-on-click-modal="false"
+                 :title="'串口接线 · ' + (wlAssocDlg.device ? (wlAssocDlg.device.display_name || wlAssocDlg.device.device_id) : '')">
+        <el-alert v-if="isDeviceLeased(wlAssocDlg.device)" type="warning" :closable="false" show-icon
+          title="设备在租，不能改绑" style="margin-bottom:10px" />
+        <el-alert v-else type="info" :closable="false" show-icon style="margin-bottom:10px"
+          title="先核对当前归属和匹配依据，再确认绑定、改绑或解绑。占用中的串口不可操作。" />
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+          <el-input v-model="wlAssocDlg.keyword" size="small" clearable placeholder="筛选节点 / COM / 归属 / MAC / SN"
+            style="width:min(320px,100%)" />
+          <el-button size="small" :loading="wlAssocDlg.loading" @click="loadWirelogAssociation">刷新</el-button>
+        </div>
+        <el-table :data="wlAssocRows" border size="small" v-loading="wlAssocDlg.loading || wlAssocDlg.saving" max-height="460">
+          <el-table-column label="节点/路" min-width="150">
+            <template #default="{ row }">
+              {{ row.node_name || row.node_id }} · 路{{ row.slot }}
+              <div class="wl-com-sub">{{ row.com_name || ('COM' + row.slot) }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="当前归属" min-width="180" show-overflow-tooltip>
+            <template #default="{ row }">{{ associationOwnerText(row) }}</template>
+          </el-table-column>
+          <el-table-column label="匹配依据" min-width="260" show-overflow-tooltip>
+            <template #default="{ row }">{{ associationMatchText(row) }}</template>
+          </el-table-column>
+          <el-table-column label="状态" width="90">
+            <template #default="{ row }">
+              <el-tag v-if="row.busy" size="small" type="warning">占用</el-tag>
+              <el-tag v-else-if="wlAssocAction(row) === 'unbind'" size="small" type="success">本机</el-tag>
+              <el-tag v-else size="small" type="info">空闲</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="100" fixed="right">
+            <template #default="{ row }">
+              <el-tooltip :disabled="canAssociatePort(row, wlAssocDlg.device)"
+                :content="wlAssocBlocked(row)" placement="top">
+                <span>
+                  <el-button size="small" link
+                    :type="wlAssocAction(row) === 'unbind' ? 'danger' : 'primary'"
+                    :disabled="!canAssociatePort(row, wlAssocDlg.device) || wlAssocDlg.saving"
+                    @click="submitWirelogAssociation(row)">
+                    {{ associationActionLabel(wlAssocAction(row)) }}
+                  </el-button>
+                </span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-if="!wlAssocRows.length && !wlAssocDlg.loading" description="暂无可选串口" />
+        <template #footer><el-button @click="wlAssocDlg.visible = false">关闭</el-button></template>
       </el-dialog>
     <el-dialog v-model="ptCreateDialog" :title="ptCreateTitle" width="860px" :close-on-click-modal="false">
           <el-alert v-if="ptCreateRow.copy_from" type="info" :closable="false" show-icon style="margin-bottom:10px"

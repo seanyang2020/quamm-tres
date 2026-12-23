@@ -33,6 +33,7 @@ from app.domain import audit as audit_log
 from app.domain.catalog import DomainError
 from app.domain import wirelog, network_identity as netid
 from app.domain.identity import (
+    board_sn,
     comres_tombstone_keys,
     comres_port_tombstone_key,
     is_usable_mac,
@@ -904,7 +905,7 @@ def _device_by_mac_key(session: Session, mac_key: str | None) -> "Device | None"
 
 
 def _device_by_sn(session: Session, sn: str) -> "Device | None":
-    for cand in _sn_variants(sn):
+    for cand in _sn_variants(board_sn(sn)):
         device = (
             session.query(Device)
             .filter(Device.sn == cand, Device.status.notin_([DeviceStatus.RETIRED, DeviceStatus.IGNORED]))
@@ -926,7 +927,7 @@ def _device_by_ip(session: Session, ip: str) -> "Device | None":
 
 
 def _sn_taken_by_other(session: Session, sn: str, device: "Device") -> bool:
-    for cand in _sn_variants(sn):
+    for cand in _sn_variants(board_sn(sn)):
         other = (session.query(Device)
                  .filter(Device.sn == cand, Device.device_id != device.device_id)
                  .first())
@@ -1716,7 +1717,7 @@ def _port_identity(port: dict) -> tuple[str | None, str | None, str | None]:
     port_sn = (port.get("sn") or "").strip()
     if port_sn and port.get("usb_serial"):
         port_sn = ""
-    sn = (ident.get("sn") or port.get("device_sn") or port_sn).strip() or None
+    sn = board_sn(ident.get("sn") or port.get("device_sn") or port_sn)
     mac = (ident.get("mac") or port.get("mac") or port.get("shell_mac") or "").strip().lower() or None
     ip = (ident.get("ip") or port.get("ip") or port.get("shell_ip") or "").strip() or None
     return sn, mac, ip
@@ -2373,7 +2374,7 @@ def _plan_identity_batch(session, node, touched, ports):
                          and observed != key and b.bound_device_id != owner.device_id)
         if (len(hits) > 1 or weak_only or any(repeated[k] > 1 for k in addresses[bid])
                 or matched_aliases.difference(d.device_id for d in hits)
-                or (hits and sn and hits[0].sn and hits[0].sn != sn)
+                or (hits and sn and board_sn(hits[0].sn) and hits[0].sn != sn)
                 or (not hits and not sn and key and netid.local(key) and b.bound_device_id and nics[bid])):
             p["_decision"] = "network_conflict"
             continue

@@ -107,3 +107,37 @@ def test_maybe_auto_bind_normalized_and_skips_placeholder(session):
     _seed_device(session, mac=PLACEHOLDER, name="ph2")
     wirelog._maybe_auto_bind(session, b, {"shell_mac": PLACEHOLDER})
     assert b.bound_device_id is None
+
+
+def test_manual_confirm_overrides_observation_and_preserves_assets(session):
+    from app.domain import association, port_identity
+    from app.models import PortIdentity
+    n = _prov(session)["node_id"]
+    a = _seed_device(session, mac=MAC)
+    d = _seed_device(session, mac="72:da:a2:5a:82:72", name="HAPS")
+    d.ip, d.adb_port = "172.16.10.74", 16555
+    b = _make_binding(session, n, shell_mac=MAC)
+    b.com_name, b.bound_device_id = "COM30", a.device_id
+    session.add(PortIdentity(node_id=n, com="COM30", usb="bridge"))
+    session.commit()
+    item, = association.options(session, d.device_id)["items"]
+    assert "不一致" in item["reason"]
+    expected = dict(expected_device_id=a.device_id, expected_usb="bridge", expected_com="COM30")
+    with pytest.raises(DomainError):
+        wirelog.bind_port(session, n, 1, d.device_id)
+    with pytest.raises(DomainError):
+        wirelog.bind_port(session, n, 1, d.device_id, confirm=True, expected={**expected, "expected_usb": "other"})
+    assert b.bound_device_id == a.device_id
+    wirelog.bind_port(session, n, 1, d.device_id, confirm=True, expected=expected)
+    assert b.bound_device_id == d.device_id and b.auto_device_id is None
+    assert (d.display_name, d.ip, d.adb_port, d.mac) == ("HAPS", "172.16.10.74", 16555, "72:da:a2:5a:82:72")
+    d.locked = True
+    session.commit()
+    with pytest.raises(DomainError):
+        wirelog.bind_port(session, n, 1, d.device_id, confirm=True, unbind=True)
+    d.locked = False
+    session.commit()
+    wirelog.bind_port(session, n, 1, d.device_id, confirm=True, unbind=True)
+    assert not b.bound_device_id
+    assert port_identity.observe(session, b, {"usb_serial":"bridge", "identity_state":"fresh"})
+    assert not association.matches(session, None, "0123456789")

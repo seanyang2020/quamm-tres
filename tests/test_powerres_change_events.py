@@ -217,7 +217,7 @@ def test_binding_events_bind_unbind_disable_restore(session, advance_events):
         assert set(_payload(r).keys()) == MIN_KEYS | {"event"}
 
 
-def test_upsert_inventory_item_manual_path_writes_event(session):
+def test_upsert_inventory_item_manual_path_writes_event(session, advance_events):
     node = _add_node(session, "pwr-ev-manual")
     nid = node["node_id"]
     powerres.upsert_inventory_item(session, nid, "relay9", 3, endpoint="tcp://127.0.0.1:9909")
@@ -225,6 +225,7 @@ def test_upsert_inventory_item_manual_path_writes_event(session):
     assert len(evs) == 1
     assert _payload(evs[0])["power_dev"] == "relay9" and _payload(evs[0])["channel"] == 3
     # 幂等重复登记：1s 窗口内合并，不新增行
+    advance_events(0.5)
     powerres.upsert_inventory_item(session, nid, "relay9", 3, endpoint="tcp://127.0.0.1:9909")
     assert len(_events(session, nid, op="upsert")) == 1
 

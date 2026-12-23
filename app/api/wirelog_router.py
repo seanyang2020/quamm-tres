@@ -224,13 +224,22 @@ def put_config(node_id: str, payload: dict = Body(...),
                         payload, identity.email)
 
 
+@router.get("/association-options")
+def association_options(device_id: str, session: Session = Depends(get_session),
+                        identity=Depends(web_auth.require_admin)):
+    from app.domain import association
+    return _domain_http(association.options, session, device_id)
+
+
 @router.post("/nodes/{node_id}/bind")
 def post_bind(node_id: str, payload: dict = Body(default={}),
               session: Session = Depends(get_session),
-              identity=Depends(web_auth.require_login)):
+              identity=Depends(web_auth.require_admin)):
     return _domain_http(wirelog.bind_port, session, node_id,
                         payload.get("slot"), payload.get("device_id"),
-                        identity.email)
+                        identity.email, confirm=payload.get("confirm") is True,
+                        expected=payload if "expected_device_id" in payload or payload.get("unbind") else None,
+                        unbind=payload.get("unbind") is True)
 
 
 @router.post("/enroll", dependencies=[Depends(web_auth.forbid_temporary)])

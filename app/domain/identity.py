@@ -17,6 +17,13 @@ _PLACEHOLDER_MAC_DENYLIST = frozenset({
 })
 
 
+def board_sn(value):
+    sn = str(value or "").strip()
+    if sn.lower() in {"unknown", "null", "none", "0123456789", "0123456789abcdef", "1234567890"}:
+        return None
+    return sn or None
+
+
 def mac_match_key(value: str | None) -> str | None:
     """MAC 匹配键：小写并去掉 ``:`` / ``-`` / 空白 → 12 位 hex。
 
@@ -125,7 +132,7 @@ def match_device_by_identity(
     ``mac`` / ``sn`` / ``asset_tag`` / ``ip``。
     """
     mac_raw = probe.get("mac")
-    sn_raw = (probe.get("sn") or "").strip() or None
+    sn_raw = board_sn(probe.get("sn"))
     tag_raw = (probe.get("asset_tag") or "").strip() or None
     ip_raw = str(probe.get("ip") or "").strip() or None
 

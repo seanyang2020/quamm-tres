@@ -1785,15 +1785,17 @@ def wl_set_config(node_id: str, config: dict) -> dict:
     return _guard(_wl_config_impl, node_id, config)
 
 
-def _wl_bind_impl(session, auth, node_id, slot, device_id=None):
-    return wl_svc.bind_port(session, node_id, slot, device_id, auth.email)
+def _wl_bind_impl(session, auth, node_id, slot, device_id=None, confirm=False):
+    if not auth.is_admin:
+        raise DomainError("FORBIDDEN", "串口人工关联需要管理员")
+    return wl_svc.bind_port(session, node_id, slot, device_id, auth.email, confirm=confirm)
 
 
 @mcp.tool()
 def wl_bind_port(node_id: str, slot: int,
-                 device_id: str | None = None) -> dict:
-    """绑定某路串口到设备（按 MAC 自动匹配或指定 device_id）。"""
-    return _guard(_wl_bind_impl, node_id, slot, device_id)
+                 device_id: str | None = None, confirm: bool = False) -> dict:
+    """管理员绑定串口。改绑或身份冲突须核实接线并获人工确认后传 confirm=True。"""
+    return _guard(_wl_bind_impl, node_id, slot, device_id, confirm)
 
 
 @mcp.tool()
