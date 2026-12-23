@@ -9,6 +9,7 @@ from app.domain import audit
 LIFETIME = timedelta(hours=72)
 MAX_EXTENSION = 7 * 24 * 60
 BUSY = (*LeaseState.ACTIVE, "RELEASING")
+IDLE = (LeaseState.RELEASED, LeaseState.EXPIRED, LeaseState.FORCED)
 
 
 def remember(session, lease):
@@ -39,9 +40,9 @@ def idle(session, auth, node_id):
     for profile in session.query(DebugDevice).join(
         DebugLease, DebugLease.lease_id == DebugDevice.lease_id
     ).filter(DebugDevice.principal_id == auth.principal.id, DebugDevice.expires_at > utcnow(),
-             DebugLease.state.in_((LeaseState.RELEASED, LeaseState.EXPIRED))):
+             DebugLease.state.in_(IDLE)):
         if not node_id or any(r["node_id"] == node_id for r in profile.resources):
-            yield dict(describe(profile), owned=True, state="IDLE")
+            yield dict(describe(profile), owned=True, owns_device=True, state="IDLE")
 
 
 def locked(session, auth, did):
@@ -70,6 +71,8 @@ def manage(session, auth, device_id, action, minutes=None, **fields):
         require(profile.expires_at.year < 9999, "存续期已达上限", "BAD_PARAM")
         profile.expires_at += timedelta(minutes=minutes)
     elif action == "edit":
+        require(lease.state not in BUSY or lease.principal_id == auth.principal.id,
+                "请先取消邀请或等待借用结束")
         require(fields and set(fields) <= {"name", "purpose", "instructions", "product", "labels"},
                 "仅可编辑名称、用途、产品、说明和通道备注", "BAD_PARAM")
         labels = fields.get("labels", {})

@@ -3934,6 +3934,7 @@ function leaseOriginLabel(origin) {
   if (o === 'web' || o === 'web_admin') return 'Web'
   if (o === 'agent') return 'Agent'
   if (o === 'node') return '端侧'
+  if (o === 'invite') return '邀请'
   return o ? o : '—'
 }
 
@@ -7364,6 +7365,30 @@ function isSelfCredentialRow(row) {
   // auth/me 未暴露 credential_id 时：同邮箱且同 role 保守视为当前会话凭据
   return row.email === me.value.email && row.role === me.value.role
 }
+async function editAccountName(row) {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      row.email + ' 的所有凭据将共用此姓名。邮箱、Token 和现有租约保持不变。',
+      '编辑姓名', {
+        inputValue: row.name === row.email ? '' : (row.name || ''),
+        inputPlaceholder: '请输入姓名',
+        inputValidator: v => (!!v?.trim() && [...v.trim()].length <= 128) || '请输入 1 至 128 个字符',
+        confirmButtonText: '保存', cancelButtonText: '取消',
+      })
+    const saved = await api('/api/credentials/' + row.id + '/name', {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: value.trim() }),
+    })
+    for (const item of [...credentials.value, ...contacts.value, ...leases.value]) {
+      if (item.email === saved.email) item.name = saved.name
+    }
+    if (me.value?.email === saved.email) me.value.name = saved.name
+    ElMessage.success('已更新账号姓名')
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '修改姓名失败')
+  }
+}
+
 async function setCredentialRole(row, role) {
   const promote = role === 'admin'
   try {
@@ -9234,7 +9259,13 @@ const legendRole = [
           <el-tab-pane label="有效凭据" name="active">
             <el-table :data="credentials.filter((c) => !c.revoked)" border>
               <el-table-column prop="email" label="邮箱" width="200" />
-              <el-table-column prop="name" label="姓名" width="120" />
+              <el-table-column label="姓名" width="155">
+                <template #default="{ row }">
+                  <span>{{ row.name || '未填写' }}</span>
+                  <el-button v-if="me.role === 'admin' || row.email === me.email" link type="primary"
+                    size="small" @click="editAccountName(row)">编辑姓名</el-button>
+                </template>
+              </el-table-column>
               <el-table-column label="权限" width="100">
                 <template #default="{ row }">
                   <el-tag size="small" :type="row.role === 'admin' ? 'danger' : 'info'" effect="plain">{{ row.role }}</el-tag>

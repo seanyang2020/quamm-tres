@@ -19,6 +19,7 @@ const state = { IDLE: '未占用', RESERVED: '等待接入', GRANTED: '使用中
 const channels = c => [...c.serial_channels, ...c.power_channels]
 const left = c => Math.max(0, Math.ceil((c.until - now.value) / 60000))
 const locked = r => !ids.value.includes(r.resource_id) && (picked.value.length >= 19 || (r.kind === 'powercom' && powers.value >= 3))
+const retry = ref(null)
 const failed = r => conflict.value?.node_id === r.node_id && conflict.value.key === r.key
 let heartbeatSeconds = 0
 let timer, refreshing = false, version = 0, lastBeat = 0, lastRefresh = 0
@@ -68,6 +69,10 @@ async function refresh() {
     if (!nodes.value.length && options.value.length === 1) nodes.value = [options.value[0].id]
     cards.value = (data.cards || []).map(c => ({ ...c, until: Date.now() + c.remaining_seconds * 1000 }))
     if (instruction.value && !cards.value.some(matchesInstruction)) instruction.value = null
+    if (retry.value && !cards.value.some(c => c.device_id === retry.value.id && c.state === 'IDLE')) {
+      retry.value = null
+      error.value = ''
+    }
     lastRefresh = Date.now()
   } catch (e) {
     if (current === version) { lastRefresh = Date.now(); error.value = e.message }
@@ -92,8 +97,12 @@ const visible = computed(() => cards.value.filter(c => {
   const values = [c.name, c.masked ? '' : c.device_id, c.product, c.purpose, ...channels(c).flatMap(r => [r.key, r.node_name, r.note])]
   return values.join(' ').toLowerCase().includes(keyword.value.trim().toLowerCase())
 }))
+function availableChannels(c) {
+  return channels(c).map(r => resources.value.find(v =>
+    v.resource_id === r.resource_id || (r.reuse_key && v.reuse_key === r.reuse_key)))
+}
 function canReuse(c) {
-  return channels(c).every(r => resources.value.some(v => v.resource_id === r.resource_id))
+  return availableChannels(c).every(Boolean)
 }
 function dateText(value) {
   return new Date(value).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit',
@@ -128,23 +137,33 @@ async function forget(c) {
 async function operate(op, data, msg) {
   if (busy.value) return
   busy.value = true
+  retry.value = null
   version++
   refreshing = false
   error.value = ''
   conflict.value = null
   try {
     const result = await post(op, data)
+    if (op === 'invite') {
+      if (!open.value) return
+      filter.value = 'all'
+      instruction.value = { deviceId: data.device_id, until: Date.parse(result.expires_at), text: claimInstruction(result) }
+      await copyText()
+    }
     if (op === 'apply') {
       filter.value = 'all'; keyword.value = ''
       focus.value = result.lease.lease_id
       back()
     }
-    ElMessage.success(result.state === 'RELEASING' ? '正在等待节点确认释放' : msg)
+    if (op !== 'invite') ElMessage.success(result.state === 'RELEASING' ? '正在等待节点确认释放' : msg)
     await refresh()
   } catch (e) {
     error.value = e.message
     conflict.value = e.detail
-    if (op === 'apply') {
+    if (op === 'invite' || op === 'apply') {
+      if (e.code === 'PORT_BUSY' && data.device_id) {
+        retry.value = { id: data.device_id, op, target: idleTcpTarget(resources.value, e.detail) }
+      }
       await refresh()
       const match = cards.value.find(c => data.request_id && c.request_id === data.request_id)
       if (match && match.state === 'GRANTED') {
@@ -154,6 +173,32 @@ async function operate(op, data, msg) {
       }
     }
   } finally { busy.value = false }
+}
+async function acquire(c, op, force = false) {
+  const data = { device_id: c.device_id }
+  if (force) {
+    const attempt = retry.value
+    if (!attempt?.target || attempt.id !== c.device_id || attempt.op !== op) return
+    try {
+      await ElMessageBox.confirm(
+        `断开 ${attempt.target.node_name || attempt.target.node_id} 的 ${attempt.target.key} 上所有空闲 TCP 连接并重试？已有终端将失去连接。${op === 'invite' ? '将使用你的配额短暂申请，再转为等待认领。' : ''}`,
+        '确认断开空闲连接', { type: 'warning', confirmButtonText: '断开并重试' })
+    } catch { return }
+    if (retry.value !== attempt) return
+    if (!idleTcpTarget(availableChannels(c).filter(Boolean), conflict.value)) return
+    Object.assign(data, { force_tcp_resource_id: attempt.target.resource_id, confirm: true })
+  }
+  await operate(op, data, '已申请')
+}
+async function copyText() {
+  manual.value = false
+  try {
+    await navigator.clipboard.writeText(instruction.value.text)
+    ElMessage.success('已复制给 Agent，请在到期前接入')
+  } catch {
+    manual.value = true
+    ElMessage.warning('浏览器未允许复制，请手动复制下方接入指令')
+  }
 }
 const idleTarget = computed(() => idleTcpTarget(picked.value, conflict.value))
 async function confirmDisconnect() {
@@ -185,6 +230,7 @@ async function copy(c) {
   if (busy.value) return
   busy.value = true
   manual.value = false
+  error.value = ''
   try {
     if (c.can_copy_invitation) {
       instruction.value = null
@@ -198,22 +244,16 @@ async function copy(c) {
         text: '请用同账号的 quamm-tres 在 ' + data.expires_at + 'Z 前执行 res_debug_accept(lease_id="' +
           c.lease_id + '", code="' + data.code + '")，按返回间隔 res_heartbeat，需要时 res_renew，结束后 res_release。保留设备配置可另调 res_debug_device_renew(device_id="' + c.device_id + '", extra_minutes=4320)。' }
     }
-    try {
-      await navigator.clipboard.writeText(instruction.value.text)
-      ElMessage.success('已复制给 Agent，请在到期前接入')
-    } catch {
-      manual.value = true
-      ElMessage.warning('浏览器未允许复制，请手动复制下方接入指令')
-    }
+    await copyText()
   } catch (e) { error.value = e.message }
   finally { busy.value = false }
 }
 async function manage(op, c) {
   const data = { lease_id: c.lease_id }
   try {
-    if (op === 'release') await ElMessageBox.confirm('将释放整组串口和电源。保留期内可按原设备 ID 重新申请，确定继续？', c.name)
+    if (op === 'release') await ElMessageBox.confirm(c.shared ? '将释放本次借用的串口和电源，设备配置归原所有者。确定继续？' : '将释放整组串口和电源。保留期内可按原设备 ID 重新申请，确定继续？', c.name)
     if (op === 'revoke') {
-      const { value } = await ElMessageBox.prompt('将中断所有通道并删除配置，请填写回收原因', c.name, {
+      const { value } = await ElMessageBox.prompt(c.shared ? '将中断本次借用，保留原设备配置。请填写回收原因' : '将中断所有通道并删除配置，请填写回收原因', c.name, {
         inputValidator: v => !!v?.trim() && v.length <= 80 || '请输入 1 至 80 个字符',
       })
       Object.assign(data, { device_id: c.device_id, reason: value, confirm: true })
@@ -325,6 +365,8 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           <div v-if="c.device_expires_at" class="time">{{ Date.parse(c.device_expires_at) > now ? '设备保留至 ' + dateText(c.device_expires_at) : '配置已到期，当前租约仍有效' }}</div>
           <div v-if="c.state === 'GRANTED'" class="time">租约到期于 {{ dateText(c.until) }}</div>
           <div v-if="c.state === 'RESERVED'" class="time">剩余认领时间 {{ left(c) }} 分钟</div>
+          <p v-if="c.shared && c.state === 'GRANTED'">{{ c.owns_device ? '已借出，释放后可再次使用' : '借用中，设备配置归原所有者' }}</p>
+          <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
           <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
           <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
           <details v-if="!c.masked"><summary>资源详情</summary>
@@ -335,23 +377,27 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           </details>
           <div v-if="!c.masked" class="row tags">
             <el-button v-if="c.can_copy_invitation" type="primary" :disabled="busy || !left(c)" @click="copy(c)">复制给 Agent</el-button>
+            <el-button v-if="c.can_cancel_invitation" :disabled="busy" @click="operate('cancel_invitation',{device_id:c.device_id,lease_id:c.lease_id},'已取消邀请')">取消邀请</el-button>
             <template v-if="c.owned && c.state === 'IDLE'">
-              <el-button type="primary" :disabled="busy || !canReuse(c)" @click="operate('apply',{device_id:c.device_id},'已重新申请')">重新申请</el-button>
+              <el-button type="primary" :disabled="busy || !canReuse(c)" @click="acquire(c,'invite')">复制给 Agent</el-button>
+              <el-button :disabled="busy || !canReuse(c)" @click="acquire(c,'apply')">自己申请</el-button>
+              <el-button v-if="retry?.id === c.device_id && retry.target" type="danger" plain
+                :disabled="busy || !canReuse(c)" @click="acquire(c,retry.op,true)">断开 {{ retry.target.key }} 空闲 TCP 并重试</el-button>
               <small v-if="!canReuse(c)">资源占用、离线或接线已变化</small>
             </template>
             <template v-if="c.owned && c.state === 'GRANTED'">
-              <el-button v-if="c.origin === 'web'" type="primary" :disabled="busy" @click="copy(c)">复制给 Agent</el-button>
+              <el-button v-if="c.origin === 'web'" type="primary" :disabled="busy" @click="copy(c)">交给同账号 Agent</el-button>
               <el-button :disabled="busy" @click="manage('renew',c)">续租 30 分钟</el-button>
               <el-button :disabled="busy" @click="manage('release',c)">释放租约</el-button>
             </template>
-            <template v-if="c.owned && Date.parse(c.device_expires_at) > now && c.state !== 'RELEASING'">
+            <template v-if="c.owns_device && Date.parse(c.device_expires_at) > now && c.state !== 'RELEASING'">
               <el-dropdown :disabled="busy" @command="days => extendDevice(c, days)">
                 <el-button>设备续期 ▾</el-button>
                 <template #dropdown><el-dropdown-menu>
                   <el-dropdown-item v-for="days in [1, 3, 7]" :key="days" :command="days">延长 {{ days }} 天</el-dropdown-item>
                 </el-dropdown-menu></template>
               </el-dropdown>
-              <el-button link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
+              <el-button v-if="!c.shared" link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
               <el-button v-if="c.state === 'IDLE'" link type="danger" @click="forget(c)">删除</el-button>
             </template>
             <el-dropdown v-if="!['RELEASING','IDLE'].includes(c.state) && admin" @command="op => manage(op,c)">

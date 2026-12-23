@@ -153,3 +153,63 @@ def test_self_demote_forbidden_other_ok(client, db):
     assert r2.status_code == 200, r2.text
     assert r2.json()["role"] == "user"
     assert r2.json().get("updated") is True
+
+
+def test_edit_account_name_preserves_token_and_active_lease(client, db):
+    from app.models import Contact
+    from app.security import resolve_token, set_auth
+    from app.mcp.server import res_apply, res_release, res_renew
+    from test_lease_cross_renew import _add_device
+
+    email = "user01@corp.com"
+    token = db.token(email)
+    admin_cookie, _ = _cookie_for(db, admin=True)
+    client.cookies.update(admin_cookie)
+    with db.session() as s:
+        auth = resolve_token(s, token)
+        cid = auth.credential.id
+        pid = auth.principal.id
+        auth.principal.name = email
+        contact = s.get(Contact, email)
+        if not contact:
+            contact = Contact(email=email, created_at=utcnow())
+            s.add(contact)
+        contact.name = email
+        contact.note = "preserve"
+        s.add(Credential(principal_id=pid, token_hash="extra-hash", token_prefix="extra",
+                         created_at=utcnow(), expires_at=utcnow() + timedelta(days=1)))
+        _add_device(s, "dev_test_name")
+    def invoke(fn, **kw):
+        with db.session() as s:
+            identity = resolve_token(s, token)
+            assert (identity.credential.id, identity.principal.id) == (cid, pid)
+            with set_auth(identity):
+                return fn(**kw)
+    first = invoke(res_apply, device_id="dev_test_name", agent_info="test/1")
+    lid = first["lease"]["lease_id"]
+    r = client.patch(f"/api/credentials/{cid}/name", json={"name": "  李明  "})
+    assert r.json() == {"name": "李明", "email": email}
+    rows = [c for c in client.get("/api/credentials").json() if c["email"] == email]
+    assert len(rows) >= 2 and all(c["name"] == "李明" for c in rows)
+    assert next(r for r in client.get("/api/leases").json() if r["lease_id"] == lid)["name"] == "李明"
+    with db.session() as s:
+        assert s.get(Principal, pid).name == "李明"
+        assert s.get(Contact, email).note == "preserve"
+    assert not invoke(res_renew, lease_id=lid, extra_minutes=5).get("error")
+    assert not invoke(res_release, lease_id=lid).get("error")
+    second = invoke(res_apply, device_id="dev_test_name", agent_info="test/1")
+    assert second["state"] == "GRANTED"
+    assert not invoke(res_release, lease_id=second["lease"]["lease_id"]).get("error")
+
+
+def test_edit_name_user_scope_and_validation(client, db):
+    user_cookie, uid = _cookie_for(db, admin=False)
+    _, admin_id = _cookie_for(db, admin=True)
+    client.cookies.update(user_cookie)
+    path = f"/api/credentials/{uid}/name"
+    assert client.patch(f"/api/credentials/{admin_id}/name", json={"name": "Other"}).status_code == 403
+    for invalid in ({"name": "  "}, {"name": "a" * 129}, {"name": "A", "role": "admin"},
+                    {"email": "edit@example.com"}, {"name": None}):
+        assert client.patch(path, json=invalid).status_code == 400
+    assert client.patch(path, json={"name": "李明"}).is_success
+    assert client.get("/api/auth/me").json()["name"] == "李明"

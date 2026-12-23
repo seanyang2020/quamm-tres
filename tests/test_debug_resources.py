@@ -729,3 +729,207 @@ def test_virtual_scheduling_visibility_and_release(session, setup_debug, client,
     debug.release(session, auth, row["lease_id"])
     assert not visible(owner)
     assert debug.catalog(session, auth)["devices"][0]["device_id"] == did
+
+
+@pytest.fixture
+def guest(session):
+    owner = Principal(email="guest@lab.test", created_at=utcnow(), quota=1)
+    session.add(owner)
+    session.flush()
+    cred = Credential(principal_id=owner.id, token_hash="guest", token_prefix="guest",
+                      created_at=utcnow(), expires_at=utcnow() + timedelta(days=1))
+    session.add(cred)
+    session.commit()
+    return AuthContext(principal=owner, credential=cred, email=owner.email, is_admin=False)
+
+
+def _idle_device(session, owner):
+    rid = debug.catalog(session, owner)["resources"][0]["resource_id"]
+    first = debug.apply(session, owner, [rid])["lease"]
+    debug.release(session, owner, first["lease_id"])
+    return first["device_id"], rid
+
+
+def test_share_cross_account(session, setup_debug, guest, client, db):
+    from app.domain import debug_device, leasing
+    from app.models import DebugDevice
+    from dataclasses import replace
+
+    _, owner = setup_debug
+    did, rid = _idle_device(session, owner)
+    until = session.get(DebugDevice, did).expires_at
+    client.cookies.update(_cookie(db, True))
+    response = client.post("/api/debug/invite", json=dict(device_id=did))
+    assert response.is_success and response.headers["cache-control"] == "no-store"
+    data = response.json()
+    assert data["shared"] and data["device_id"] == did
+    card, = client.get("/api/debug/resources").json()["cards"]
+    assert card["can_cancel_invitation"] and card["can_copy_invitation"]
+    assert card["state"] == "RESERVED" and 1790 <= card["remaining_seconds"] <= 1800
+    assert not debug.catalog(session, guest, management=True)["cards"]
+    assert not leasing.count_active_leases(session, owner.principal.id)
+    with pytest.raises(DomainError):
+        debug.copy_invitation(session, replace(guest, is_admin=True), did)
+    with pytest.raises(DomainError):
+        debug.apply(session, guest, [rid])
+    with pytest.raises(DomainError):
+        debug.claim(session, guest, did, "wrong", "tester")
+    guest.principal.quota = 0
+    session.commit()
+    with pytest.raises(DomainError, match="配额"):
+        debug.claim(session, guest, did, data["claim_code"], "tester")
+    guest.principal.quota = 1
+    session.commit()
+    grant = debug.claim(session, guest, did, data["claim_code"], "tester")
+    lid = grant["lease"]["lease_id"]
+    assert not grant["lease"]["owns_device"] and grant["device_retention"]["renew_tool"] is None
+    assert leasing.count_active_leases(session, guest.principal.id) == 1
+    assert not leasing.count_active_leases(session, owner.principal.id)
+    with pytest.raises(DomainError):
+        debug.claim(session, guest, did, data["claim_code"], "tester")
+    with pytest.raises(DomainError):
+        debug_device.manage(session, guest, did, "extend", 60)
+    with pytest.raises(DomainError):
+        debug.rename(session, guest, lid, {"name": "stolen"})
+    session.rollback()
+    with pytest.raises(DomainError):
+        debug.cancel_invitation(session, owner, did, lid)
+    with pytest.raises(DomainError):
+        debug.release(session, owner, lid, web=True)
+    card, = debug.catalog(session, replace(owner, is_admin=False), management=True)["cards"]
+    assert card["shared"] and not card["owned"] and card["owns_device"] and "lease_id" not in card
+    debug.extend(session, guest, lid, 5)
+    debug.release(session, guest, lid)
+    assert not debug.catalog(session, guest)["devices"]
+    saved, = debug.catalog(session, owner)["devices"]
+    assert saved["device_id"] == did and session.get(DebugDevice, did).expires_at == until
+    assert debug.apply(session, owner, device_id=did)["lease"]["device_id"] == did
+
+
+def test_cancel_expire_and_rotate_shared_invite(session, setup_debug, guest):
+    _, owner = setup_debug
+    did, rid = _idle_device(session, owner)
+    def invite():
+        return debug.apply(session, owner, device_id=did, web=True, share=True)
+    a = invite()
+    assert debug.copy_invitation(session, owner, did)["claim_code"] == a["claim_code"]
+    old = debug.active(session).one().lease_id
+    debug.cancel_invitation(session, owner, did, old)
+    b = invite()
+    assert a["claim_code"] != b["claim_code"]
+    with pytest.raises(DomainError):
+        debug.cancel_invitation(session, owner, did, old)
+    with pytest.raises(DomainError):
+        debug.claim(session, guest, did, a["claim_code"], "test")
+    debug.active(session).one().expires_at = utcnow() - timedelta(seconds=1)
+    session.commit()
+    debug.sweep(session)
+    assert debug.catalog(session, owner)["devices"][0]["device_id"] == did
+    with pytest.raises(DomainError):
+        debug.claim(session, guest, did, b["claim_code"], "test")
+
+
+def test_idle_share_confirm_specific_tcp(session, setup_debug, monkeypatch):
+    _, owner = setup_debug
+    did, rid = _idle_device(session, owner)
+    calls = []
+
+    def rpc(node, payload, **kw):
+        if payload["op"] == "debug_guard":
+            calls.append(payload)
+            if len(calls) == 1:
+                raise DomainError("PORT_BUSY", "busy", dict(node_id=node.node_id,
+                    key=payload["items"][0]["key"], busy_reason="tcp_idle", force_allowed=True))
+        return dict(protected=True)
+
+    monkeypatch.setattr(lease_serial, "_post", rpc)
+    opts = dict(web=True, device_id=did, share=True)
+    with pytest.raises(DomainError) as err:
+        debug.apply(session, owner, **opts)
+    assert err.value.detail["resource_id"] == rid
+    for params in (dict(force_tcp_resource_id=rid), dict(force_tcp_resource_id="wrong", confirm=True)):
+        with pytest.raises(DomainError):
+            debug.apply(session, owner, **opts, **params)
+    assert len(calls) == 1
+    share = debug.apply(session, owner, **opts, force_tcp_resource_id=rid, confirm=True)
+    assert share["shared"] and calls[-1]["active"] is False
+    assert "force_tcp_com" not in calls[-1]
+    assert calls[-2]["active"] is True
+    assert calls[-2]["force_tcp_com"] == calls[-2]["items"][0]["key"]
+    assert debug.active(session).one().principal_id == 0
+
+
+@pytest.mark.parametrize("reason", ["holder", "closing", "tcp_active", "modem", "terminal"])
+def test_reuse_retry_does_not_force(session, setup_debug, monkeypatch, reason):
+    _, owner = setup_debug
+    did, _ = _idle_device(session, owner)
+    calls = []
+    def rpc(node, payload, **kw):
+        if payload["op"] == "debug_guard":
+            calls.append(payload)
+            if len(calls) == 1:
+                raise DomainError("PORT_BUSY", "busy", dict(node_id=node.node_id,
+                    key=payload["items"][0]["key"], busy_reason=reason, force_allowed=False))
+        return dict(protected=True)
+    monkeypatch.setattr(lease_serial, "_post", rpc)
+    if reason in ("holder", "closing"):
+        assert debug.apply(session, owner, device_id=did)["lease"]["device_id"] == did
+        assert len(calls) == 2
+    else:
+        with pytest.raises(DomainError):
+            debug.apply(session, owner, device_id=did)
+        assert len(calls) == 1
+    assert all("force_tcp_com" not in body for body in calls)
+
+
+def test_shared_forced_return_preserves_owner(session, setup_debug, guest):
+    _, owner = setup_debug
+    did, _ = _idle_device(session, owner)
+    share = debug.apply(session, owner, web=True, device_id=did, share=True)
+    debug.claim(session, guest, did, share["claim_code"], "guest")
+    debug.force_release(session, owner, did, "interrupt loan", True)
+    saved, = debug.catalog(session, owner)["devices"]
+    assert saved["device_id"] == did
+    assert debug.apply(session, owner, device_id=did)["lease"]["owns_device"]
+
+
+def test_disconnect_then_reserve_failure_rolls_back(session, setup_debug, monkeypatch):
+    _, owner = setup_debug
+    did, rid = _idle_device(session, owner)
+    calls = []
+
+    def rpc(node, payload, **kw):
+        calls.append(payload)
+        if payload.get("active") is False:
+            raise DomainError("DEBUG_BUSY", "reservation failed")
+        return dict(protected=True)
+
+    monkeypatch.setattr(lease_serial, "_post", rpc)
+    with pytest.raises(DomainError, match="reservation failed"):
+        debug.apply(session, owner, device_id=did, share=True, web=True,
+                    force_tcp_resource_id=rid, confirm=True)
+    assert [r["op"] for r in calls] == ["debug_guard", "debug_guard", "release"]
+    assert not debug.active(session).count()
+    with pytest.raises(DomainError):
+        debug.copy_invitation(session, owner, did)
+    assert debug.catalog(session, owner)["devices"][0]["device_id"] == did
+
+
+def test_device_survives_only_same_adapter_republication(session, setup_debug, monkeypatch):
+    from app.domain import debug_device
+    _, owner = setup_debug
+    did, rid = _idle_device(session, owner)
+    debug_device.manage(session, owner, did, "edit", labels={rid: "console"})
+    binding = session.query(WireLogPortBinding).one()
+    binding.id += 1000
+    session.commit()
+    with pytest.raises(DomainError):
+        debug.apply(session, owner, [rid])
+    with monkeypatch.context() as patch:
+        patch.setattr(lease_serial, "_control", lambda *a: ("other-adapter", {}))
+        with pytest.raises(DomainError):
+            debug.apply(session, owner, device_id=did, web=True, share=True)
+    grant = debug.apply(session, owner, device_id=did)
+    row, = grant["serial_channels"]
+    assert row["note"] == "console" and row["resource_id"] != rid
+    assert grant["lease"]["device_id"] == did

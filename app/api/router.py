@@ -1291,6 +1291,13 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
                 raise HTTPException(400, "无效的虚拟设备字段")
             return debug_device.manage(session, auth, payload.get("device_id"),
                                        operation[7:], payload.get("minutes"), **changes)
+        if operation == "cancel_invitation":
+            return debug.cancel_invitation(session, auth, payload.get("device_id"), lid)
+        if operation == "invite":
+            response.headers["Cache-Control"] = "no-store"
+            return debug.apply(session, auth, device_id=payload.get("device_id"), web=True,
+                               share=True, force_tcp_resource_id=payload.get("force_tcp_resource_id"),
+                               confirm=payload.get("confirm", False))
         if operation == "copy_invitation":
             response.headers["Cache-Control"] = "no-store"
             return debug.copy_invitation(session, auth, payload.get("device_id"))
@@ -1448,6 +1455,35 @@ def list_credentials(
         }
         for c in rows
     ]
+
+
+@router.patch("/credentials/{credential_id}/name", dependencies=[Depends(web_auth.forbid_temporary)])
+def edit_account_name(
+    credential_id: int,
+    body: dict = Body(...),
+    identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+    session: Session = Depends(get_session),
+):
+    """One display name per principal. Never update the login or token itself."""
+    cred = session.get(Credential, credential_id)
+    if not cred or (identity.role != "admin" and cred.principal_id != identity.principal_id):
+        raise HTTPException(403, "无权编辑此账号")
+    value = body.get("name")
+    if set(body) != {"name"} or not isinstance(value, str):
+        raise HTTPException(400, "仅支持修改姓名")
+    name = value.strip()
+    if not 1 <= len(name) <= 128 or not name.isprintable():
+        raise HTTPException(400, "姓名须为 1 至 128 个可显示字符")
+    principal = cred.principal
+    contact = session.get(Contact, principal.email)
+    previous = (contact.name if contact else None) or principal.name
+    principal.name = name
+    if contact:
+        contact.name = name
+    audit_log.record(session, identity.email, "account_name_edit",
+                     detail={"principal_id": principal.id, "previous": previous, "name": name})
+    session.commit()
+    return {"email": principal.email, "name": name}
 
 
 @router.post("/credentials/{credential_id}/role", dependencies=[Depends(web_auth.forbid_temporary)])
@@ -2407,6 +2443,9 @@ def update_contact(
         raise HTTPException(status_code=404, detail="联系人不存在")
     if "name" in payload:
         c.name = str(payload["name"]).strip() or None
+        principal = session.query(Principal).filter_by(email=email).first()
+        if principal:
+            principal.name = c.name
     if "note" in payload:
         c.note = str(payload["note"]).strip() or None
     session.commit()
@@ -2581,7 +2620,7 @@ def _create_credentials(
             session.add(principal)
             session.flush()
         if contact is None:
-            session.add(Contact(email=email, name=name, note=note, created_at=now))
+            session.add(Contact(email=email, name=principal.name or name, note=note, created_at=now))
         token = new_token()
         session.add(
             Credential(
@@ -2828,7 +2867,7 @@ def send_credentials(
             session.add(principal)
             session.flush()
         if contact is None:
-            session.add(Contact(email=email, name=name, note=note, created_at=now))
+            session.add(Contact(email=email, name=principal.name or name, note=note, created_at=now))
         token = new_token()
         session.add(
             Credential(

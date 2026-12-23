@@ -1,6 +1,7 @@
 """Standalone debug devices. Physical ownership stays in COMRes and PowerRes."""
 
 import logging
+import time
 import re
 from urllib.parse import urlsplit
 import hashlib
@@ -99,6 +100,10 @@ def _resource(node, row):
         fingerprint,
     ]
     item["resource_id"] = digest(json.dumps(identity))[:32]
+    if item["kind"] == SERIAL and fingerprint:
+        # A publication can get a new database row on endpoint restart. Only
+        # persisted profiles may match across that change, never raw requests.
+        item["reuse_key"] = digest(json.dumps(identity[:2] + identity[3:]))[:32]
     return item
 
 
@@ -309,7 +314,7 @@ def _defer(session, lease, final_state):
     session.flush()
 
 
-def _start(session, lease, selected, actor, profile=None, *, force_target=None):
+def _start(session, lease, selected, actor, profile=None, *, force_target=None, reserve_after=False):
     session.add(lease)
     guarding = False
     try:
@@ -327,13 +332,29 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None):
                          lease_id=lease.lease_id,
                          detail={"resource_id": force_target["resource_id"],
                                  "node_id": force_target["node_id"], "com": force_target["key"]})
-        _send_guard(session, lease, force_target=force_target)
-        if lease.state == LeaseState.GRANTED:
-            if profile is None:
-                debug_device.remember(session, lease)
-            else:
-                profile.lease_id = lease.lease_id
-                profile.resources = lease.resources
+        try:
+            _send_guard(session, lease, force_target=force_target)
+        except DomainError as exc:
+            # A desktop session may still be closing just after release.
+            # Never replay a disconnect or retry active sessions.
+            if (force_target or exc.code != "PORT_BUSY"
+                    or exc.detail.get("busy_reason") not in ("closing", "holder")):
+                raise
+            time.sleep(0.4)
+            _send_guard(session, lease)
+        if reserve_after:
+            # 1.2.62 accepts disconnect only on an authenticated initial grant.
+            # Downgrade in this transaction, without returning any control handle.
+            lease.state = LeaseState.RESERVED
+            lease.principal_id = lease.credential_id = 0
+            lease.origin = "invite"
+            _send_guard(session, lease)
+            _event(session, lease, actor, "reserve")
+        if profile is not None:
+            profile.lease_id = lease.lease_id
+            profile.resources = lease.resources
+        elif lease.state == LeaseState.GRANTED:
+            debug_device.remember(session, lease)
         session.commit()
     except Exception:
         if not guarding:
@@ -345,6 +366,8 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None):
             session.rollback()
         else:
             _defer(session, lease, LeaseState.RELEASED)
+            if profile is not None:
+                profile.lease_id = lease.lease_id
             session.commit()
         raise
 
@@ -552,6 +575,7 @@ def node_catalog(session, token, payload=None):
         _close(session, lease, node.node_id, LeaseState.FORCED)
         result = dict(device_id=did, state=lease.state)
     else:
+        require(lease.origin != "invite", "请由配置所有者在 Web 管理邀请", "FORBIDDEN")
         require(lease.state == LeaseState.RESERVED, "设备已认领，不能修改待认领信息")
         session.refresh(invite)
         if operation == "cancel":
@@ -604,11 +628,11 @@ def _web_claim_code(lease):
     return "web_" + hmac.new(get_session_secret().encode(), message.encode(), "sha256").hexdigest()
 
 
-def _can_copy_invitation(auth, invite, lease):
+def _can_copy_invitation(auth, invite, lease, owner=False):
     return bool(
         invite and lease.state == LeaseState.RESERVED and lease.handoff_hash
         and lease.expires_at > utcnow()
-        and (auth.is_admin or invite.recipient == auth.principal.email.lower())
+        and (owner if lease.origin == "invite" else (auth.is_admin or invite.recipient == auth.principal.email.lower()))
     )
 
 
@@ -617,12 +641,24 @@ def copy_invitation(session, auth, device_id):
     invite = session.get(DebugInvite, device_id) if isinstance(device_id, str) else None
     require(invite, denied, "FORBIDDEN")
     lease = _locked(session, invite.lease_id)
-    require(_can_copy_invitation(auth, invite, lease), denied, "FORBIDDEN")
+    profile = session.get(DebugDevice, device_id)
+    owner = profile and profile.principal_id == auth.principal.id and profile.lease_id == lease.lease_id
+    require(_can_copy_invitation(auth, invite, lease, owner), denied, "FORBIDDEN")
     result = dict(device_id=device_id, claim_code=_web_claim_code(lease),
-                  expires_at=lease.expires_at.isoformat() + "Z", targeted=bool(invite.recipient))
+                  expires_at=lease.expires_at.isoformat() + "Z", targeted=bool(invite.recipient),
+                  shared=lease.origin == "invite")
     _event(session, lease, auth.email, "copy_invitation")
     session.commit()
     return result
+
+
+def cancel_invitation(session, auth, device_id, lease_id):
+    _, lease = debug_device.locked(session, auth, device_id)
+    require(lease.lease_id == lease_id and lease.state == LeaseState.RESERVED
+            and lease.origin == "invite", "邀请已变化或已被认领，请刷新")
+    _close(session, lease, auth.email, LeaseState.RELEASED)
+    session.commit()
+    return dict(ok=True, state=lease.state)
 
 
 def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web=False):
@@ -661,6 +697,11 @@ def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web
     require(
         minutes is None or type(minutes) is int and minutes > 0, "无效时长", "BAD_PARAM"
     )
+    shared = lease.origin == "invite"
+    if shared:
+        profile = session.get(DebugDevice, device_id)
+        require(profile and profile.lease_id == lease.lease_id and profile.expires_at > utcnow(),
+                denied, "FORBIDDEN")
     _quota(session, auth)
     lease.principal_id = auth.principal.id
     lease.credential_id = auth.credential.id
@@ -671,7 +712,8 @@ def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web
     if not web:
         auth.credential.agent_label = agent_info[:128]
     _renew_group(session, lease, utcnow() + timedelta(minutes=ttl))
-    debug_device.remember(session, lease)
+    if not shared:
+        debug_device.remember(session, lease)
     _event(session, lease, auth.email, "claim")
     session.commit()
     return grant(session, lease)
@@ -714,6 +756,7 @@ def view(lease):
         purpose=lease.purpose,
         expires_at=lease.expires_at.isoformat(),
         model_class="debug",
+        owns_device=bool(profile and profile.principal_id == lease.principal_id),
         device_expires_at=profile.expires_at.isoformat() + "Z" if profile else None,
         name=rows[0].get("device_name", lease.device_id),
         instructions=rows[0].get("instructions", ""),
@@ -756,16 +799,19 @@ def catalog(session, auth, node_id=None, *, management=False):
         )
         for lease, invite in pairs:
             mine_lease = lease.principal_id == auth.principal.id
+            profile = session.get(DebugDevice, lease.device_id)
+            owns_device = bool(profile and profile.principal_id == auth.principal.id)
             recipient = (
                 invite
                 and invite.recipient
                 and invite.recipient == auth.principal.email.lower()
             )
-            if not (mine_lease or recipient or auth.is_admin):
+            if not (mine_lease or owns_device or recipient or auth.is_admin):
                 # A locally created, untargeted invitation has no TRES owner yet.
                 # Show occupancy only. Do not expose the real ID, labels or resources.
                 if (
                     invite
+                    and lease.origin != "invite"
                     and not invite.recipient
                     and lease.state == LeaseState.RESERVED
                 ):
@@ -786,13 +832,19 @@ def catalog(session, auth, node_id=None, *, management=False):
             card = view(lease)
             card.update(
                 owned=mine_lease,
-                source="node" if invite else "tres",
-                can_copy_invitation=_can_copy_invitation(auth, invite, lease),
+                owns_device=owns_device,
+                shared=bool(profile and lease.principal_id != profile.principal_id),
+                source="node" if invite and invite.node_id else "tres",
+                can_copy_invitation=_can_copy_invitation(auth, invite, lease, owns_device),
+                can_cancel_invitation=owns_device and lease.origin == "invite" and lease.state == LeaseState.RESERVED,
                 remaining_seconds=max(0, int(lease_serial._ttl(lease))),
                 request_id=lease.resources[0].get("request_id") if mine_lease else None,
             )
+            if profile:
+                card["device_expires_at"] = profile.expires_at.isoformat() + "Z"
             if not mine_lease:
-                card.pop("lease_id", None)
+                if not card["can_cancel_invitation"]:
+                    card.pop("lease_id", None)
                 for row in card["serial_channels"] + card["power_channels"]:
                     row.pop("lease_id", None)
                     row.pop("request_id", None)
@@ -882,6 +934,7 @@ def apply(
     request_id="",
     force_tcp_resource_id=None,
     confirm=False,
+    share=False,
 ):
     from app.domain import leasing
 
@@ -894,13 +947,18 @@ def apply(
         "BAD_PARAM",
     )
     require(device_id is None or isinstance(device_id, str), "无效设备 ID", "BAD_PARAM")
+    if share:
+        require(web and device_id, "请选择已有的虚拟设备", "BAD_PARAM")
     profile = None
     if device_id:
         profile, previous = debug_device.locked(session, auth, device_id)
-        require(previous.state in (LeaseState.RELEASED, LeaseState.EXPIRED), "设备仍在使用或释放中")
-        resource_ids = _ids(profile.resources)
+        require(previous.state in debug_device.IDLE, "设备仍在使用或释放中")
 
-    first = _select(_inventory(session), resource_ids)
+    inventory = _inventory(session)
+    if profile:
+        by_key = {row["reuse_key"]: rid for rid, (row, _) in inventory.items() if row.get("reuse_key")}
+        resource_ids = [by_key.get(row.get("reuse_key"), row["resource_id"]) for row in profile.resources]
+    first = _select(inventory, resource_ids)
     _lock_nodes(session, [r for r, _ in first])
     session.expire_all()
     selected = _select(
@@ -912,15 +970,24 @@ def apply(
                              and row["resource_id"] == force_tcp_resource_id), None)
         require(confirm is True and force_target is not None,
                 "需明确确认并指定本次申请中的一个串口资源", "BAD_PARAM")
-    _quota(session, auth)
+    if share:
+        # A reservation is not a usage lease. Bound outstanding invitations separately.
+        pending = session.query(DebugDevice).join(
+            DebugLease, DebugDevice.lease_id == DebugLease.lease_id
+        ).filter(DebugDevice.principal_id == auth.principal.id,
+                 DebugLease.state == LeaseState.RESERVED).count()
+        require(auth.is_admin or pending < auth.principal.quota, "待认领邀请已达配额", "QUOTA_EXCEEDED")
+    reserve_after = share and force_target is not None
+    if not share or reserve_after:
+        _quota(session, auth)
     if profile:
         require(profile.expires_at > utcnow(), "设备已过期")
         name = profile.resources[0]["device_name"]
         purpose = profile.purpose
         # Re-check current controller hints. A renamed Board ID must stay read-only.
         _annotate(selected, {
-            "labels": {r["resource_id"]: r.get("note", "") for r in profile.resources},
-            "roles": {r["resource_id"]: r["role"] for r in profile.resources},
+            "labels": {rid: r.get("note", "") for rid, r in zip(resource_ids, profile.resources)},
+            "roles": {rid: r["role"] for rid, r in zip(resource_ids, profile.resources)},
             "product": profile.resources[0].get("product", ""),
             "instructions": profile.resources[0].get("instructions", ""),
         })
@@ -940,19 +1007,30 @@ def apply(
     lease = DebugLease(
         lease_id=lid,
         device_id=device_id or "DBG-" + secrets.token_hex(10),
-        principal_id=auth.principal.id,
-        credential_id=auth.credential.id,
-        origin="web" if web else "agent",
+        principal_id=0 if share else auth.principal.id,
+        credential_id=0 if share else auth.credential.id,
+        origin="invite" if share else ("web" if web else "agent"),
+        handoff_hash=digest(secrets.token_urlsafe(32)) if share else None,
         purpose=str(purpose or name)[:256],
-        state=LeaseState.GRANTED,
+        state=LeaseState.RESERVED if share else LeaseState.GRANTED,
         resources=[r for r, _ in selected],
         created_at=now,
         last_heartbeat_at=now,
         expires_at=now + timedelta(minutes=ttl),
     )
-    if profile and profile.node_id:
-        session.add(DebugInvite(device_id=device_id, lease_id=lid, node_id=profile.node_id, name=name))
-    _start(session, lease, selected, auth.email, profile, force_target=force_target)
+    if share:
+        lease.expires_at = min(profile.expires_at, now + timedelta(minutes=30))
+    if profile and (profile.node_id or share):
+        session.add(DebugInvite(device_id=device_id, lease_id=lid, node_id=profile.node_id or "", name=name))
+    if reserve_after:
+        lease.state = LeaseState.GRANTED
+        lease.principal_id = auth.principal.id
+        lease.credential_id = auth.credential.id
+        lease.origin = "web"
+    _start(session, lease, selected, auth.email, profile,
+           force_target=force_target, reserve_after=reserve_after)
+    if share:
+        return copy_invitation(session, auth, device_id)
 
     return grant(session, lease)
 
@@ -964,9 +1042,9 @@ def grant(session, lease):
         lease=data,
         device_retention=dict(
             expires_at=data["device_expires_at"],
-            renew_tool="res_debug_device_renew",
+            renew_tool="res_debug_device_renew" if data["owns_device"] else None,
             max_extra_minutes=debug_device.MAX_EXTENSION,
-            reuse_tool="res_apply",
+            reuse_tool="res_apply" if data["owns_device"] else None,
         ),
         serial_channels=data["serial_channels"],
         power_channels=data["power_channels"],
@@ -1139,8 +1217,9 @@ def rename(session, auth, lid, payload):
     _check(lease, auth, owner=True)
     _valid(lease)
     name = _text(payload, "name", 80, True)
-    lease.resources = [dict(r, device_name=name) for r in lease.resources]
     profile = session.get(DebugDevice, lease.device_id)
+    require(not profile or profile.principal_id == auth.principal.id, "仅设备所有者可改名", "FORBIDDEN")
+    lease.resources = [dict(r, device_name=name) for r in lease.resources]
     if profile:
         profile.resources = lease.resources
     invite = session.get(DebugInvite, lease.device_id)
@@ -1156,7 +1235,7 @@ def _close(session, lease, actor, state):
         _defer(session, lease, state)
         return
     profile = session.get(DebugDevice, lease.device_id)
-    if state == LeaseState.FORCED and profile:
+    if state == LeaseState.FORCED and profile and profile.principal_id == lease.principal_id:
         session.delete(profile)
     elif not profile and lease.state == LeaseState.GRANTED and state != LeaseState.FORCED:
         debug_device.remember(session, lease)

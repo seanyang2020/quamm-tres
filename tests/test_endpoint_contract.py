@@ -436,6 +436,24 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     assert db.call(user, server.res_heartbeat, lease_id=lid)["lease_id"] == lid
     assert db.call(user, server.res_release, lease_id=lid)["ok"]
     assert not guard.owner("tcp-com:COM7")
+    # Re-invite under the original ID. The endpoint protects the group
+    # before the second principal claims it, then releases only that lease.
+    did = invite["device_id"]
+    guest = "user02@corp.com"
+    with db.session() as session:
+        share = debug.apply(session, db.auth(user), device_id=did, web=True, share=True)
+    pending = guard.owner("tcp-com:COM7")
+    assert pending and not guard.rows[pending]["active"]
+    args = dict(device_id=did, claim_code=share["claim_code"], agent_info="guest/1")
+    borrowed = db.call(guest, server.res_debug_claim, **args)
+    assert borrowed["lease"]["lease_id"] == pending and guard.rows[pending]["active"]
+    assert db.call(user, server.res_debug_claim, **args)["error"] == "FORBIDDEN"
+    assert db.call(user, server.res_serial_open, lease_id=pending, slot=row["slot"])["error"] == "FORBIDDEN"
+    assert db.call(guest, server.res_serial_open, lease_id=pending, slot=row["slot"])["ok"]
+    assert db.call(guest, server.res_release, lease_id=pending)["ok"]
+    assert not guard.owner("tcp-com:COM7")
+    assert not db.call(guest, server.res_debug_resources)["devices"]
+    assert db.call(user, server.res_debug_resources)["devices"][0]["device_id"] == did
     # Zero-input MCP creation uses the same identity and guard as desktop publication.
     available, = db.call(user, server.res_serial_targets)["ports"]
     assert available == dict(selected_port, state="available")

@@ -425,7 +425,7 @@ def res_debug_device_edit(device_id: str, name: str | None = None, purpose: str 
 
 @mcp.tool()
 def res_debug_claim(device_id: str, claim_code: str, agent_info: str, expected_minutes: int | None = None) -> dict:
-    """用 DeskSerialHub 提供的一次性认领码接管临时设备。按返回间隔 res_heartbeat，结束 res_release。"""
+    """用 DeskSerialHub 或 Web 所有者提供的一次性认领码申请虚拟设备。跨账号借用仅授予本次租约，使用自己的配额。按返回间隔 res_heartbeat，结束 res_release。"""
     from app.domain import debug
     return _guard(debug.claim, device_id, claim_code, agent_info, expected_minutes)
 

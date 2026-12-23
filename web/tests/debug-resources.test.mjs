@@ -41,3 +41,11 @@ test('idle TCP confirmation is limited to the selected resource on the same node
     assert.equal(idleTcpTarget(rows, { ...conflict, ...change }), undefined)
   }
 })
+
+test('shared invitation uses the recipient account without transferring device ownership', () => {
+  const text = claimInstruction({ device_id: 'DBG-123', claim_code: 'one-time', shared: true,
+    expires_at: '2030-01-01T12:00:00Z' })
+  assert.match(text, /res_debug_claim.*DBG-123.*one-time/)
+  assert.match(text, /自己的 TRES 凭据/)
+  assert.doesNotMatch(text, /res_debug_device_renew|res_debug_accept/)
+})
