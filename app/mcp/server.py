@@ -400,10 +400,10 @@ def res_debug_resources(node_id: str | None = None) -> dict:
 
 
 @mcp.tool()
-def res_debug_apply(resource_ids: list[str], purpose: str = "", expected_minutes: int | None = None, labels: dict[str, str] | None = None, roles: dict[str, str] | None = None) -> dict:
-    """按 res_debug_resources 资源 ID 申请最多两个节点的组合。labels 和 roles 按资源 ID 选填。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
+def res_debug_apply(resource_ids: list[str], purpose: str = "", expected_minutes: int | None = None, labels: dict[str, str] | None = None, roles: dict[str, str] | None = None, force_tcp_resource_id: str | None = None, confirm: bool = False) -> dict:
+    """按 res_debug_resources 资源 ID 申请最多两个节点的组合。仅当 busy_reason=tcp_idle 且用户明确同意断开时，传入该串口的 force_tcp_resource_id 和 confirm=True。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
     from app.domain import debug
-    return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes, labels=labels, roles=roles)
+    return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes, labels=labels, roles=roles, force_tcp_resource_id=force_tcp_resource_id, confirm=confirm)
 
 
 @mcp.tool()
@@ -1610,7 +1610,7 @@ def res_serial_release(device_id: str, slot: int | None = None) -> dict:
 
 @mcp.tool()
 def res_serial_status(lease_id: str, slot: int, node_id: str | None = None) -> dict:
-    """查询物理串口是否打开、占用数、Modem 忙闲和当前参数。"""
+    """查询串口参数、占用数、busy_reason 和 force_allowed。仅 tcp_idle 允许确认后断开。"""
     return _guard(lease_serial.invoke, lease_id, slot, node_id, "status")
 
 
@@ -1634,13 +1634,13 @@ def res_serial_open(lease_id: str, slot: int, node_id: str | None = None) -> dic
 
 @mcp.tool()
 def res_serial_close(lease_id: str, slot: int, force: bool = False, node_id: str | None = None) -> dict:
-    """关闭本租约串口。force 会断开同口其他连接，活跃 Modem 须先取消。"""
+    """关闭本租约串口。仅当状态为 tcp_idle 且用户同意时传 force=True。"""
     return _guard(lease_serial.invoke, lease_id, slot, node_id, "close", force=force)
 
 
 @mcp.tool()
 def res_serial_reopen(lease_id: str, slot: int, force: bool = False, node_id: str | None = None) -> dict:
-    """关闭后按端侧默认参数重开。force 会断开同口其他连接。"""
+    """关闭后按端侧默认参数重开。仅当状态为 tcp_idle 且用户同意时传 force=True。"""
     return _guard(lease_serial.invoke, lease_id, slot, node_id, "reopen", force=force)
 
 

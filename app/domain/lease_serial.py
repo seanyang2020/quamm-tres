@@ -61,7 +61,17 @@ def _guard_error(node, payload, detail, code):
         "probe": "串口正在自检，请稍后重试",
         "writing": "串口仍有数据待写入",
         "tcp": "串口已有 TCP 连接，请先断开连接",
-        "holder": "串口已被使用，请关闭占用它的会话",
+        "holder": "串口有其他会话，请在端侧核对占用者",
+        "manual_probe": "端侧正在手动探测，请等待结束",
+        "terminal": "端侧终端占用，请由使用者关闭",
+        "local_api": "端侧本地 API 占用，请由调用方释放",
+        "tcp_idle": "普通 TCP 连接已空闲至少 5 秒，确认后可断开",
+        "tcp_active": "TCP 连接近期有收发，不能强制断开",
+        "stream": "QMS2 下载通道占用中",
+        "session": "本租约已打开串口，请先正常关闭再申请下载通道",
+        "modem": "Modem 文件传输占用中",
+        "lease": "其他租约占用中",
+        "closing": "串口正在关闭，请稍后重试",
     }
     errors = {
         "PORT_BUSY": "串口正在使用",
@@ -70,10 +80,10 @@ def _guard_error(node, payload, detail, code):
         "POWER_BUSY": "电源通道忙，请稍后重试",
         "POWER_NOT_AVAILABLE": "电源通道不可用，请检查共享和连接",
     }
-    items = payload["items"]
+    items = payload.get("items") or [dict(kind="tcp-com", key=payload["com"])]
     if isinstance(code, str) and code in errors:
         match = next((i for i in items if i["key"] == detail.get("key")), None)
-        if not match and code == "PORT_BUSY":
+        if not match and code == "PORT_BUSY" and not detail.get("key"):
             ports = [i for i in items if i["kind"] == "tcp-com"]
             match = ports[0] if len(ports) == 1 else None
         key = match["key"] if match else ""
@@ -82,9 +92,10 @@ def _guard_error(node, payload, detail, code):
             reasons.get(reason, errors[code]) if code == "PORT_BUSY" else errors[code]
         )
         source = " · ".join(filter(None, [node.display_name or node.node_id, key]))
-        raise DomainError(
-            code, f"{source}：{message}", dict(node_id=node.node_id, key=key)
-        )
+        info = dict(node_id=node.node_id, key=key)
+        if code == "PORT_BUSY" and reason in reasons and match:
+            info.update(busy_reason=reason, force_allowed=reason == "tcp_idle")
+        raise DomainError(code, f"{source}：{message}", info)
 
 
 def _post(node, payload, timeout=12):
@@ -104,7 +115,7 @@ def _post(node, payload, timeout=12):
     if not r.is_success:
         detail = data.get("detail", data)
         code = detail.get("code") if isinstance(detail, dict) else None
-        if payload.get("op") == "debug_guard" and isinstance(detail,dict):
+        if isinstance(detail, dict) and (payload.get("op") == "debug_guard" or (code == "PORT_BUSY" and payload.get("com"))):
             _guard_error(node, payload, detail, code)
         raise DomainError(code or "SERIAL_REJECTED", f"端侧拒绝操作 (HTTP {r.status_code})")
     return data
@@ -177,10 +188,18 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
         raise DomainError("BAD_SIZE", "文件超过 32 MiB")
     payload = dict(args, op=op, lease_id=lease_id, ttl_s=_ttl(lease),
                    com=binding.com_name, port_sn=sn, tcp_port=binding.tcp_port)
+    if op in ("close", "reopen") and args.get("force") is True:
+        # Legacy nodes can close unrelated holders. Never send them force.
+        status = _post(node, dict(payload, op="status", force=False))
+        if status.get("force_allowed") is not True or status.get("busy_reason") != "tcp_idle":
+            raise DomainError("PORT_BUSY", "未确认空闲 TCP 连接，请查询串口状态或升级端侧")
+        payload["ttl_s"] = _ttl(lease)
+        if payload["ttl_s"] <= 0:
+            raise DomainError("LEASE_EXPIRED", "租约已过期")
     if op not in ("status", "get_params", "modem_status", "modem_download"):
         # Register the cleanup target even if the response to a successful operation is lost.
         audit.record(session, actor=auth.email, action="lease_serial", lease_id=lease_id,
-                     device_id=lease.device_id, detail={"node_id": node.node_id, "slot": slot, "op": op})
+                     device_id=lease.device_id, detail={"node_id": node.node_id, "slot": slot, "op": op, "force": args.get("force") is True})
         session.commit()
     return _post(node, payload, timeout=90 if op == "modem_send" else 12)
 

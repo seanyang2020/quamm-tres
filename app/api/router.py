@@ -1255,7 +1255,9 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
         if operation == "apply":
             return debug.apply(session, auth, payload.get("resource_ids"), payload.get("device_id"),
                                payload.get("purpose"), payload.get("minutes"), web=True,
-                               labels=payload.get("labels"), roles=payload.get("roles"), request_id=payload.get("request_id",""))
+                               labels=payload.get("labels"), roles=payload.get("roles"), request_id=payload.get("request_id",""),
+                               force_tcp_resource_id=payload.get("force_tcp_resource_id"),
+                               confirm=payload.get("confirm", False))
         if not isinstance(lid, str) or not lid.startswith("DL-"):
             raise HTTPException(400, "缺少调试租约 ID")
         if operation == "heartbeat":

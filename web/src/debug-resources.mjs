@@ -40,3 +40,9 @@ export function claimInstruction({ device_id, claim_code, expires_at, targeted }
   const account = targeted ? '指定账号的 ' : ''
   return `请用${account}quamm-tres 在 ${expires_at} 前调用 res_debug_claim(device_id="${device_id}", claim_code="${claim_code}", agent_info="<实际 Agent 名称和版本>")，将 agent_info 替换为你的真实信息。按返回间隔 res_heartbeat，需要时 res_renew，结束后 res_release。`
 }
+
+export function idleTcpTarget(rows, conflict) {
+  if (conflict?.force_allowed !== true || conflict.busy_reason !== 'tcp_idle') return
+  return rows.find(r => r.kind === 'tcp-com' && r.resource_id === conflict.resource_id &&
+    r.node_id === conflict.node_id && r.key === conflict.key)
+}

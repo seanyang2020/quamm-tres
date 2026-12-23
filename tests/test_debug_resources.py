@@ -461,7 +461,11 @@ def test_debug_busy_reason_only_for_requested_port(monkeypatch):
     )
     with pytest.raises(DomainError, match="desk · COM3.*TCP") as exc:
         lease_serial._post(node, body)
-    assert exc.value.detail == {"node_id": "n1", "key": "COM3"}
+    assert exc.value.detail == {"node_id": "n1", "key": "COM3", "busy_reason": "tcp", "force_allowed": False}
+    data.update(reason="tcp_idle")
+    with pytest.raises(DomainError) as exc:
+        lease_serial._post(node, body)
+    assert exc.value.detail["force_allowed"] and exc.value.detail["busy_reason"] == "tcp_idle"
     data.update(key="COM99", reason="untrusted")
     with pytest.raises(DomainError) as exc:
         lease_serial._post(node, body)
@@ -535,3 +539,63 @@ def test_web_copy_node_invitation(session, client, db, setup_debug):
         debug.claim(session, auth, did, group["claim_code"], "tester")
     session.rollback()
     assert client.post(url, json={"device_id": did}).status_code == 403
+
+
+def test_force_tcp_only_on_explicit_selected_serial(session, setup_debug, monkeypatch):
+    from app.mcp import server
+
+    _, auth = setup_debug
+    monkeypatch.setattr(server, "_guard", lambda fn, *a, **kw: fn(session, auth, *a, **kw))
+    resources = server.res_debug_resources()["resources"]
+    serial = next(r for r in resources if r["kind"] == debug.SERIAL)
+    power = next(r for r in resources if r["kind"] == debug.POWER)
+    rid = serial["resource_id"]
+    ids = debug._ids([serial, power])
+    sent = []
+    status = {"open": True, "holders": 1}
+
+    def post(node, body, timeout=12):
+        sent.append(body)
+        if body["op"] == "status":
+            return status
+        return {"protected": True, "ok": True}
+
+    monkeypatch.setattr(lease_serial, "_post", post)
+    for target, confirm in ((rid, False), ("other", True), (power["resource_id"], True)):
+        with pytest.raises(DomainError):
+            server.res_debug_apply(ids, force_tcp_resource_id=target, confirm=confirm)
+    assert not sent
+    grant = server.res_debug_apply(ids, force_tcp_resource_id=rid, confirm=True)
+    assert sent[0]["force_tcp_com"] == serial["key"]
+    lid = grant["lease"]["lease_id"]
+    debug.extend(session, auth, lid, 5)
+    assert all("force_tcp_com" not in body for body in sent[1:])
+    for reason in (None, "tcp_active", "stream", "modem", "holder", "writing"):
+        if reason:
+            status.update(busy_reason=reason, force_allowed=False)
+        with pytest.raises(DomainError, match="空闲 TCP"):
+            server.res_serial_close(lid, 1, force=True)
+        assert sent[-1]["op"] == "status" and not sent[-1]["force"]
+    status.update(busy_reason="tcp_idle", force_allowed=True)
+    assert server.res_serial_reopen(lid, 1, force=True)["ok"]
+    assert sent[-1]["op"] == "reopen" and sent[-1]["force"]
+    debug.release(session, auth, lid)
+
+
+def test_idle_retry_returns_selected_resource_id(session, setup_debug, monkeypatch):
+    node, auth = setup_debug
+    rows = debug.catalog(session, auth)["resources"]
+    serial = next(r for r in rows if r["kind"] == debug.SERIAL)
+
+    def post(target, payload, **kwargs):
+        if payload["op"] == "debug_guard":
+            lease_serial._guard_error(target, payload, {
+                "key": serial["key"], "reason": "tcp_idle", "resource_id": "not-trusted"
+            }, "PORT_BUSY")
+        return {"released": True}
+
+    monkeypatch.setattr(lease_serial, "_post", post)
+    with pytest.raises(DomainError) as exc:
+        debug.apply(session, auth, [serial["resource_id"]])
+    assert exc.value.detail["resource_id"] == serial["resource_id"]
+    assert exc.value.detail["force_allowed"] and not debug.mine(session, auth)

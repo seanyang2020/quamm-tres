@@ -396,7 +396,7 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     service = SimpleNamespace(
         registry=SimpleNamespace(get_port=lambda sn: port if sn == "usb7" else None),
         tcp=SimpleNamespace(assigned_port=lambda com: 20007, _conns={}),
-        manager=manager, revoked={}, call=AsyncMock(return_value={"ok": True}),
+        manager=manager, controls={}, revoked={}, call=AsyncMock(return_value={"ok": True}),
     )
     guard = manager.debug_guard = DebugGuard(service, SimpleNamespace(), tmp_path)
     monkeypatch.setattr(lease_serial, "_post", lambda node, body, **kw: asyncio.run(guard.call(body)))

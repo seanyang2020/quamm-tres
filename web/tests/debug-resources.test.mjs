@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { claimInstruction, creationPayload, nodeOptions, sections } from '../src/debug-resources.mjs'
+import { claimInstruction, creationPayload, idleTcpTarget, nodeOptions, sections } from '../src/debug-resources.mjs'
 
 const rows = ['n1', 'n2', 'n3'].flatMap(node_id => [
   { node_id, node_name: 'desk', kind: 'tcp-com', key: 'COM3', resource_id: node_id + 's' },
@@ -29,4 +29,14 @@ test('node invitation uses claim and excludes device notes', () => {
   assert.ok(text.includes(data.expires_at))
   assert.doesNotMatch(text, /指定账号|untrusted|res_debug_accept/)
   assert.match(claimInstruction({ ...data, targeted: true }), /指定账号/)
+})
+
+test('idle TCP confirmation is limited to the selected resource on the same node', () => {
+  const conflict = { ...rows[0], force_allowed: true, busy_reason: 'tcp_idle' }
+  assert.equal(idleTcpTarget(rows, conflict), rows[0])
+  assert.equal(idleTcpTarget(rows.slice(1), conflict), undefined)
+  for (const change of [{ resource_id: 'other' }, { node_id: 'n2' }, { key: 'COM7' },
+    { force_allowed: false }, { busy_reason: 'tcp_active' }, rows[1]]) {
+    assert.equal(idleTcpTarget(rows, { ...conflict, ...change }), undefined)
+  }
 })

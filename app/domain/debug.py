@@ -221,11 +221,15 @@ def _select(inventory, ids, *, creating=True):
     return selected
 
 
-def _send_guard(session, lease, release=False):
+def _send_guard(session, lease, release=False, *, force_target=None):
     groups = {}
     confirmed = True
     for row in lease.resources:
         groups.setdefault(row["node_id"], []).append(row)
+    # Check other nodes before touching an explicitly selected idle connection.
+    if force_target:
+        nid = force_target["node_id"]
+        groups[nid] = groups.pop(nid)
     for nid, resources in groups.items():
         node = session.get(WireLogNode, nid)
         if release:
@@ -262,17 +266,31 @@ def _send_guard(session, lease, release=False):
                     com=row.get("com"),
                 )
             items.append(item)
-        response = lease_serial._post(
-            node,
-            dict(
-                op="debug_guard",
-                lease_id=lease.lease_id,
-                ttl_s=lease_serial._ttl(lease),
-                items=items,
-                active=lease.state == LeaseState.GRANTED,
-            ),
-            timeout=6,
-        )
+        extra = {}
+        if force_target and force_target["node_id"] == nid:
+            extra["force_tcp_com"] = force_target["key"]
+        try:
+            response = lease_serial._post(
+                node,
+                dict(
+                    op="debug_guard",
+                    lease_id=lease.lease_id,
+                    ttl_s=lease_serial._ttl(lease),
+                    items=items,
+                    active=lease.state == LeaseState.GRANTED,
+                    **extra,
+                ),
+                timeout=6,
+            )
+        except DomainError as exc:
+            # Give the caller an exact retry target, derived from the locked
+            # resource snapshot, never an identifier supplied by the endpoint.
+            if exc.code == "PORT_BUSY":
+                for row in resources:
+                    if row["kind"] == SERIAL and row["key"] == exc.detail.get("key"):
+                        exc.detail["resource_id"] = row["resource_id"]
+                        break
+            raise
         require(
             response.get("protected") is True,
             "端侧未确认独占保护，请升级 DeskSerialHub",
@@ -289,7 +307,7 @@ def _defer(session, lease, final_state):
     session.flush()
 
 
-def _start(session, lease, selected, actor):
+def _start(session, lease, selected, actor, *, force_target=None):
     session.add(lease)
     guarding = False
     try:
@@ -302,7 +320,12 @@ def _start(session, lease, selected, actor):
         )
         session.flush()
         guarding = True
-        _send_guard(session, lease)
+        if force_target:
+            audit.record(session, actor=actor, action="debug_force_idle_tcp",
+                         lease_id=lease.lease_id,
+                         detail={"resource_id": force_target["resource_id"],
+                                 "node_id": force_target["node_id"], "com": force_target["key"]})
+        _send_guard(session, lease, force_target=force_target)
         session.commit()
     except Exception:
         if not guarding:
@@ -842,6 +865,8 @@ def apply(
     labels=None,
     roles=None,
     request_id="",
+    force_tcp_resource_id=None,
+    confirm=False,
 ):
     from app.domain import leasing
 
@@ -862,6 +887,12 @@ def apply(
     selected = _select(
         _inventory(session, {r["node_id"] for r, _ in first}), resource_ids
     )
+    force_target = None
+    if force_tcp_resource_id is not None:
+        force_target = next((row for row, _ in selected if row["kind"] == SERIAL
+                             and row["resource_id"] == force_tcp_resource_id), None)
+        require(confirm is True and force_target is not None,
+                "需明确确认并指定本次申请中的一个串口资源", "BAD_PARAM")
     _quota(session, auth)
     name = _describe(
         selected,
@@ -892,7 +923,7 @@ def apply(
         last_heartbeat_at=now,
         expires_at=now + timedelta(minutes=ttl),
     )
-    _start(session, lease, selected, auth.email)
+    _start(session, lease, selected, auth.email, force_target=force_target)
 
     return grant(session, lease)
 

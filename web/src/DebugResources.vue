@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { claimInstruction, creationPayload, nodeOptions, sections } from './debug-resources.mjs'
+import { claimInstruction, creationPayload, idleTcpTarget, nodeOptions, sections } from './debug-resources.mjs'
 
 const props = defineProps({ admin: Boolean, api: { type: Function, required: true } })
 const open = ref(false), creating = ref(false), busy = ref(false)
@@ -118,10 +118,25 @@ async function operate(op, data, msg) {
     }
   } finally { busy.value = false }
 }
-function create() {
+const idleTarget = computed(() => idleTcpTarget(picked.value, conflict.value))
+async function confirmDisconnect() {
+  const target = idleTarget.value
+  if (!target || busy.value) return
+  try {
+    await ElMessageBox.confirm(
+      `断开 ${target.node_name || target.node_id} 的 ${target.key} 上所有空闲 TCP 连接并重新申请？已有终端将失去连接。`,
+      '确认断开空闲连接', { type: 'warning', confirmButtonText: '断开并申请', cancelButtonText: '取消' })
+  } catch { return }
+  if (idleTarget.value?.resource_id === target.resource_id) create(target.resource_id)
+}
+function create(forceId) {
   if (!picked.value.length || picked.value.length > 19) return
   const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
-  operate('apply', creationPayload(picked.value, notes.value, board.value, id), '已创建虚拟设备')
+  const payload = creationPayload(picked.value, notes.value, board.value, id)
+  if (forceId && forceId === idleTarget.value?.resource_id) {
+    Object.assign(payload, { force_tcp_resource_id: forceId, confirm: true })
+  }
+  operate('apply', payload, '已创建虚拟设备')
 }
 function matchesInstruction(c) {
   const item = instruction.value
@@ -201,6 +216,9 @@ onUnmounted(() => { clearInterval(timer); version++ })
   </el-card>
   <el-dialog v-model="open" :title="creating ? '创建虚拟设备' : '虚拟设备'" width="min(800px, 95vw)" top="6vh" class="debug-device-dialog" append-to-body
     :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy">
+    <el-button v-if="creating && error && idleTarget" :disabled="busy" type="warning" @click="confirmDisconnect">
+      断开 {{ idleTarget.key }} 空闲 TCP 连接并重试
+    </el-button>
     <el-alert v-if="error" type="error" :title="error" @close="error = ''" show-icon />
     <template v-if="creating">
       <div class="row selector">
