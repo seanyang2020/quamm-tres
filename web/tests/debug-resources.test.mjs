@@ -27,6 +27,7 @@ test('node invitation uses claim and excludes device notes', () => {
   const text = claimInstruction(data)
   assert.ok(text.includes('res_debug_claim(device_id="D1", claim_code="secret", agent_info='))
   assert.ok(text.includes(data.expires_at))
+  assert.ok(text.includes('res_debug_device_renew(device_id="D1", extra_minutes=4320)'))
   assert.doesNotMatch(text, /指定账号|untrusted|res_debug_accept/)
   assert.match(claimInstruction({ ...data, targeted: true }), /指定账号/)
 })

@@ -165,6 +165,8 @@ def test_control_and_access(session, setup_debug, monkeypatch):
         server.res_apply("tester", device_id=group["device_id"])
     grant = server.res_debug_claim(group["device_id"], group["claim_code"], "tester")
     lid = grant["lease"]["lease_id"]
+    assert server.res_debug_device_edit(group["device_id"], name="Lab A")["ok"]
+    assert server.res_debug_device_renew(group["device_id"], 10080)["ok"]
     com = grant["serial_channels"][0]
     power = grant["power_channels"][0]
     assert com["capabilities"]["modem"]["protocols"] == ["ymodem"]
@@ -189,6 +191,13 @@ def test_control_and_access(session, setup_debug, monkeypatch):
     assert sent[-1]["op"] == "release"
     with pytest.raises(DomainError):
         server.res_serial_open(lid, com["slot"])
+    saved, = server.res_debug_resources()["devices"]
+    assert saved["name"] == "Lab A"
+    reused = server.res_apply("tester", device_id=saved["device_id"])
+    assert reused["device_retention"]["max_extra_minutes"] == 10080
+    assert reused["device_retention"]["expires_at"] == saved["device_expires_at"]
+    assert reused["lease"]["lease_id"] != lid
+    assert server.res_release(reused["lease"]["lease_id"])["ok"]
 
 
 def test_private_reservation(session, setup_debug):
@@ -199,6 +208,7 @@ def test_private_reservation(session, setup_debug):
     ids = debug._ids(debug.catalog(session, auth)["resources"][:2])
     body = dict(
         name="bench",
+        claim_timeout=15,
         purpose="test",
         recipient=auth.principal.email,
         resource_ids=ids,
@@ -335,7 +345,7 @@ def test_zero_input_node_and_web_cards(session, setup_debug, db, client):
         node["node_token"],
         dict(resource_ids=ids[1:3], request_id="create-test-01"),
     )
-    assert group["name"] and group["remaining_seconds"] <= 900
+    assert group["name"] and 1790 <= group["remaining_seconds"] <= 1800
     assert all(
         r["access"] == "confirm_required" and r["note"] == ""
         for r in group["resources"]
@@ -368,6 +378,12 @@ def test_zero_input_node_and_web_cards(session, setup_debug, db, client):
     card = next(
         c for c in client.get("/api/debug/resources").json()["cards"] if c["owned"]
     )
+    assert card["device_expires_at"]
+    body = dict(device_id=card["device_id"], minutes=10080)
+    assert client.post("/api/debug/device_extend", json=body).is_success
+    assert client.post("/api/debug/device_extend", json=dict(body, minutes=10081)).is_error
+    assert client.post("/api/debug/device_edit", json=dict(
+        device_id=card["device_id"], changes=dict(name="Web Lab"))).is_success
     assert card["request_id"] == "web-test-01" and card["lease_id"] == lid
     assert client.post(
         "/api/debug/rename", json=dict(lease_id=lid, name="test")
@@ -535,3 +551,85 @@ def test_web_copy_node_invitation(session, client, db, setup_debug):
         debug.claim(session, auth, did, group["claim_code"], "tester")
     session.rollback()
     assert client.post(url, json={"device_id": did}).status_code == 403
+
+
+def test_device_lifetime_and_reuse(session, setup_debug, client, db):
+    from app.models import DebugDevice
+    from app.domain import debug_device
+    from dataclasses import replace
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"])[:2]
+    inv = debug.node_catalog(session, node["node_token"], dict(resource_ids=ids))
+    did = inv["device_id"]
+    assert not session.get(DebugDevice, did)
+    assert 1790 <= inv["remaining_seconds"] <= 1800
+    with pytest.raises(DomainError):
+        debug.node_catalog(session, node["node_token"], dict(operation="extend", device_id=did))
+    grant = debug.claim(session, auth, did, inv["claim_code"], "tester")
+    lid = grant["lease"]["lease_id"]
+    profile = session.get(DebugDevice, did)
+    assert timedelta(hours=71) < profile.expires_at - utcnow() <= timedelta(hours=72)
+    use_until = session.get(DebugLease, lid).expires_at
+    assert use_until - utcnow() <= timedelta(hours=24)
+    before = profile.expires_at
+    with pytest.raises(DomainError):
+        debug_device.manage(session, auth, did, "extend", 10081)
+    other = replace(auth, principal=Principal(id=-1, email="other@corp"))
+    with pytest.raises(DomainError):
+        debug_device.manage(session, other, did, "extend", 5)
+    session.rollback()
+    client.cookies.update(_cookie(db, True))
+    res = client.post("/api/debug/device_extend", json=dict(device_id=did, minutes=10080))
+    assert res.is_success, res.text
+    session.expire_all()
+    assert profile.expires_at == before + timedelta(days=7)
+    assert session.get(DebugLease, lid).expires_at == use_until
+    debug.release(session, auth, lid)
+    card, = debug.catalog(session, auth)["devices"]
+    assert card["device_id"] == did and card["state"] == "IDLE"
+    assert not debug.catalog(session, other)["devices"]
+    assert set(ids) <= set(debug._ids(debug.catalog(session, auth)["resources"]))
+    with pytest.raises(DomainError):
+        debug.apply(session, other, device_id=did)
+    debug_device.manage(session, auth, did, "edit", name="bench", product="dev", purpose="check",
+                        labels={ids[0]: "console"}, instructions="COM")
+    reused = debug.apply(session, auth, device_id=did)["lease"]
+    assert reused["device_id"] == did and reused["lease_id"] != lid
+    assert reused["name"] == "bench" and reused["instructions"] == "COM"
+    assert reused["purpose"] == "check" and reused["product"] == "dev"
+    assert profile.expires_at == before + timedelta(days=7)
+    with pytest.raises(DomainError):
+        debug.apply(session, auth, device_id=did)
+    profile.expires_at = utcnow() - timedelta(seconds=1)
+    session.commit()
+    debug.sweep(session)
+    assert debug.active(session).one().lease_id == reused["lease_id"]
+    debug.release(session, auth, reused["lease_id"])
+    debug.sweep(session)
+    assert not session.query(DebugDevice).count()
+
+
+def test_idle_configuration_does_not_preempt_busy_port(session, setup_debug):
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"])[:1]
+    old = debug.apply(session, auth, ids)["lease"]
+    debug.release(session, auth, old["lease_id"])
+    new = debug.apply(session, auth, ids)["lease"]
+    with pytest.raises(DomainError):
+        debug.apply(session, auth, device_id=old["device_id"])
+    assert debug.active(session).one().lease_id == new["lease_id"]
+
+def test_upgrade_preserves_claimed_device_on_timeout(session, setup_debug):
+    from app.models import DebugDevice
+
+    _, auth = setup_debug
+    rid = debug.catalog(session, auth)["resources"][0]["resource_id"]
+    grant = debug.apply(session, auth, [rid])["lease"]
+    session.delete(session.get(DebugDevice, grant["device_id"]))
+    lease = session.get(DebugLease, grant["lease_id"])
+    lease.expires_at = utcnow() - timedelta(seconds=1)
+    session.commit()
+    debug.sweep(session)
+    card, = debug.catalog(session, auth)["devices"]
+    assert card["device_id"] == grant["device_id"]
+    assert card["state"] == "IDLE"

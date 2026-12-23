@@ -7887,7 +7887,7 @@ const legendRole = [
           <p style="color: #909399; margin: 12px 0 8px">共 {{ deviceOverview.length + 1 }} 个品类，点击卡片或上方机型 chip 查看明细。</p>
           <el-row :gutter="12">
             <el-col :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
-              <DebugResources :api="api" :admin="me?.role === 'admin'" />
+              <DebugResources :api="api" :admin="me?.role === 'admin'" @open="openDeviceType('__debug__')" />
             </el-col>
             <el-col v-for="g in deviceOverview" :key="g.type" :span="8" :xs="24" :sm="12" :md="8" style="margin-bottom: 12px">
               <el-card shadow="hover" class="cat-card" @click="openDeviceType(g.type)">
@@ -7907,6 +7907,8 @@ const legendRole = [
 
         </div>
 
+        <DebugResources v-else-if="selectedDeviceType === '__debug__'" detail :api="api"
+          :admin="me?.role === 'admin'" @back="backToOverview" />
         <!-- 品类详情 -->
         <div v-else>
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">

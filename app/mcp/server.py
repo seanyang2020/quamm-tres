@@ -364,7 +364,7 @@ def res_apply(
 
     - product_type="moto_ld"：按机型池申请，该机型任意 available 设备空闲即分配；
       全被占则进该机型的等待队列（同机型的人共用一个队列）。
-    - device_id="xxx"：指定具体某台设备（兼容旧用法）。
+    - device_id="xxx"：指定具体某台设备。使用本人 res_debug_resources 返回的空闲 DBG- ID 可复用配置并获取新租约。
     - target="xxx"：旧单参数用法（device_id 或 type_code），保留兼容历史客户端。
     - agent_info（必填）：调用方 Agent 名称/版本，如 "WorkBuddy/1.2"；缺失会被拒绝。
     - require（v0.31，可选）：按能力自动挑设备，不必指定 device_id。支持键：
@@ -394,7 +394,7 @@ def res_apply(
 
 @mcp.tool()
 def res_debug_resources(node_id: str | None = None) -> dict:
-    """查可自选的受保护串口、电源和本人调试租约。私有设备凭码 res_debug_claim。"""
+    """查串口、电源和本人调试租约。devices 是已保存的空闲配置，按 device_id 调用 res_apply 复用。私有设备凭码 res_debug_claim。"""
     from app.domain import debug
     return _guard(debug.catalog, node_id)
 
@@ -404,6 +404,23 @@ def res_debug_apply(resource_ids: list[str], purpose: str = "", expected_minutes
     """按 res_debug_resources 资源 ID 申请最多两个节点的组合。labels 和 roles 按资源 ID 选填。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
     from app.domain import debug
     return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes, labels=labels, roles=roles)
+
+
+@mcp.tool()
+def res_debug_device_renew(device_id: str, extra_minutes: int = 4320) -> dict:
+    """延长本人 DBG- 虚拟设备配置存续期，默认追加 72 小时，每次最多 10080 分钟。使用租约另调 res_renew。"""
+    from app.domain import debug_device
+    return _guard(debug_device.manage, device_id, "extend", extra_minutes)
+
+
+@mcp.tool()
+def res_debug_device_edit(device_id: str, name: str | None = None, purpose: str | None = None,
+                          product: str | None = None, instructions: str | None = None,
+                          labels: dict[str, str] | None = None) -> dict:
+    """编辑本人虚拟设备名称、用途、产品、接线说明及按 resource_id 指定的通道备注。"""
+    from app.domain import debug_device
+    fields = dict(name=name, purpose=purpose, product=product, instructions=instructions, labels=labels)
+    return _guard(debug_device.manage, device_id, "edit", **{k: v for k, v in fields.items() if v is not None})
 
 
 @mcp.tool()

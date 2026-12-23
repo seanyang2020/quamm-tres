@@ -1244,6 +1244,13 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
     auth = _auth_from_web(session, identity)
     lid = payload.get("lease_id")
     try:
+        if operation in ("device_extend", "device_edit", "device_delete"):
+            from app.domain import debug_device
+            changes = payload.get("changes", {})
+            if not isinstance(changes, dict) or not set(changes) <= {"name", "purpose", "instructions", "product", "labels"}:
+                raise HTTPException(400, "无效的虚拟设备字段")
+            return debug_device.manage(session, auth, payload.get("device_id"),
+                                       operation[7:], payload.get("minutes"), **changes)
         if operation == "copy_invitation":
             response.headers["Cache-Control"] = "no-store"
             return debug.copy_invitation(session, auth, payload.get("device_id"))
