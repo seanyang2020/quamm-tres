@@ -49,7 +49,8 @@ def capabilities(node, com, endpoint):
         "provider": "deskserialhub", "version": 1,
         "force_close": True, "live_baudrate": True, "lease_restore": True,
         "modem": {"protocols": supported, "max_bytes": MAX_FILE, "directions": ["send", "recv"]},
-        "tools": ["res_serial_" + op for op in OPERATIONS if supported or not op.startswith("modem_")],
+        "tools": ["res_serial_" + op for op in OPERATIONS if supported or not op.startswith("modem_")]
+                 + (["res_serial_stream"] if cap.get("stream") == "qms2" else []),
     }
 
 
@@ -130,7 +131,7 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
             raise DomainError("SERIAL_TARGET", "未找到唯一的绑定串口，请指定 node_id 和 slot")
         binding, node = rows[0]
     control = _control(node, binding.com_name, binding.endpoint)
-    if not control or (op not in OPERATIONS and not (debug_lease and op == "debug_read")):
+    if not control or (op != "stream" and op not in OPERATIONS and not (debug_lease and op == "debug_read")):
         raise DomainError("SERIAL_UNSUPPORTED", "该端口未注册 DeskSerialHub 控制能力")
     if not node_effectively_online(node) or not comres._is_online_binding(binding):
         raise DomainError("SERIAL_OFFLINE", "端侧节点或串口离线")
@@ -138,7 +139,11 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
         raise DomainError("FORBIDDEN", "当前节点未获授权")
     if not debug_lease and comres._is_allocated(binding):
         raise DomainError("PORT_BUSY", "该串口有独立分配")
+    if op == "stream" and binding.endpoint != args.pop("endpoint"):
+        raise DomainError("PORT_CHANGED", "串口地址已变化")
     sn, cap = control
+    if op == "stream" and cap.get("stream") != "qms2":
+        raise DomainError("SERIAL_UNSUPPORTED", "请升级 DeskSerialHub 并重新注册")
     if op in ("modem_send", "modem_recv"):
         protocol = args.get("protocol")
         if protocol not in PROTOCOLS or protocol not in (cap.get("protocols") or []):
@@ -189,3 +194,22 @@ def lifecycle(session, lease, op):
                     log.warning("serial %s unreachable for %s, endpoint TTL applies", op, nid)
     except Exception:
         log.exception("serial lease cleanup unavailable")
+
+def stream(session, auth, endpoint):
+    """Resolve only within active leases. invoke rechecks the exact credential and live binding."""
+    from app.domain import debug
+
+    matches = []
+    for lease in session.query(Lease).filter_by(principal_id=auth.principal.id, state=LeaseState.GRANTED):
+        if lease.credential_id is not None and lease.credential_id != auth.credential.id:
+            continue
+        for binding, node in serial_link.links(session, lease.device_id):
+            if binding.endpoint == endpoint:
+                matches.append((lease.lease_id, binding.slot, binding.node_id))
+    for lease in debug.mine(session, auth):
+        for channel in lease["serial_channels"]:
+            if channel.get("endpoint") == endpoint:
+                matches.append((lease["lease_id"], channel["slot"], channel["node_id"]))
+    if not endpoint.startswith("tcp://") or len(matches) != 1:
+        raise DomainError("SERIAL_TARGET", "地址必须唯一匹配当前凭据持有的串口租约")
+    return invoke(session, auth, *matches[0], "stream", endpoint=endpoint)
