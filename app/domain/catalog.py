@@ -302,13 +302,14 @@ def list_products(session: Session, keyword: str | None = None, only_available: 
         p.type_code: {"total": 0, "available": 0, "occupied": 0, "leased": 0, "queued": 0}
         for p in products
     }
+    from app.domain.device_review import pending as pending_review
     device_model = {d.device_id: d.model_class for d in devices}
     for d in devices:
         if d.model_class not in stats:
             stats[d.model_class] = {"total": 0, "available": 0, "occupied": 0, "leased": 0, "queued": 0}
         st = stats[d.model_class]
         st["total"] += 1
-        if not d.locked and link_status.can_apply(session, d) and is_claimable(
+        if not pending_review(d) and not d.locked and link_status.can_apply(session, d) and is_claimable(
             d.status, d.health_level, get_runtime_value(session, "allow_apply_when_suspect")
         ):
             st["available"] += 1
@@ -549,6 +550,13 @@ def _public_device(
     # 与 leasing._find_available 的过滤同口径（consistency.find_adb_duplicate_ids），
     # 展示与分配两道闸并行。
     dup_ids = data["config"].get("duplicate_ids") or []
+    from app.domain import device_review
+    if device_review.pending(d):
+        data.update(claimable=False, claimable_reason="pending_review")
+        if not for_agent:
+            codes, basis, _ = device_review.suggest(session, d)
+            data["review"] = dict(candidates=codes, basis=basis, created_at=d.created_at.isoformat(),
+                                  duplicates=dup_ids)
     if dup_ids:
         data["claimable"] = False
         data["duplicate_of"] = dup_ids[0]
@@ -648,9 +656,10 @@ def list_devices(
         allow_suspect = bool(get_runtime_value(session, "allow_apply_when_suspect"))
         from app.domain import consistency as _consistency
         dup_ids = _consistency.devices_with_adb_duplicates(session)
+        from app.domain.device_review import pending
         devices = [
             d for d in devices
-            if is_claimable(d.status, d.health_level, allow_suspect)
+            if not pending(d) and is_claimable(d.status, d.health_level, allow_suspect)
             and not d.locked and not _serial_lost(d, serial_map[d.device_id])
             and d.device_id not in dup_ids
         ]
@@ -775,7 +784,7 @@ def _apply_probe_result(
     _persist_eng_config(device, result)
     if device.source == "real":
         from app.domain import serial_link
-        serial_link.record_adb_probe(device, device.last_probe_at if result.reachable_l3 else None)
+        serial_link.record_adb_probe(device, device.last_probe_at if result.reachable_l3 else None, result)
     promoted = demoted = False
     if result.reachable_l3:
         device.health_level = HealthLevel.L3
@@ -2439,6 +2448,16 @@ def device_duplicate_merge(
             f"设备 {source_id} 有活跃租约 {active.lease_id}，请等租约结束后再合并",
             {"lease_id": active.lease_id, "target_id": target_id},
         )
+    from app.domain import device_review, network_identity
+    if device_review.pending(src):
+        return network_identity.merge_adb(session, target_id, source_id, actor_email)
+    if device_review.pending(tgt):
+        network_identity.reject("请保留正式设备 ID")
+    network_identity.lock_idle(session, {source_id, target_id})
+    from app.domain import comres
+    if any(not comres._automatic_relation(b) for b in session.query(WireLogPortBinding)
+           .filter(WireLogPortBinding.bound_device_id.in_((source_id, target_id)))):
+        network_identity.reject("设备存在人工绑定")
     tgt_lease = (
         session.query(Lease)
         .filter(Lease.device_id == target_id, Lease.state.in_(LeaseState.ACTIVE))
@@ -2695,7 +2714,12 @@ def device_update(
             mc = str(take("model_class")).strip() or None
             if mc is not None and session.get(ProductType, mc) is None:
                 raise DomainError("UNKNOWN_MODEL", f"机型 {mc} 不在机型字典中；请先在「设置 → 设备类型」新增或派生该机型")
-            d.model_class = mc
+            from app.domain import device_review, network_identity
+            if mc and device_review.pending(d):
+                d = network_identity.lock_idle(session, {device_id})[device_id]
+                device_review.classify(session, d, mc, actor_email, "admin")
+            else:
+                d.model_class = mc
         if take("mac") is not None:
             from app.models import DeviceMacAlias
             key = mac_match_key(take("mac"))

@@ -138,7 +138,7 @@ const detailOsKindFilter = ref('all')  // 1.2.10：固件类型筛选
 const detailFwFamilyFilter = ref('all')  // 1.2.11：品类二级筛选
 const ALL_DEVICES = '__all__'       // 概况「全部设备」明细的特殊标识，不是真实机型
 const UNCLASSIFIED = '__unclassified__'  // model_class 为空的非 retired 设备伪分组
-const UNCLASSIFIED_LABEL = '未分类'
+const UNCLASSIFIED_LABEL = '待确认设备'
 const selectedDeviceType = ref(null) // null=概况、'__all__'=全部设备、其它=具体机型
 
 function modelClassKey(d) {
@@ -1402,7 +1402,8 @@ async function loadDevices() {
     const list = await api('/api/devices')
     if (seq !== devicesReqSeq) return // 已有更新的请求在飞，丢弃旧响应，避免旧数据覆盖新数据
     const arr = Array.isArray(list) ? list : (list && Array.isArray(list.items) ? list.items : [])
-    devices.value = arr
+    devices.value = arr.map(d => d.review && d.status === 'available'
+      ? { ...d, status: 'pending' } : d)
     if (!arr.length) ElMessage.warning('设备列表返回为空，请稍后重试或检查登录状态')
   } catch (e) {
     ElMessage.error('设备列表加载失败：' + e.message)
@@ -7635,9 +7636,37 @@ const statusTag = {
   ignored: 'info', // 已忽略：灰色 info + plain 空心（与 retired 的 light 实心、offline 的 danger 区分）
 }
 function statusText(row) { return row.status === 'ignored' ? '已忽略' : row.status }
+const reviewBusy = ref(false)
+const reviewChoice = ref({})
+function reviewTarget(row) {
+  const ids = row.review?.duplicates || []
+  if (ids.length !== 1) return null
+  return devices.value.find(d => d.device_id === ids[0] && d.model_class && d.ip === row.ip)
+}
+async function resolveReview(row, peer) {
+  if (reviewBusy.value) return
+  const code = reviewChoice.value[row.device_id]
+  const text = peer
+    ? `实时核对 ADB 网卡和串口 MAC，匹配后保留 ${peer.device_id}（${peer.model_class}），迁移串口和电源，归档 ${row.device_id}。历史记录保留在原 ID 下。`
+    : `将 ${row.display_name || row.device_id} 归入「${code}」并纳入该品类调度？`
+  try {
+    await ElMessageBox.confirm(text, peer ? '核实并合并设备' : '确认归类', { type: 'warning' })
+  } catch { return }
+  reviewBusy.value = true
+  try {
+    await api('/api/devices/' + encodeURIComponent(row.device_id) + (peer ? '/merge' : ''), {
+      method: peer ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(peer ? { target_id: peer.device_id } : { model_class: code }),
+    })
+    ElMessage.success(peer ? '已合并，保留 ' + peer.device_id : '已归入 ' + code)
+    delete reviewChoice.value[row.device_id]
+    await Promise.all([loadDevices(), loadDashboard()])
+  } catch (e) { ElMessage.error(e.message) }
+  finally { reviewBusy.value = false }
+}
 function isComresPlaceholder(row) {
   return !!(row && row.register_channel === 'comres_tcp'
-    && row.display_name && String(row.display_name).startsWith('comres-'))
+    && (!row.model_class || String(row.display_name || '').startsWith('comres-')))
 }
 const legendHealth = [
   { level: 'L3', meaning: '健康，默认可申请' },
@@ -7885,7 +7914,8 @@ const legendRole = [
             <h2 style="margin: 0">{{ detailTitle }}</h2>
             <el-tag size="small" type="info">共 {{ detailCounts.all }} 台</el-tag>
             <el-button size="small" plain :loading="cfgAuditBusy" @click="showConfigAudit">配置体检</el-button>
-            <el-button type="primary" style="margin-left: auto"
+            <span v-if="selectedDeviceType === UNCLASSIFIED">串口自动发现的设备确认品类后才能申请。请先处理重复登记。</span>
+            <el-button v-else type="primary" style="margin-left: auto"
               @click="openDeviceAdd(prefillType)">＋ 添加 {{ detailTitle }} 设备</el-button>
           </div>
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 10px 0">
@@ -7951,6 +7981,30 @@ const legendRole = [
                     @click="ignoreDevicePort(row)">忽略此端口</el-button>
                 </template>
                 <el-button v-else-if="me.role === 'admin'" link type="danger" size="small" @click="removeDevice(row)">移除</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="selectedDeviceType === UNCLASSIFIED" label="身份确认" width="298">
+              <template #default="{ row }">
+                <div style="font-size:12px;color:var(--el-text-color-secondary)">
+                  {{ row.register_channel === 'comres_tcp' ? '串口发现' : row.register_channel }}
+                  {{ row.review ? formatLocal(row.review.created_at) : '' }}
+                </div>
+                <template v-if="row.review?.duplicates.length">
+                  <div style="color:var(--el-color-warning-dark-2)">疑似重复 · {{ reviewTarget(row)?.model_class }} {{ row.review.duplicates.join('、') }}</div>
+                  <el-button v-if="me.role === 'admin' && reviewTarget(row)" link type="primary"
+                    :disabled="reviewBusy" @click="resolveReview(row, reviewTarget(row))">核实并合并</el-button>
+                </template>
+                <template v-else-if="row.review">
+                  <div>{{ row.review.basis }}{{ row.review.candidates.length ? ' · 推荐 ' + row.review.candidates.join('、') : '' }}</div>
+                  <div v-if="me.role === 'admin'" style="display:flex;gap:6px;align-items:center">
+                    <el-select v-model="reviewChoice[row.device_id]" size="small" filterable placeholder="选择品类" style="width:164px">
+                      <el-option v-for="p in enabledProductTypes" :key="p.type_code" :value="p.type_code"
+                        :label="p.type_code + (row.review.candidates.includes(p.type_code) ? '（推荐）' : '')" />
+                    </el-select>
+                    <el-button size="small" type="primary" :disabled="reviewBusy || !reviewChoice[row.device_id]"
+                      @click="resolveReview(row, null)">确认归类</el-button>
+                  </div>
+                </template>
               </template>
             </el-table-column>
             <el-table-column prop="device_id" label="ID" width="115" show-overflow-tooltip>

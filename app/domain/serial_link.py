@@ -140,10 +140,14 @@ def best_link(rows):
     return min(rows, key=rank, default=(None, None))
 
 
-def record_adb_probe(device: Device, verified_at: datetime | None) -> None:
+def record_adb_probe(device: Device, verified_at: datetime | None, result=None) -> None:
     data = _json_obj(device.eng_config) or {}
     before = data.copy()
+    data.pop("adb_verified_macs", None)
     if device.ip and verified_at:
+        if result is not None:
+            from app.domain.device_review import hardware_keys
+            data["adb_verified_macs"] = hardware_keys(result)
         data.update(adb_verified_at=verified_at.isoformat(), adb_verified_ip=device.ip,
                     adb_verified_port=device.adb_port or 5555)
     else:

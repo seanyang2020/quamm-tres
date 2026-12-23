@@ -159,7 +159,10 @@ def run_patrol_round(
         _persist_eng_config(d, result)
         if adb_ok is not None or d.source == "real":
             verified = result.reachable_l3 if adb_ok is None else adb_ok
-            serial_link.record_adb_probe(d, d.last_probe_at if verified else None)
+            serial_link.record_adb_probe(d, d.last_probe_at if verified else None, result)
+            if verified:
+                from app.domain.device_review import auto_classify
+                auto_classify(session, d, result)
 
         if result.reachable_l3:
             d.health_level = HealthLevel.L3
