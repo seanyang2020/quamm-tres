@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.50 — ID9470 QMFlash 手机授权
+
+- 手机核对电脑、三位码并确认串口下载权限。默认 1 小时，可选 8 小时或明确记住 30 天，手机可撤销。网页临时登录仍限 1 或 8 小时。
+- 新增 /api/auth/assist/qmflash/create 和 qmflash/exchange，扫码授权独立于网页 Cookie，仅允许枚举、串口临时租约和直连。旧 Token 和 AI MCP 配置保持兼容。
+- 服务端按 requirements.lock 安装 qrcode 8.2，部署时可随版本目录提供该纯 Python 依赖。无需迁移数据库或更新 DeskSerialHub。
+
 ## 1.2.49 — 虚拟设备跨账号借用与姓名编辑
 
 - 同一串口重新注册时，复用已保存的适配器、节点、槽位和端点身份，防止仅因数据库行号变化丢失虚拟设备关联。

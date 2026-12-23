@@ -179,7 +179,7 @@ function open() {
     </svg>扫一扫
   </button>
   <dialog ref="modal" @close="close" class="assist">
-    <header><b>{{ mode==='sessions'?'已授权电脑':mode==='confirm'?'确认电脑登录':'电脑登录协助' }}</b>
+    <header><b>{{ mode==='sessions'?'已授权电脑':mode==='confirm'?(pending?.client==='QMFlash Windows'?'授权 QMFlash':'确认电脑登录'):'电脑登录协助' }}</b>
       <button aria-label="关闭" @click="modal.close()">×</button>
     </header>
     <p v-if="mode==='loading'" role="status">正在读取电脑登录请求…</p>
@@ -190,10 +190,10 @@ function open() {
       </nav>
       <template v-if="mode==='camera'">
         <div class="lens"><video ref="video" muted autoplay playsinline></video></div>
-        <p>对准电脑上 TRES 登录页的二维码</p>
+        <p>扫描 TRES 登录页或 QMFlash 的二维码</p>
       </template>
       <form v-else @submit.prevent="lookup(code)">
-        <p>输入电脑登录页显示的 6 位数字码</p>
+        <p>输入 TRES 登录页或 QMFlash 的 6 位数字码</p>
         <input aria-label="六位数字码" type="text" inputmode="numeric" autocomplete="off" placeholder="000 000"
           :value="code" @input="code = $event.target.value.replace(/\D/g,'').slice(0,6); $event.target.value = code">
         <button class="primary" :disabled="code.length!==6 || busy">下一步</button>
@@ -206,8 +206,12 @@ function open() {
       <div class="match">请核对电脑上的数字<strong>{{ pending.check }}</strong>剩余 {{ left }} 秒</div>
       <dl><dt>登录账号</dt><dd>{{ email }}</dd><dt>登录设备</dt><dd>{{ pending.client }}</dd><dt>网络地址</dt><dd>{{ pending.address }}</dd></dl>
       <nav><button v-for="h in [1,8]" :key="h" :class="{on:hours===h}" @click="hours=h">{{ h }} 小时</button></nav>
-      <p>仅授权你面前的电脑。电脑将获得你的{{ role === 'admin' ? '管理员' : '普通用户' }}权限，但不能查看或生成长期 Token，也不能授权其他设备。</p>
-      <button class="primary" :disabled="busy || !left" @click="decide(true)">确认登录</button>
+      <button v-if="pending.client==='QMFlash Windows'" class="remember" :aria-pressed="hours===720"
+              :disabled="busy" @click="hours=hours===720?1:720">{{ hours===720?'✓ ':'' }}记住这台电脑 30 天</button>
+      <p v-if="hours===720">请仅在个人电脑使用。Windows 将加密保存授权，退出重开仍可使用。原凭据失效时授权也会失效。</p>
+      <p v-if="pending.client==='QMFlash Windows'">允许这台电脑枚举、申请和使用你的串口下载固件，可能覆盖设备数据。不会授予管理权限。请核对数字和地址，授权可在“已授权电脑”撤销。</p>
+      <p v-else>仅授权你面前的电脑。电脑将获得你的{{ role === 'admin' ? '管理员' : '普通用户' }}权限，但不能查看或生成长期 Token，也不能授权其他设备。</p>
+      <button class="primary" :disabled="busy || !left" @click="decide(true)">{{ pending.client==='QMFlash Windows'? (hours===720?'授权此电脑下载 30 天':'允许串口下载'):'确认登录' }}</button>
       <button :disabled="busy" @click="decide(false)">拒绝登录</button>
     </template>
     <template v-else-if="mode==='sessions'">
@@ -252,4 +256,5 @@ dd{text-align:right;margin:0;overflow-wrap:anywhere}
 .session{padding:14px;border-bottom:1px solid #e2eaf3}
 .session button{display:block;margin:auto;color:#b32626}
 [role=alert]{color:#a53d1c}
+.remember[aria-pressed="true"] { border: 2px solid #135bb8; background:#e5f1ff; color:#104b91; font-weight:600; }
 </style>

@@ -1,5 +1,7 @@
 """手机确认登录。二维码和六位码只能定位请求，兑换需要电脑单独持有的随机凭证。"""
 import secrets
+import os
+import qrcode
 from datetime import timedelta
 from typing import Literal
 
@@ -57,12 +59,29 @@ class Scan(BaseModel):
 
 class Approval(BaseModel):
     id: str = Field(min_length=32, max_length=32)
-    hours: Literal[1, 8] = 1
+    hours: Literal[1, 8, 720] = 1
     approve: bool
 
 
 @router.post("/create")
 def create(request: Request, db: Session = Depends(get_session)):
+    return _create(request, db, _client(request))
+
+
+QMFLASH = "QMFlash Windows"
+
+
+@router.post("/qmflash/create")
+def create_qmflash(request: Request, db: Session = Depends(get_session)):
+    data = _create(request, db, QMFLASH)
+    base = os.getenv("TRES_PUBLIC_BASE") or str(request.base_url)
+    qr = qrcode.QRCode(border=4)
+    qr.add_data(base.rstrip("/") + "/?assist=1#scan=" + data.pop("scan"))
+    data["matrix"] = ["".join("1" if bit else "0" for bit in row) for row in qr.get_matrix()]
+    return data
+
+
+def _create(request, db, client):
     if web_auth.is_phone(request):
         raise HTTPException(403, "请在电脑登录页发起请求")
     address = (_client_ip(request) or "-")[:64]
@@ -74,7 +93,7 @@ def create(request: Request, db: Session = Depends(get_session)):
         scan = secrets.token_urlsafe(32)
         row = LoginAssist(id=secrets.token_hex(16), browser_hash=hash_token(secret),
                           scan_hash=hash_token(scan), code=f"{secrets.randbelow(1000000):06d}",
-                          check_number=f"{secrets.randbelow(1000):03d}", client=_client(request),
+                          check_number=f"{secrets.randbelow(1000):03d}", client=client,
                           address=address, expires_at=now + timedelta(seconds=120))
         db.add(row)
         try:
@@ -116,6 +135,8 @@ def scan(form: Scan, request: Request, user=Depends(phone), db: Session = Depend
 @router.post("/confirm")
 def confirm(form: Approval, user=Depends(phone), db: Session = Depends(get_session)):
     query = _pending(db).filter_by(id=form.id, credential_id=user.credential_id, state="scanned")
+    if form.hours == 720:
+        query = query.filter_by(client=QMFLASH)
     state = "approved" if form.approve else "denied"
     _change(query, state=state, hours=form.hours)
     audit.record(db, user.email, "login_assist_" + state, detail={"id": form.id, "hours": form.hours})
@@ -143,7 +164,7 @@ def cancel(form: Browser, db: Session = Depends(get_session)):
 
 @router.post("/exchange")
 def exchange(form: Browser, request: Request, response: Response, db: Session = Depends(get_session)):
-    query = _browser(db, form).filter_by(state="approved")
+    query = _browser(db, form).filter_by(state="approved").filter(LoginAssist.client != QMFLASH)
     row = query.first()
     if not row:
         raise HTTPException(409, "未确认或登录码已失效")
@@ -157,6 +178,23 @@ def exchange(form: Browser, request: Request, response: Response, db: Session = 
     web_auth.set_session_cookie(request, response, row.credential_id, row.hours, row.id)
     db.commit()
     return {"ok": True}
+
+
+@router.post("/qmflash/exchange")
+def exchange_qmflash(form: Browser, db: Session = Depends(get_session)):
+    query = _browser(db, form).filter_by(state="approved", client=QMFLASH)
+    row = query.first()
+    if not row:
+        raise HTTPException(409, "未确认或授权已失效")
+    user = web_auth.session_identity(db, {"cid": row.credential_id})
+    if not user:
+        raise HTTPException(403, "授权账号已失效")
+    token = "qmf_" + secrets.token_urlsafe(32)
+    _change(query, state="active", expires_at=utcnow() + timedelta(hours=row.hours),
+            browser_hash=hash_token(token))
+    audit.record(db, user.email, "qmflash_exchange", detail={"id": row.id, "hours": row.hours})
+    db.commit()
+    return {"token": token, "hours": row.hours}
 
 
 @router.get("/sessions")

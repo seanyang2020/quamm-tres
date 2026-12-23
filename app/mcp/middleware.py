@@ -52,9 +52,18 @@ class McpAuthMiddleware:
             return
 
         try:
+            if token.startswith("qmf_"):
+                from app.mcp import qmflash
+                rpc = await qmflash.read_rpc(scope, receive)
+            else:
+                rpc = None
             session = SessionLocal()
             try:
-                auth = resolve_token(session, token)
+                if rpc is None:
+                    auth = resolve_token(session, token)
+                else:
+                    auth = qmflash.authorize(session, token, rpc)
+                    receive = qmflash.replay(receive, rpc)
             finally:
                 session.close()
         except AuthError as e:

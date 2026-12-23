@@ -184,3 +184,44 @@ def test_temporary_session_tracks_role_changes(db, pair):
         assert pc.get("/api/auth/me").json()["role"] == role
         assert pc.get("/api/contacts").status_code == (200 if role == "admin" else 403)
         assert pc.get("/api/credentials").status_code == 403
+
+
+@pytest.mark.parametrize("hours", [1, 8, 720])
+def test_qmflash_limited_grant_and_revoke(db, pair, hours):
+    pc, mobile = pair
+    data = pc.post(BASE+"qmflash/create").json()
+    assert len(data["matrix"]) >= 29 and "scan" not in data
+    proof = {"secret": data["secret"]}
+    assert pc.post(BASE+"qmflash/exchange", json=proof).status_code == 409
+    scanned = mobile.post(BASE+"scan", json={"value": data["code"]}).json()
+    assert scanned["client"] == "QMFlash Windows" and scanned["check"] == data["check"]
+    key = scanned["id"]
+    assert mobile.post(BASE+"confirm", json={"id": key, "approve": True, "hours": hours}).is_success
+    assert pc.post(BASE+"exchange", json=proof).status_code == 409
+    response = pc.post(BASE+"qmflash/exchange", json=proof)
+    assert "set-cookie" not in response.headers
+    assert response.json()["hours"] == hours
+    token = response.json()["token"]
+    assert token.startswith("qmf_") and token != db.token("admin@corp.com")
+    assert pc.post(BASE+"qmflash/exchange", json=proof).status_code == 409
+    assert pc.post("/api/auth/login", json={"token": token}).status_code != 200
+    with TestClient(app) as client:
+        def call(name, **args):
+            return client.post("/mcp/", headers={"Authorization": "Bearer "+token,
+                "Accept": "application/json, text/event-stream"}, json={"jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": {"name": name, "arguments": args}})
+        assert call("res_admin").status_code == 403
+        assert call("res_release", lease_id="wrong").status_code == 403
+        assert call("res_debug_apply", resource_ids=["x"], confirm=True).status_code == 403
+        result = call("res_serial_targets")
+        assert result.status_code == 200 and '"ports"' in result.text
+        assert mobile.post(BASE+f"sessions/{key}/revoke").is_success
+        assert call("res_serial_targets").status_code == 401
+
+
+def test_qmflash_reject_web_grant(db, pair):
+    proof, key = request_login(pair)
+    pc, mobile = pair
+    assert mobile.post(BASE+"confirm", json={"id": key, "approve": True, "hours": 720}).status_code == 409
+    assert mobile.post(BASE+"confirm", json={"id": key, "approve": True}).is_success
+    assert pc.post(BASE+"qmflash/exchange", json=proof).status_code == 409
