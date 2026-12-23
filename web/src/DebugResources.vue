@@ -1,24 +1,30 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { claimInstruction, creationPayload, idleTcpTarget, nodeOptions, sections } from './debug-resources.mjs'
+import {
+  STATE_TEXT, bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
+  creationPayload, deviceEditPayload, editPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
+  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLocked, rolesFor, sections,
+} from './debug-resources.mjs'
 
 const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
 const emit = defineEmits(['open', 'back'])
 const open = ref(props.detail), creating = ref(false), busy = ref(false)
-const cards = ref([]), resources = ref([]), nodes = ref([]), ids = ref([])
+const cards = ref([]), resources = ref([]), bound = ref([]), uniqueBind = ref(false), nodes = ref([]), ids = ref([])
 const advanced = ref(false)
 const search = ref(''), notes = ref({}), board = ref({}), error = ref(''), conflict = ref(null)
 const focus = ref(''), instruction = ref(null), manual = ref(false), now = ref(Date.now())
 const options = computed(() => nodeOptions(resources.value))
 const groups = computed(() => sections(resources.value, nodes.value, search.value))
 const picked = computed(() => resources.value.filter(r => ids.value.includes(r.resource_id)))
-const powers = computed(() => picked.value.filter(r => r.kind === 'powercom').length)
+const powers = computed(() => powerCount(picked.value))
 const waiting = computed(() => cards.value.filter(c => c.state === 'RESERVED').length)
-const state = { IDLE: '未占用', RESERVED: '等待接入', GRANTED: '使用中', RELEASING: '释放中' }
+const state = STATE_TEXT
 const channels = c => [...c.serial_channels, ...c.power_channels]
 const left = c => Math.max(0, Math.ceil((c.until - now.value) / 60000))
-const locked = r => !ids.value.includes(r.resource_id) && (picked.value.length >= 19 || (r.kind === 'powercom' && powers.value >= 3))
+const locked = r => resourceLocked(r, picked.value, ids.value)
+const pool = computed(() => lookupPool(resources.value, bound.value))
+const cardFocus = ref('')
 const retry = ref(null)
 const failed = r => conflict.value?.node_id === r.node_id && conflict.value.key === r.key
 let heartbeatSeconds = 0
@@ -58,9 +64,12 @@ async function refresh() {
     const data = await props.api('/api/debug/resources')
     if (current !== version) return
     heartbeatSeconds = data.heartbeat_seconds || 0
-    const available = new Set(data.resources.map(r => r.resource_id))
+    const catalog = parseCatalog(data)
+    uniqueBind.value = catalog.unique
+    bound.value = catalog.bound
+    const available = new Set(catalog.available.map(r => r.resource_id))
     const lost = picked.value.filter(r => !available.has(r.resource_id))
-    resources.value = data.resources
+    resources.value = catalog.available
     if (lost.length) {
       error.value = '资源已变化，请重新选择 ' + lost.map(r => r.key).join('、')
       ids.value = ids.value.filter(id => available.has(id))
@@ -98,11 +107,23 @@ const visible = computed(() => cards.value.filter(c => {
   return values.join(' ').toLowerCase().includes(keyword.value.trim().toLowerCase())
 }))
 function availableChannels(c) {
-  return channels(c).map(r => resources.value.find(v =>
-    v.resource_id === r.resource_id || (r.reuse_key && v.reuse_key === r.reuse_key)))
+  return channels(c).map(r => liveChannel(r, pool.value) || (!uniqueBind.value ? liveChannel(r, resources.value) : null))
 }
 function canReuse(c) {
-  return availableChannels(c).every(Boolean)
+  return canReuseCard(c, resources.value, bound.value, uniqueBind.value)
+}
+function reuseBound(row) {
+  const card = locateBoundCard(cards.value, row)
+  if (!card) {
+    error.value = bindingHint(row, cards.value)
+    return
+  }
+  creating.value = false
+  reset()
+  filter.value = 'all'
+  keyword.value = ''
+  cardFocus.value = card.device_id
+  focus.value = card.lease_id || ''
 }
 function dateText(value) {
   return new Date(value).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit',
@@ -115,14 +136,61 @@ async function copyId(c) {
   } catch { ElMessage.warning('请选中卡片上的设备 ID 手动复制') }
 }
 function edit(c) {
-  editor.value = { id: c.device_id, channels: channels(c), changes: {
-    name: c.name, purpose: c.purpose, product: c.product, instructions: c.instructions,
-    labels: Object.fromEntries(channels(c).map(r => [r.resource_id, r.note || ''])),
-  } }
+  const rows = channels(c)
+  const bind = uniqueBind.value && canEditBinding(c, props.admin)
+  const candidates = [...resources.value, ...bound.value.filter(r =>
+    r.identity_changed && r.device_id === c.device_id && r.state !== 'CONFLICT')]
+    .filter(r => c.source !== 'node' || r.node_id === rows[0]?.node_id)
+  editor.value = {
+    id: c.device_id, card: c, bind, original: rows.map(r => r.resource_id),
+    ids: rows.map(r => r.resource_id),
+    pool: bind ? editPool(rows, candidates) : rows,
+    board: Object.fromEntries(rows.filter(r => r.access === 'read_only' || r.role === 'board_id').map(r => [r.resource_id, true])),
+    changes: {
+      name: c.name, purpose: c.purpose, product: c.product, instructions: c.instructions,
+      labels: Object.fromEntries(rows.map(r => [r.resource_id, r.note || ''])),
+    },
+  }
+}
+function editorRows() {
+  return editor.value.pool.filter(r => editor.value.ids.includes(r.resource_id))
+}
+function editorLocked(r) {
+  return resourceLocked(r, editorRows(), editor.value.ids)
+}
+function toggleEdit(r, checked) {
+  if (busy.value || editorLocked(r)) return
+  if (checked) {
+    if (!editor.value.ids.includes(r.resource_id)) editor.value.ids.push(r.resource_id)
+    if (editor.value.changes.labels[r.resource_id] == null) editor.value.changes.labels[r.resource_id] = r.note || ''
+  } else editor.value.ids = editor.value.ids.filter(id => id !== r.resource_id)
 }
 async function save() {
-  const { id, changes } = editor.value
-  await operate('device_edit', { device_id:id, changes }, '设备信息已更新')
+  const current = editor.value
+  const selected = editorRows()
+  const changed = current.bind && (idsChanged(current.original, current.ids) ||
+    selected.some(r => r.kind === 'powercom' && !!current.board[r.resource_id] !== (r.role === 'board_id' || r.access === 'read_only')))
+  if (current.bind && (!selected.length || selected.length > 19 || powerCount(selected) > 3)) {
+    error.value = selected.length ? '最多 19 项资源，其中电源最多 3 路' : '请至少保留一项资源'
+    return
+  }
+  if (changed) {
+    const added = selected.filter(r => !current.original.includes(r.resource_id)).map(r => r.key)
+    const removed = current.card && channels(current.card).filter(r => !current.ids.includes(r.resource_id)).map(r => r.key)
+    try {
+      await ElMessageBox.confirm(
+        ['将更新该设备绑定的资源。',
+          added.length ? '新增 ' + added.join('、') : '',
+          removed.length ? '移除 ' + removed.join('、') : '',
+          '请确认接线、通道角色和板号只读设置。确定继续？'].filter(Boolean).join(' '),
+        '确认变更绑定资源', { type: 'warning', confirmButtonText: '确认变更' })
+    } catch { return }
+  }
+  const labels = labelsFor(current.bind ? current.ids : current.original, current.changes.labels)
+  const payload = deviceEditPayload(current.id, { ...current.changes, labels }, changed ? {
+    resource_ids: current.ids, roles: rolesFor(selected, current.board),
+  } : null)
+  await operate('device_edit', payload, '设备信息已更新')
   if (!error.value) editor.value = null
 }
 async function extendDevice(c, days) {
@@ -161,7 +229,9 @@ async function operate(op, data, msg) {
   } catch (e) {
     error.value = e.message
     conflict.value = e.detail
-    if (op === 'invite' || op === 'apply') {
+    const hint = conflictBindingHint(e.detail, bound.value, cards.value)
+    if (hint) error.value = (error.value ? error.value + ' · ' : '') + hint
+    if (op === 'invite' || op === 'apply' || op === 'device_edit') {
       if (e.code === 'PORT_BUSY' && data.device_id) {
         retry.value = { id: data.device_id, op, target: idleTcpTarget(resources.value, e.detail) }
       }
@@ -335,6 +405,16 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             </template>
           </div>
         </section>
+        <details v-if="bound.length" class="bound">
+          <summary>已绑定资源 {{ bound.length }}</summary>
+          <div v-for="r in bound" :key="r.resource_id" class="resource">
+            <span>{{ r.node_name || r.node_id }} · {{ r.kind === 'powercom' ? 'CH' + r.channel : r.key }}</span>
+            <small>{{ bindingHint(r, cards) }}{{ r.state ? ' · ' + (state[r.state] || r.state) : '' }}</small>
+            <el-button v-if="locateBoundCard(cards, r)" link type="primary" :disabled="busy" @click="reuseBound(r)">
+              {{ r.can_apply ? '查看并复用' : '查看设备' }}
+            </el-button>
+          </div>
+        </details>
       </div>
       <div class="spread bottom">
         <span>已选 {{ picked.length - powers }} 路串口 · {{ powers }} / 3 路电源{{ picked.length >= 19 ? '（已达上限）' : '' }}</span>
@@ -354,7 +434,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
     </div>
     <el-empty v-if="!visible.length" description="暂无匹配的虚拟设备" :image-size="70" />
     <div class="devices">
-      <article v-for="c in visible" :key="c.device_id" :class="{ focus: !!focus && c.lease_id === focus }">
+      <article v-for="c in visible" :key="c.device_id" :class="{ focus: (!!focus && c.lease_id === focus) || (!!cardFocus && c.device_id === cardFocus) }">
           <div class="spread"><strong>{{ c.name }}</strong>
             <el-tag size="small" :type="c.state === 'GRANTED' ? 'warning' : c.state === 'IDLE' ? 'success' : 'info'">{{ state[c.state] }}</el-tag>
           </div>
@@ -384,7 +464,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
               <el-button :disabled="busy || !canReuse(c)" @click="acquire(c,'apply')">自己申请</el-button>
               <el-button v-if="retry?.id === c.device_id && retry.target" type="danger" plain
                 :disabled="busy || !canReuse(c)" @click="acquire(c,retry.op,true)">断开 {{ retry.target.key }} 空闲 TCP 并重试</el-button>
-              <small v-if="!canReuse(c)">资源占用、离线或接线已变化</small>
+              <small v-if="!canReuse(c)">{{ c.binding_conflict ? '存在历史重复绑定，请联系管理员核对接线' : '资源占用、离线或接线已变化' }}</small>
             </template>
             <template v-if="c.owned && c.state === 'GRANTED'">
               <el-button v-if="c.origin === 'web'" type="primary" :disabled="busy" @click="copy(c)">交给同账号 Agent</el-button>
@@ -401,6 +481,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
               <el-button v-if="!c.shared" link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
               <el-button v-if="c.state === 'IDLE'" link type="danger" @click="forget(c)">删除</el-button>
             </template>
+            <el-button v-if="canEditBinding(c, admin) && !c.owns_device" link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
             <el-dropdown v-if="!['RELEASING','IDLE'].includes(c.state) && admin" @command="op => manage(op,c)">
               <el-button text :disabled="busy">更多</el-button>
               <template #dropdown><el-dropdown-menu>
@@ -412,7 +493,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             :model-value="instruction.text" @focus="e => e.target.select()" />
       </article>
     </div>
-    <el-dialog :model-value="!!editor" title="编辑虚拟设备" width="min(540px,95vw)" append-to-body
+    <el-dialog :model-value="!!editor" title="编辑虚拟设备" :width="editor?.bind ? 'min(720px,95vw)' : 'min(540px,95vw)'" append-to-body
       @close="editor = null" :close-on-click-modal="false">
       <el-form v-if="editor" label-position="top" @submit.prevent="save">
         <el-alert v-if="error" :title="error" type="error" @close="error = ''" />
@@ -420,12 +501,31 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
         <el-form-item label="产品"><el-input v-model="editor.changes.product" maxlength="80"/></el-form-item>
         <el-form-item label="用途"><el-input v-model="editor.changes.purpose" maxlength="256"/></el-form-item>
         <el-form-item label="接线与使用说明"><el-input type="textarea" v-model="editor.changes.instructions" maxlength="1024"/></el-form-item>
-        <el-form-item v-for="r in editor.channels" :key="r.resource_id" :label="(r.node_name || r.node_id) + ' · ' + r.key">
-          <el-input v-model="editor.changes.labels[r.resource_id]" placeholder="通道备注" maxlength="80"/>
-        </el-form-item>
+        <template v-if="editor.bind">
+          <p>可保留现有资源，或勾选未绑定资源。最多 3 路电源。变更绑定需确认。</p>
+          <div class="list editor-list">
+            <div v-for="r in editor.pool" :key="r.resource_id" class="resource">
+              <el-checkbox :model-value="editor.ids.includes(r.resource_id)" :disabled="busy || editorLocked(r)"
+                @change="checked => toggleEdit(r, checked)">
+                {{ r.node_name || r.node_id }} · {{ r.kind === 'powercom' ? 'CH' + r.channel : r.key }}
+              </el-checkbox>
+              <small v-if="r.identity_changed">新接线，需核实</small>
+              <template v-if="editor.ids.includes(r.resource_id)">
+                <el-checkbox v-if="r.kind === 'powercom'" :disabled="busy" v-model="editor.board[r.resource_id]" title="禁止写入该通道">板号只读</el-checkbox>
+                <el-input :disabled="busy" v-model="editor.changes.labels[r.resource_id]" placeholder="通道备注" maxlength="80"/>
+              </template>
+            </div>
+          </div>
+          <p>已选 {{ editor.ids.length - powerCount(editorRows()) }} 路串口 · {{ powerCount(editorRows()) }} / 3 路电源</p>
+        </template>
+        <template v-else>
+          <el-form-item v-for="r in editor.pool" :key="r.resource_id" :label="(r.node_name || r.node_id) + ' · ' + r.key">
+            <el-input v-model="editor.changes.labels[r.resource_id]" placeholder="通道备注" maxlength="80"/>
+          </el-form-item>
+        </template>
       </el-form>
       <template #footer><el-button @click="editor = null">取消</el-button>
-        <el-button type="primary" :disabled="busy || !editor?.changes.name.trim()" @click="save">保存</el-button>
+        <el-button type="primary" :disabled="busy || !editor?.changes.name.trim() || (editor?.bind && !editor.ids.length)" @click="save">保存</el-button>
       </template>
     </el-dialog>
   </section>
@@ -448,6 +548,8 @@ h4 { margin:14px 0 6px; font-weight:600 }
 .resource { padding:5px 8px; border-bottom:1px solid var(--el-border-color-lighter) }
 .resource .el-input { width:min(240px,100%) }
 .list { max-height:52vh; overflow:auto; margin-top:10px; overflow-wrap:anywhere }
+.editor-list { max-height:32vh }
+.bound { margin-top:12px }
 .bottom { border-top:1px solid var(--el-border-color); padding-top:12px }
 .bottom .el-button + .el-button { margin-left:8px }
 .devices { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr)); gap:16px; align-items:start }

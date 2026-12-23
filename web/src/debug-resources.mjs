@@ -49,3 +49,145 @@ export function idleTcpTarget(rows, conflict) {
   return rows.find(r => r.kind === 'tcp-com' && r.resource_id === conflict.resource_id &&
     r.node_id === conflict.node_id && r.key === conflict.key)
 }
+
+export const STATE_TEXT = { IDLE: '未占用', RESERVED: '等待接入', GRANTED: '使用中', RELEASING: '释放中', CONFLICT: '历史绑定冲突', IDENTITY_CHANGED: '接线待确认' }
+export const MAX_POWER = 3
+export const MAX_RESOURCES = 19
+
+export function sameResource(a, b) {
+  return !!a && !!b && (a.resource_id === b.resource_id || (a.reuse_key && a.reuse_key === b.reuse_key))
+}
+
+export function parseCatalog(data) {
+  const legacy = Array.isArray(data?.resources) ? data.resources : []
+  const unique = Array.isArray(data?.available_resources) || Array.isArray(data?.bound_resources)
+  return {
+    unique,
+    available: Array.isArray(data?.available_resources) ? data.available_resources : legacy,
+    bound: Array.isArray(data?.bound_resources) ? data.bound_resources : [],
+    cards: Array.isArray(data?.cards) ? data.cards : [],
+  }
+}
+
+export function lookupPool(available, bound) {
+  const rows = []
+  const seen = new Set()
+  for (const r of [...available, ...bound]) {
+    if (!r?.resource_id || seen.has(r.resource_id)) continue
+    seen.add(r.resource_id)
+    rows.push(r)
+  }
+  return rows
+}
+
+export function locateBoundCard(cards, bound) {
+  if (!bound?.device_id) return null
+  return (cards || []).find(c => !c.masked && c.device_id === bound.device_id) || null
+}
+
+export function bindingHint(bound, cards) {
+  const card = locateBoundCard(cards, bound)
+  if (card) return '已绑定到 ' + card.name
+  if (bound?.name) return '已绑定到 ' + bound.name
+  if (bound?.device_id) return '已绑定到 ' + bound.device_id
+  if (bound?.state) return '已绑定虚拟设备（' + (STATE_TEXT[bound.state] || bound.state) + '），当前无权查看'
+  return '已绑定虚拟设备，当前无权查看'
+}
+
+export function canReuseCard(card, available, bound, unique = false) {
+  const channels = [...(card.serial_channels || []), ...(card.power_channels || [])]
+  if (!channels.length) return false
+  if (unique || bound.length) {
+    return channels.every(ch =>
+      bound.some(b => b.state !== "CONFLICT" && b.online !== false && !b.identity_changed && sameResource(b, ch) && (!b.device_id || b.device_id === card.device_id)) ||
+      available.some(r => sameResource(r, ch)))
+  }
+  return channels.every(ch => available.some(r => sameResource(r, ch)))
+}
+
+export function liveChannel(channel, pool) {
+  return pool.find(r => sameResource(r, channel))
+}
+
+export function canEditBinding(card, admin) {
+  return !!card && card.state === 'IDLE' && !card.masked && !card.shared &&
+    (card.owns_device || admin) && !!card.device_expires_at
+}
+
+export function editPool(channels, available) {
+  const rows = []
+  const seen = new Set()
+  for (const r of [...(channels || []), ...(available || [])]) {
+    if (!r?.resource_id || seen.has(r.resource_id)) continue
+    seen.add(r.resource_id)
+    rows.push(r)
+  }
+  return rows
+}
+
+export function idsChanged(before, after) {
+  const a = [...before].sort()
+  const b = [...after].sort()
+  return a.length !== b.length || a.some((id, i) => id !== b[i])
+}
+
+export function powerCount(rows) {
+  return rows.filter(r => r.kind === 'powercom').length
+}
+
+export function resourceLocked(row, selected, selectedIds) {
+  if (selectedIds.includes(row.resource_id)) return false
+  return selected.length >= MAX_RESOURCES || (row.kind === 'powercom' && powerCount(selected) >= MAX_POWER)
+}
+
+export function rolesFor(rows, board = {}) {
+  const roles = {}
+  for (const r of rows) {
+    if (r.kind === 'powercom' && board[r.resource_id] === false && r.role === 'board_id') {
+      roles[r.resource_id] = 'custom'
+    } else if (r.kind === 'powercom' && (board[r.resource_id] || r.role === 'board_id' || r.access === 'read_only')) {
+      roles[r.resource_id] = 'board_id'
+    } else if (r.role) {
+      roles[r.resource_id] = r.role
+    }
+  }
+  return roles
+}
+
+export function labelsFor(ids, notes) {
+  return Object.fromEntries(ids.map(id => [id, (notes[id] || '').trim()]))
+}
+
+export function deviceEditPayload(deviceId, fields, binding) {
+  const changes = {
+    name: fields.name,
+    purpose: fields.purpose,
+    product: fields.product,
+    instructions: fields.instructions,
+    labels: fields.labels,
+  }
+  const payload = { device_id: deviceId, changes }
+  if (binding) {
+    changes.resource_ids = binding.resource_ids
+    changes.roles = binding.roles || {}
+    payload.resource_ids = binding.resource_ids
+    payload.roles = binding.roles || {}
+    payload.confirm = true
+  }
+  return payload
+}
+
+export function conflictBindingHint(detail, bound, cards) {
+  if (!detail || typeof detail !== 'object') return ''
+  const row = bound.find(b => b.resource_id === detail.resource_id) ||
+    bound.find(b => detail.key && b.key === detail.key && b.node_id === detail.node_id)
+  if (row) return bindingHint(row, cards)
+  if (detail.device_id || detail.bound_device_id || detail.name) {
+    return bindingHint({
+      device_id: detail.device_id || detail.bound_device_id,
+      name: detail.name || detail.device_name,
+      state: detail.state,
+    }, cards)
+  }
+  return ''
+}

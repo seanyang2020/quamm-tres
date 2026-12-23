@@ -465,11 +465,18 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     assert available == dict(selected_port, state="available")
     direct = db.call(user, server.res_debug_apply, resource_ids=[row["resource_id"]])
     assert direct["state"] == "GRANTED", direct
-    assert "COM7" in direct["lease"]["name"]
+    assert direct["lease"]["name"] == "kit" and direct["lease"]["device_id"] == did
     assert db.call(user, server.res_release, lease_id=direct["lease"]["lease_id"])["ok"]
     from elsb.debug_cli import payload
     with db.session() as session:
         body = payload([row], request_id="desktop-test-01")
+        from app.domain.catalog import DomainError
+        from app.domain import debug_device
+        with pytest.raises(DomainError) as exc:
+            debug.node_catalog(session, host["node_token"], body)
+        assert exc.value.code == "RESOURCE_ALREADY_BOUND"
+        session.rollback()
+        debug_device.manage(session, db.auth(user), did, "delete")
         created = debug.node_catalog(session, host["node_token"], body)
         assert created["request_id"] == body["request_id"]
         assert created["state"] == "RESERVED" and "COM7" in created["name"]

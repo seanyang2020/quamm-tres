@@ -18,6 +18,7 @@ from app.domain import (
     comres,
     comres_apply,
     debug_device,
+    debug_binding,
     endpoint_update,
     lease_serial,
     node_res,
@@ -104,6 +105,12 @@ def _resource(node, row):
         # A publication can get a new database row on endpoint restart. Only
         # persisted profiles may match across that change, never raw requests.
         item["reuse_key"] = digest(json.dumps(identity[:2] + identity[3:]))[:32]
+        # Keep an additional collision check for a renumbered adapter. This
+        # marker is never sufficient to grant a lease or silently move wiring.
+        ports = control[1].get("ports", {})
+        if isinstance(ports, dict) and sum(isinstance(v, dict) and v.get("port_sn") == fingerprint
+                                           for v in ports.values()) == 1:
+            item["adapter_key"] = digest(json.dumps([node.node_id, fingerprint]))[:32]
     return item
 
 
@@ -338,6 +345,7 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None, 
     guarding = False
     pending = set()
     try:
+        debug_binding.replace(session, lease.device_id, lease.resources)
         _extend_rows(session, lease, selected, True)
         _event(
             session,
@@ -521,7 +529,10 @@ def _create(session, node, payload):
     )
     endpoint_update.require_available(session, nid)
     session.expire_all()
-    selected = _select(_inventory(session, [nid]), payload.get("resource_ids"))
+    inv = _inventory(session, [nid])
+    debug_binding.check_unavailable(session, inv, payload.get("resource_ids"))
+    selected = _select(inv, payload.get("resource_ids"))
+    debug_binding.lookup(session, [r for r, _ in selected])
     name = _describe(selected, payload)
     require(
         not session.query(DebugInvite).filter_by(node_id=nid, name=name).first(),
@@ -560,8 +571,9 @@ def node_catalog(session, token, payload=None):
     groups = session.query(DebugInvite).filter_by(node_id=node.node_id)
     if payload is None:
         inv = _inventory(session, [node.node_id])
+        pool = debug_binding.snapshot(session, inv, node_id=node.node_id)
         return dict(
-            resources=[r for r, _ in inv.values()],
+            resources=pool["available_resources"], **pool,
             devices=[
                 _summary(d, lease)
                 for d, lease in groups.add_entity(DebugLease)
@@ -811,9 +823,15 @@ def mine(session, auth):
 
 def catalog(session, auth, node_id=None, *, management=False):
     inv = _inventory(session, [node_id] if node_id else None)
+    pool = debug_binding.snapshot(session, inv, auth, node_id, management)
     result = dict(
-        resources=[r for r, _ in inv.values()], devices=list(debug_device.idle(session, auth, node_id)), leases=mine(session, auth)
+        **pool, resources=pool["available_resources"], devices=list(debug_device.idle(session, auth, node_id)), leases=mine(session, auth)
     )
+    reusable = {r["device_id"] for r in pool["bound_resources"] if r["can_apply"]}
+    for device in result["devices"]:
+        device["can_apply"] = device["device_id"] in reusable
+        if device["can_apply"]:
+            device["recommended_action"] = dict(tool="res_apply", device_id=device["device_id"])
     if management:
         result["cards"] = []
         result["heartbeat_seconds"] = (
@@ -823,6 +841,12 @@ def catalog(session, auth, node_id=None, *, management=False):
         )
         if auth.is_admin:
             result["managed"] = []
+            for other in session.query(DebugDevice).join(
+                    DebugLease, DebugLease.lease_id == DebugDevice.lease_id
+            ).filter(DebugDevice.principal_id != auth.principal.id,
+                     DebugDevice.expires_at > utcnow(), DebugLease.state.in_(debug_device.IDLE)):
+                result["cards"].append(dict(debug_device.describe(other), owned=False,
+                                            owns_device=False, state="IDLE"))
         pairs = (
             session.query(DebugLease, DebugInvite)
             .outerjoin(DebugInvite, DebugInvite.lease_id == DebugLease.lease_id)
@@ -895,6 +919,11 @@ def catalog(session, auth, node_id=None, *, management=False):
                     )
                 )
         result["cards"].extend(result["devices"])
+        conflicts = {debug_binding.key(r) for r in pool["bound_resources"] if r["state"] == "CONFLICT"}
+        for card in result["cards"]:
+            if any(debug_binding.key(r) in conflicts for r in
+                   card.get("serial_channels", []) + card.get("power_channels", []) if r.get("key")):
+                card["binding_conflict"] = True
     return result
 
 
@@ -993,12 +1022,21 @@ def apply(
     if profile:
         by_key = {row["reuse_key"]: rid for rid, (row, _) in inventory.items() if row.get("reuse_key")}
         resource_ids = [by_key.get(row.get("reuse_key"), row["resource_id"]) for row in profile.resources]
+    if not profile:
+        debug_binding.check_unavailable(session, inventory, resource_ids)
     first = _select(inventory, resource_ids)
+    if not profile:
+        existing = debug_binding.lookup(session, [r for r, _ in first], auth)
+        if existing:
+            return apply(session, auth, device_id=existing, minutes=minutes, web=web,
+                         purpose=purpose, force_tcp_resource_id=force_tcp_resource_id,
+                         confirm=confirm)
     _lock_nodes(session, [r for r, _ in first])
     session.expire_all()
-    selected = _select(
-        _inventory(session, {r["node_id"] for r, _ in first}), resource_ids
-    )
+    refreshed = _inventory(session, {r["node_id"] for r, _ in first})
+    if not profile:
+        debug_binding.check_unavailable(session, refreshed, resource_ids)
+    selected = _select(refreshed, resource_ids)
     force_target = None
     if force_tcp_resource_id is not None:
         force_target = next((row for row, _ in selected if row["kind"] == SERIAL
@@ -1018,7 +1056,7 @@ def apply(
     if profile:
         require(profile.expires_at > utcnow(), "设备已过期")
         name = profile.resources[0]["device_name"]
-        purpose = profile.purpose
+        purpose = purpose or profile.purpose
         # Re-check current controller hints. A renamed Board ID must stay read-only.
         _annotate(selected, {
             "labels": {rid: r.get("note", "") for rid, r in zip(resource_ids, profile.resources)},
@@ -1031,14 +1069,6 @@ def apply(
     else:
         name = _describe(selected, dict(labels={} if labels is None else labels,
                          roles={} if roles is None else roles, request_id=request_id))
-        profile = debug_device.reusable(session, auth, [r for r, _ in selected],
-                                        str(purpose or name)[:256])
-        if profile:
-            device_id = profile.device_id
-            name = profile.resources[0]["device_name"]
-            for row, _ in selected:
-                row["device_name"] = name
-
     now = utcnow()
     ttl = (
         min(minutes or 30, int(get_runtime_value(session, "lease_max_minutes")))
@@ -1280,7 +1310,9 @@ def _close(session, lease, actor, state):
     profile = session.get(DebugDevice, lease.device_id)
     # Returning a lease does not revoke the owner's reusable configuration.
     if not profile and lease.state == LeaseState.GRANTED and state != LeaseState.FORCED:
-        debug_device.remember(session, lease)
+        profile = debug_device.remember(session, lease)
+    if not profile:
+        debug_binding.drop(session, lease.device_id)
     lease.state = state
     lease.handoff_until = lease.handoff_hash = None
     for b in session.query(WireLogPortBinding).filter_by(allocated_by=_owner(lease)):
@@ -1373,6 +1405,8 @@ def sweep(session):
     # Do not cancel a valid lease when its reusable configuration expires.
     session.flush()
     busy = session.query(DebugLease.lease_id).filter(DebugLease.state.in_(debug_device.BUSY))
-    session.query(DebugDevice).filter(DebugDevice.expires_at <= now,
-        ~DebugDevice.lease_id.in_(busy)).delete(synchronize_session=False)
+    for expired in session.query(DebugDevice).filter(DebugDevice.expires_at <= now,
+            ~DebugDevice.lease_id.in_(busy)).with_for_update():
+        debug_binding.drop(session, expired.device_id)
+        session.delete(expired)
     session.commit()

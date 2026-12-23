@@ -270,8 +270,14 @@ def targets(session, auth, include_catalog=False):
             except DomainError:
                 continue  # A revoked or remapped UART is no longer a choice.
             add(item, "owned")
-    for item, _ in debug._inventory(session).values():
+    pool = debug.debug_binding.snapshot(session, debug._inventory(session), auth)
+    for item in pool["available_resources"]:
         add(item, "available")
+    # A scoped QMFlash grant may only reuse a single UART, never acquire extra channels.
+    sizes = Counter(r.get("device_id") for r in pool["bound_resources"])
+    for item in pool["bound_resources"]:
+        if item["can_apply"] and sizes[item["device_id"]] == 1:
+            add(item, "available")
     counts = Counter(r["endpoint"] for r in rows)
     result = {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
                             key=lambda r: (r["node_name"] or "", r["node_id"], r["com"]))}

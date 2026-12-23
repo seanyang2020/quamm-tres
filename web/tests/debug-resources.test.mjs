@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { claimInstruction, creationPayload, idleTcpTarget, nodeOptions, sections } from '../src/debug-resources.mjs'
+import {
+  bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
+  creationPayload, deviceEditPayload, editPool, idsChanged, idleTcpTarget, labelsFor,
+  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLocked,
+  rolesFor, sections,
+} from '../src/debug-resources.mjs'
 
 const rows = ['n1', 'n2', 'n3'].flatMap(node_id => [
   { node_id, node_name: 'desk', kind: 'tcp-com', key: 'COM3', resource_id: node_id + 's' },
@@ -48,4 +53,87 @@ test('shared invitation uses the recipient account without transferring device o
   assert.match(text, /res_debug_claim.*DBG-123.*one-time/)
   assert.match(text, /自己的 TRES 凭据/)
   assert.doesNotMatch(text, /res_debug_device_renew|res_debug_accept/)
+})
+
+const boundRow = {
+  ...rows[0], device_id: 'DBG-1', name: 'kit', can_apply: true, state: 'IDLE',
+}
+
+test('create catalog prefers available_resources and falls back to resources', () => {
+  const unique = parseCatalog({
+    resources: rows, available_resources: [rows[1]], bound_resources: [boundRow], cards: [],
+  })
+  assert.equal(unique.unique, true)
+  assert.deepEqual(unique.available, [rows[1]])
+  assert.equal(unique.bound[0].device_id, 'DBG-1')
+  const legacy = parseCatalog({ resources: rows })
+  assert.equal(legacy.unique, false)
+  assert.deepEqual(legacy.available, rows)
+  assert.deepEqual(legacy.bound, [])
+  assert.deepEqual(parseCatalog({ available_resources: [] }).available, [])
+})
+
+test('bound resources locate a visible card and hide occupancy without permission', () => {
+  const cards = [{ device_id: 'DBG-1', name: 'kit', masked: false, state: 'IDLE' }]
+  assert.equal(locateBoundCard(cards, boundRow).device_id, 'DBG-1')
+  assert.equal(bindingHint(boundRow, cards), '已绑定到 kit')
+  assert.equal(locateBoundCard(cards, { ...boundRow, device_id: null, name: null }), null)
+  assert.match(bindingHint({ ...boundRow, device_id: null, name: null, state: 'GRANTED' }, cards), /无权查看/)
+  assert.equal(locateBoundCard([{ device_id: 'DBG-1', masked: true }], boundRow), null)
+})
+
+test('idle reuse uses bound membership for the same device', () => {
+  const card = { device_id: 'DBG-1', serial_channels: [rows[0]], power_channels: [] }
+  assert.equal(canReuseCard(card, [rows[1]], [boundRow]), true)
+  assert.equal(canReuseCard(card, [rows[1]], [{ ...boundRow, device_id: 'DBG-9' }]), false)
+  assert.equal(canReuseCard(card, rows, []), true)
+  assert.equal(canReuseCard(card, [rows[1]], []), false)
+  assert.equal(canReuseCard(card, [rows[1]], [boundRow], true), true)
+  assert.equal(lookupPool([rows[1]], [boundRow]).length, 2)
+})
+
+test('idle owner or admin may edit bindings from current plus unbound resources', () => {
+  assert.equal(canEditBinding({ state: 'IDLE', owns_device: true, device_expires_at: 'x' }, false), true)
+  assert.equal(canEditBinding({ state: 'IDLE', owns_device: false, device_expires_at: 'x' }, true), true)
+  assert.equal(canEditBinding({ state: 'GRANTED', owns_device: true, device_expires_at: 'x' }, true), false)
+  assert.equal(canEditBinding({ state: 'IDLE', owns_device: false, device_expires_at: 'x' }, false), false)
+  const pool = editPool([rows[0]], [rows[1], rows[2]])
+  assert.deepEqual(pool.map(r => r.resource_id), ['n1s', 'n1p', 'n2s'])
+})
+
+test('resource edits keep notes and submit full ids, roles, labels and confirm', () => {
+  const selected = [rows[0], rows[1]]
+  const payload = deviceEditPayload('DBG-1', {
+    name: 'kit', purpose: 'debug', product: '', instructions: 'keep',
+    labels: labelsFor(['n1s', 'n1p'], { n1s: ' console ', n1p: 'board' }),
+  }, {
+    resource_ids: selected.map(r => r.resource_id),
+    roles: rolesFor(selected, { n1p: true }),
+  })
+  assert.deepEqual(payload.changes.resource_ids, ['n1s', 'n1p'])
+  assert.deepEqual(payload.resource_ids, ['n1s', 'n1p'])
+  assert.equal(payload.confirm, true)
+  assert.deepEqual(payload.changes.roles, { n1p: 'board_id' })
+  assert.deepEqual(payload.roles, { n1p: 'board_id' })
+  assert.deepEqual(payload.changes.labels, { n1s: 'console', n1p: 'board' })
+  assert.equal(payload.changes.name, 'kit')
+  assert.equal(payload.changes.purpose, 'debug')
+  assert.equal(idsChanged(['n1s'], ['n1s']), false)
+  assert.equal(idsChanged(['n1s'], ['n1s', 'n1p']), true)
+})
+
+test('edit locks extra power after three channels and conflict names the bound device', () => {
+  const powers = ['a', 'b', 'c'].map(id => ({ resource_id: id, kind: 'powercom' }))
+  assert.equal(powerCount(powers), 3)
+  assert.equal(resourceLocked({ resource_id: 'd', kind: 'powercom' }, powers, ['a', 'b', 'c']), true)
+  assert.equal(resourceLocked({ resource_id: 's', kind: 'tcp-com' }, powers, ['a', 'b', 'c']), false)
+  assert.equal(
+    conflictBindingHint({ resource_id: 'n1s' }, [boundRow], [{ device_id: 'DBG-1', name: 'kit' }]),
+    '已绑定到 kit',
+  )
+  const meta = deviceEditPayload('DBG-1', {
+    name: 'kit', purpose: 'debug', product: 'p', instructions: '', labels: { n1s: '' },
+  })
+  assert.equal(meta.confirm, undefined)
+  assert.equal(meta.changes.resource_ids, undefined)
 })

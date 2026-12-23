@@ -138,4 +138,11 @@ def init_db() -> None:
     """建表（幂等）。"""
     from app import models  # noqa: F401 确保模型注册到 Base
 
-    Base.metadata.create_all(bind=get_engine())
+    engine = get_engine()
+    if engine.dialect.name == "sqlite":
+        # The API and worker can start together on an existing installation.
+        with engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            Base.metadata.create_all(bind=conn)
+    else:
+        Base.metadata.create_all(bind=engine)

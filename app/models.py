@@ -1194,3 +1194,16 @@ class DebugDevice(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(), index=True)
     purpose: Mapped[str] = mapped_column(String(256))
     resources: Mapped[list] = mapped_column(JSON)
+
+
+class DebugResourceBinding(Base):
+    """One physical channel per row. Only legacy overlaps can have contenders."""
+    __tablename__ = "debug_resource_binding"
+    resource_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(32), index=True)
+    node_id: Mapped[str] = mapped_column(String(64), index=True)
+    resource_kind: Mapped[str] = mapped_column(String(24))
+    resource_identity: Mapped[dict] = mapped_column(JSON)
+    conflicts: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime())
+    updated_at: Mapped[datetime] = mapped_column(DateTime())

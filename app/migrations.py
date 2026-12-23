@@ -304,6 +304,10 @@ def migrate(session: Session) -> None:
     _backfill_comres_tombstones(session)
     _migrate_product_type_flash_unified(session)
     _ensure_firmware_baseline_table(session)
+    if "debug_resource_binding" in inspect(session.get_bind()).get_table_names():
+        from app.domain.debug_binding import backfill
+        backfill(session)
+        session.commit()
 
 
 def _ensure_firmware_baseline_table(session: Session) -> None:

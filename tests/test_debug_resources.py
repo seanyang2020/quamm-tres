@@ -110,7 +110,7 @@ def test_publish_apply_handoff(session, client, db, setup_debug):
         for row in session.query(PowerResLease)
     )
     debug.release(session, auth, lid)
-    assert len(debug.catalog(session, auth)["resources"]) == 5
+    assert len(debug.catalog(session, auth)["available_resources"]) == 1
     assert not debug.node_catalog(session, node["node_token"])["devices"]
 
 
@@ -455,7 +455,7 @@ def test_cross_node_limit_and_compensation(session, setup_debug, monkeypatch):
     monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: {"ok": True})
     debug.sweep(session)
     assert session.get(DebugLease, lid).state == "RELEASED"
-    assert len(debug.catalog(session, auth)["resources"]) == 7
+    assert len(debug.catalog(session, auth)["available_resources"]) == 5
 
 
 def test_debug_busy_reason_only_for_requested_port(monkeypatch):
@@ -514,7 +514,7 @@ def test_desktop_and_web_race_one_group(session, db, setup_debug):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         states = list(pool.map(create, [True, False]))
-    assert "DEBUG_CONFLICT" in states
+    assert "RESOURCE_ALREADY_BOUND" in states
     lease = debug.active(session).one()
     assert lease.state in states and set(debug._ids(lease.resources)) == set(
         resource_ids
@@ -654,7 +654,7 @@ def test_device_lifetime_and_reuse(session, setup_debug, client, db):
     card, = debug.catalog(session, auth)["devices"]
     assert card["device_id"] == did and card["state"] == "IDLE"
     assert not debug.catalog(session, other)["devices"]
-    assert set(ids) <= set(debug._ids(debug.catalog(session, auth)["resources"]))
+    assert set(ids) <= set(debug._ids(debug.catalog(session, auth)["bound_resources"]))
     with pytest.raises(DomainError):
         debug.apply(session, other, device_id=did)
     debug_device.manage(session, auth, did, "edit", name="bench", product="dev", purpose="check",
@@ -1024,9 +1024,12 @@ def test_same_resources_reuse_preserves_name_history_and_owner(session, setup_de
     assert cycle() == did
     assert session.get(DebugDevice, did).resources[0]["device_name"] == "我的工位"
     assert session.query(DebugLease).filter_by(device_id=did, state="RELEASED").count() == 2
-    assert cycle(purpose="different") != did
-    assert cycle(labels={ids[0]: "不同接线"}) != did
-    assert cycle(actor=guest) != did
+    assert cycle(purpose="different") == did
+    assert cycle(labels={ids[0]: "不同接线"}) == did
+    with pytest.raises(DomainError) as exc:
+        cycle(actor=guest)
+    assert exc.value.code == "RESOURCE_ALREADY_BOUND"
+    assert did not in str(exc.value) and "device_id" not in exc.value.detail
 
 
 def test_partial_guard_rejection_compensates_only_touched_node(session, setup_debug, monkeypatch):
@@ -1077,4 +1080,104 @@ def test_releasing_requires_ack_or_expiry(session, setup_debug, client, db, monk
     debug.sweep(session)
     assert lease.state == "RELEASED"
     assert session.get(DebugDevice, did) is not None
-    assert ids[0] in debug._ids(debug.catalog(session, auth)["resources"])
+    assert ids[0] in debug._ids(debug.catalog(session, auth)["bound_resources"])
+
+
+def test_persistent_global_binding_and_privacy(session, setup_debug, guest):
+    from app.domain import debug_device
+    node, owner = setup_debug
+    ids = debug._ids(debug.catalog(session, owner)["available_resources"])
+    did = debug.apply(session, owner, ids[:2])["lease"]["device_id"]
+    lid = debug.active(session).one().lease_id
+    debug.release(session, owner, lid)
+    debug_device.manage(session, owner, did, "edit", name="private bench", labels={ids[0]: "secret"})
+    for attempt in [ids[:1], ids[1:3], ids[:3]]:
+        with pytest.raises(DomainError) as denied:
+            debug.apply(session, owner, attempt)
+        assert denied.value.code == "RESOURCE_ALREADY_BOUND"
+        assert denied.value.detail["device_id"] == did
+    pool = debug.catalog(session, guest)
+    assert len(pool["bound_resources"]) == 2
+    assert all("device_id" not in r and not r["can_apply"] for r in pool["bound_resources"])
+    assert "private bench" not in str(pool) and "secret" not in str(pool)
+    assert ids[2] in debug._ids(pool["available_resources"])
+    with pytest.raises(DomainError) as denied:
+        debug.node_catalog(session, node["node_token"], {"resource_ids": ids[1:3]})
+    assert denied.value.code == "RESOURCE_ALREADY_BOUND"
+    debug_device.manage(session, owner, did, "delete")
+    assert set(debug._ids(debug.catalog(session, guest)["available_resources"])) == set(ids)
+    assert session.get(DebugLease, lid).state == "RELEASED"
+
+
+def test_legacy_overlap_backfill_fails_closed(session, setup_debug, guest):
+    from app.domain import debug_binding, debug_device
+    from app.models import DebugResourceBinding, DebugDevice
+    _, owner = setup_debug
+    did, rid = _idle_device(session, owner)
+    profile = session.get(DebugDevice, did)
+    previous = session.get(DebugLease, profile.lease_id)
+    other = "DBG-legacy"
+    session.add(DebugLease(lease_id="DL-legacy", device_id=other, principal_id=guest.principal.id,
+        credential_id=guest.credential.id, origin="agent", purpose="legacy", state="RELEASED",
+        resources=previous.resources, created_at=utcnow(), last_heartbeat_at=utcnow(), expires_at=utcnow()))
+    session.add(DebugDevice(device_id=other, lease_id="DL-legacy", principal_id=guest.principal.id,
+        resources=profile.resources, expires_at=profile.expires_at, purpose="legacy"))
+    session.query(DebugResourceBinding).delete()
+    session.commit()
+    for _ in range(2):
+        debug_binding.backfill(session)
+        session.commit()
+    assert set(debug_binding.ids(session.query(DebugResourceBinding).one())) == {did, other}
+    assert debug.catalog(session, owner)["bound_resources"][0]["state"] == "CONFLICT"
+    with pytest.raises(DomainError, match="已绑定"):
+        debug.apply(session, owner, device_id=did)
+    session.rollback()
+    debug_device.manage(session, guest, other, "delete")
+    assert debug.apply(session, owner, [rid])["lease"]["device_id"] == did
+    assert session.get(DebugLease, "DL-legacy").state == "RELEASED"
+
+
+def test_concurrent_create_one_winner(db, session, setup_debug, guest):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app.models import DebugDevice, DebugResourceBinding
+    node, owner = setup_debug
+    rid = debug.catalog(session, owner)["available_resources"][0]["resource_id"]
+    barrier = Barrier(2)
+    session.commit()
+
+    def create():
+        with db.session() as current:
+            barrier.wait(timeout=5)
+            try:
+                debug.node_catalog(current, node["node_token"], dict(resource_ids=[rid]))
+                return "ok"
+            except DomainError as exc:
+                return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: create(), range(2)))
+    assert outcomes.count("ok") == 1
+    assert session.query(DebugResourceBinding).count() == 1
+    assert session.query(DebugDevice).count() == 0
+    assert debug.active(session).one().state == "RESERVED"
+
+
+def test_renumbered_adapter_requires_explicit_rewire(session, setup_debug, monkeypatch):
+    from app.domain import debug_device
+    node, auth = setup_debug
+    monkeypatch.setattr(lease_serial, "_control",
+                        lambda n, com, ep: ("same", {"ports": {com: {"port_sn": "same"}}}))
+    did, rid = _idle_device(session, auth)
+    port = session.query(WireLogPortBinding).one()
+    port.com_name = "COM22"
+    session.commit()
+    pool = debug.catalog(session, auth)
+    assert not any(r["kind"] == debug.SERIAL for r in pool["available_resources"])
+    changed = next(r for r in pool["bound_resources"] if r["state"] == "IDENTITY_CHANGED")
+    assert changed["resource_id"] != rid
+    with pytest.raises(DomainError):
+        debug.apply(session, auth, [changed["resource_id"]])
+    session.rollback()
+    debug_device.manage(session, auth, did, "edit", resource_ids=[changed["resource_id"]], confirm=True)
+    assert debug.apply(session, auth, device_id=did)["serial_channels"][0]["key"] == "COM22"

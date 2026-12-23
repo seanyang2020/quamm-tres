@@ -34,6 +34,8 @@ def _domain_http(fn, *args, **kwargs):
         code = e.code or ""
         if "UNAUTHORIZED" in code or "RETIRED" in code:
             status = 401
+        elif code == "RESOURCE_ALREADY_BOUND":
+            status = 409
         elif "NOT_FOUND" in code:
             status = 404
         else:

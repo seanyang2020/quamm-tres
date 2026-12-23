@@ -1296,7 +1296,16 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
         if operation in ("device_extend", "device_edit", "device_delete"):
             from app.domain import debug_device
             changes = payload.get("changes", {})
-            if not isinstance(changes, dict) or not set(changes) <= {"name", "purpose", "instructions", "product", "labels"}:
+            allowed = {"name", "purpose", "instructions", "product", "labels"}
+            if operation == "device_edit":
+                allowed |= {"resource_ids", "roles", "confirm"}
+                if not isinstance(changes, dict):
+                    raise HTTPException(400, "无效的虚拟设备字段")
+                changes = dict(changes)
+                for key in ("resource_ids", "roles", "confirm"):
+                    if key not in changes and key in payload:
+                        changes[key] = payload[key]
+            if not isinstance(changes, dict) or not set(changes) <= allowed:
                 raise HTTPException(400, "无效的虚拟设备字段")
             return debug_device.manage(session, auth, payload.get("device_id"),
                                        operation[7:], payload.get("minutes"), **changes)
@@ -1336,7 +1345,7 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
             return debug.release(session, auth, lid, web=True)
         raise HTTPException(404, "未知操作")
     except DomainError as exc:
-        if exc.code in ("DEBUG_CONFLICT", "PORT_BUSY", "POWER_BUSY", "DEBUG_BUSY", "PORT_CHANGED", "POWER_NOT_AVAILABLE"):
+        if exc.code in ("RESOURCE_ALREADY_BOUND", "CONFIRM_REQUIRED", "DEBUG_CONFLICT", "PORT_BUSY", "POWER_BUSY", "DEBUG_BUSY", "PORT_CHANGED", "POWER_NOT_AVAILABLE"):
             raise HTTPException(409, detail={"code": exc.code, "message": exc.message, "detail": exc.detail}) from exc
         raise _domain_http(exc)
 

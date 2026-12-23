@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import time
 from datetime import timedelta
 
 import pytest
@@ -403,7 +402,10 @@ def test_online_null_not_bool_coerced(session):
 
 # ---- change_log -------------------------------------------------------------
 
-def test_change_log_device_lost_recover_and_conflict(session):
+@pytest.mark.parametrize("interval", [0.05, 1.05])
+def test_change_log_device_lost_recover_and_conflict(session, monkeypatch, interval):
+    now = utcnow()
+    monkeypatch.setattr(powerres, "utcnow", lambda: now)
     node = wirelog.provision_host(session, display_name="abs-ev", operator="t")
     nid = node["node_id"]
     powerres.sync_inventory(session, nid, [{
@@ -413,7 +415,7 @@ def test_change_log_device_lost_recover_and_conflict(session):
             "ch": 1, "endpoint": "tcp://127.0.0.1:9901", "state": "on",
         }],
     }])
-    time.sleep(1.05)
+    now += timedelta(seconds=interval)
     # ok → absent + state=on → lost + conflict
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",
@@ -443,7 +445,7 @@ def test_change_log_device_lost_recover_and_conflict(session):
     assert "power_device_lost" in events
     assert "power_state_conflict" in events
 
-    time.sleep(1.05)
+    now += timedelta(seconds=interval)
     # absent → ok → recover
     powerres.sync_inventory(session, nid, [{
         "id": "relay1",

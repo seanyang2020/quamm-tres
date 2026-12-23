@@ -394,14 +394,14 @@ def res_apply(
 
 @mcp.tool()
 def res_debug_resources(node_id: str | None = None) -> dict:
-    """查串口、电源和本人调试租约。devices 是已保存的空闲配置，按 device_id 调用 res_apply 复用。私有设备凭码 res_debug_claim。"""
+    """先查 devices，优先 res_apply(device_id=...)。available_resources 才可新建，bound_resources 已绑定，禁止绕过绑定。devices 是已保存的空闲配置，按 device_id 调用 res_apply 复用。私有设备凭码 res_debug_claim。"""
     from app.domain import debug
     return _guard(debug.catalog, node_id)
 
 
 @mcp.tool()
 def res_debug_apply(resource_ids: list[str], purpose: str = "", expected_minutes: int | None = None, labels: dict[str, str] | None = None, roles: dict[str, str] | None = None, force_tcp_resource_id: str | None = None, confirm: bool = False) -> dict:
-    """按 res_debug_resources 资源 ID 申请最多两个节点的组合。仅当 busy_reason=tcp_idle 且用户明确同意断开时，传入该串口的 force_tcp_resource_id 和 confirm=True。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
+    """优先 res_apply 复用设备。仅未绑定资源可组合创建，最多两个节点。本人完整匹配自动复用，部分匹配或他人绑定须按提示申请原设备或凭码认领。仅当 busy_reason=tcp_idle 且用户明确同意断开时，传入该串口的 force_tcp_resource_id 和 confirm=True。用 res_heartbeat、res_renew 和 res_release 统一管理。"""
     from app.domain import debug
     return _guard(debug.apply, resource_ids=resource_ids, purpose=purpose, minutes=expected_minutes, labels=labels, roles=roles, force_tcp_resource_id=force_tcp_resource_id, confirm=confirm)
 
@@ -416,10 +416,14 @@ def res_debug_device_renew(device_id: str, extra_minutes: int = 4320) -> dict:
 @mcp.tool()
 def res_debug_device_edit(device_id: str, name: str | None = None, purpose: str | None = None,
                           product: str | None = None, instructions: str | None = None,
-                          labels: dict[str, str] | None = None) -> dict:
-    """编辑本人虚拟设备名称、用途、产品、接线说明及按 resource_id 指定的通道备注。"""
+                          labels: dict[str, str] | None = None, resource_ids: list[str] | None = None,
+                          roles: dict[str, str] | None = None, confirm: bool = False) -> dict:
+    """编辑本人虚拟设备名称、用途、产品、接线说明及按 resource_id 指定的通道备注。空闲时可提交完整 resource_ids 并 confirm=True 变更接线。"""
     from app.domain import debug_device
-    fields = dict(name=name, purpose=purpose, product=product, instructions=instructions, labels=labels)
+    fields = dict(name=name, purpose=purpose, product=product, instructions=instructions, labels=labels, roles=roles)
+    if resource_ids is not None:
+        fields["resource_ids"] = resource_ids
+        fields["confirm"] = confirm
     return _guard(debug_device.manage, device_id, "edit", **{k: v for k, v in fields.items() if v is not None})
 
 

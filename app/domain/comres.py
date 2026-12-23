@@ -2222,6 +2222,9 @@ def _wired_observation(port):
 
 def _register_wired_observation(session, b, port, card, busy):
     # 接线身份不写入全局唯一的 Device.mac / sn，也不把板内网 IP 自动当成 ADB。
+    from app.domain.debug_binding import serial_bound
+    if not b.bound_device_id and serial_bound(session, b):
+        return "virtual_device"
     usb = str(port.get("usb_serial") or "").strip()
     origin = dict(node_id=b.node_id, com_name=b.com_name, usb_serial=usb)
     scope = json.dumps([origin, card["mac"]], sort_keys=True).encode()
@@ -2472,6 +2475,9 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
     """
     # 1.2.0：节点已 detach 的口不自动占位/建档（heartbeat 不清标记；register 才清）
     from app.domain import node_res as node_res_svc
+    from app.domain.debug_binding import serial_bound
+    if not binding.bound_device_id and serial_bound(session, binding):
+        return dict(basis="virtual_device", device_id=None, allocated=False, bound=True)
     if node_res_svc.is_tcp_com_detached(binding):
         return {
             "basis": "detached_by_node",

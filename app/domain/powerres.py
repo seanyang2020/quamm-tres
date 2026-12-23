@@ -887,6 +887,17 @@ def _merge_change_row(
         .first()
     )
     if row is not None:
+        # Health transitions are historical evidence. A rapid recovery or
+        # another update must not overwrite the last lost/conflict event.
+        try:
+            prior = json.loads(row.payload_json or "{}")
+        except ValueError:
+            prior = {}
+        if isinstance(prior, dict) and prior.get("event") in (
+            "power_device_lost", "power_device_recover", "power_state_conflict"
+        ):
+            row = None
+    if row is not None:
         row.op = op
         row.payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         row.created_at = now
