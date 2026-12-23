@@ -262,13 +262,17 @@ def targets(session, auth, include_catalog=False):
     result = {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
                             key=lambda r: (r["node_name"] or "", r["node_id"], r["com"]))}
     if include_catalog:
-        result["stations"] = _stations(session, authorized, result["ports"], counts)
+        result["stations"] = _stations(session, auth, authorized, result["ports"], counts)
     return result
 
 
-def _stations(session, authorized, ports, counts):
+def _stations(session, auth, authorized, ports, counts):
     """Display-only inventory. Blocked ports never expose endpoints or grant IDs."""
-    from app.models import WireLogPortBinding, PowerResInventory
+    from app.domain import debug
+    from app.models import WireLogPortBinding, PowerResInventory, DebugLease
+    mine = {debug._owner(lease): lease for lease in session.query(DebugLease).filter(
+        DebugLease.principal_id == auth.principal.id,
+        DebugLease.state.in_((*LeaseState.ACTIVE, "RELEASING")))}
     stations = {}
     usable = {(p["node_id"], p["com"]) for p in ports}
     for node in session.query(WireLogNode):
@@ -286,7 +290,12 @@ def _stations(session, authorized, ports, counts):
         if not b.com_name or key in seen or b.health_state == "superseded":
             continue
         seen.add(key)
-        if not station["online"]:
+        owned = mine.get(b.allocated_by)
+        if owned and owned.state == "RELEASING":
+            reason = "我的租约释放中，等待端侧确认"
+        elif owned and owned.state == LeaseState.GRANTED and owned.credential_id != auth.credential.id:
+            reason = "本账号其他凭据持有，请切换到申请时的凭据"
+        elif not station["online"]:
             reason = "工位离线"
         elif (b.node_id, b.com_name.casefold()) in relays:
             reason = "电源控制口"

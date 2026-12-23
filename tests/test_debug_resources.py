@@ -933,3 +933,23 @@ def test_device_survives_only_same_adapter_republication(session, setup_debug, m
     row, = grant["serial_channels"]
     assert row["note"] == "console" and row["resource_id"] != rid
     assert grant["lease"]["device_id"] == did
+
+
+def test_own_debug_port_unavailable_reasons(session, setup_debug):
+    from types import SimpleNamespace
+    node, auth = setup_debug
+    serial = next(i for i in debug.catalog(session, auth)["resources"] if i["kind"] == debug.SERIAL)
+    data = debug.apply(session, auth, [serial["resource_id"]])
+    lease = session.get(DebugLease, data["lease"]["lease_id"])
+
+    def reason(as_user):
+        info = lease_serial.targets(session, as_user, include_catalog=True)
+        assert not any(p["com"] == serial["com"] for p in info["ports"])
+        return next(p["reason"] for n in info["stations"] if n["node_id"] == serial["node_id"]
+                    for p in n["blocked"] if p["com"] == serial["com"])
+
+    other_key = AuthContext(auth.principal, SimpleNamespace(id=-1), auth.email, False)
+    assert "其他凭据" in reason(other_key)
+    lease.state = "RELEASING"
+    session.flush()
+    assert "释放中" in reason(auth)
