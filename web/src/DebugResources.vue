@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { claimInstruction, creationPayload, nodeOptions, sections } from './debug-resources.mjs'
 
-const props = defineProps({ detail: Boolean, admin: Boolean, api: { type: Function, required: true } })
+const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
 const emit = defineEmits(['open', 'back'])
 const open = ref(props.detail), creating = ref(false), busy = ref(false)
 const cards = ref([]), resources = ref([]), nodes = ref([]), ids = ref([])
@@ -85,7 +85,7 @@ function back() {
   creating.value = false
   reset()
 }
-const filter = ref('all'), keyword = ref(''), editor = ref(null)
+const filter = ref('all'), keyword = ref(props.initialSearch || ''), editor = ref(null)
 const idle = computed(() => cards.value.filter(c => c.state === 'IDLE').length)
 const visible = computed(() => cards.value.filter(c => {
   if (filter.value !== 'all' && c.state !== filter.value) return false

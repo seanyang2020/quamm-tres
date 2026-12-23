@@ -46,6 +46,7 @@ from app.models import (
     Credential,
     Device,
     DeviceSerialPort,
+    DebugLease,
     FlashJob,
     Lease,
     Notice,
@@ -1133,6 +1134,43 @@ def _batch_lease_caps_summaries(
         return {}
 
 
+def _debug_occupancy(session: Session, identity: web_auth.WebIdentity):
+    """Only expose scheduling fields, never invitation codes or control endpoints."""
+    from app.domain.debug import POWER, SERIAL
+
+    q = (
+        session.query(DebugLease, Principal, Credential)
+        .outerjoin(Principal, Principal.id == DebugLease.principal_id)
+        .outerjoin(Credential, Credential.id == DebugLease.credential_id)
+        .filter(DebugLease.state.in_([*LeaseState.ACTIVE, "RELEASING"]),
+                DebugLease.expires_at > utcnow())
+        .order_by(DebugLease.created_at.desc())
+    )
+    if identity.role != "admin":
+        q = q.filter(DebugLease.principal_id == identity.principal_id)
+    for lease, owner, cred in q:
+        rows = lease.resources
+        email = owner.email if owner else None
+        yield {
+            "virtual": True,
+            "lease_id": lease.lease_id,
+            "device_id": lease.device_id,
+            "display_name": rows[0].get("device_name") or lease.device_id,
+            "device_model": "虚拟设备",
+            "state": lease.state,
+            "email": email,
+            "name": (_contact_name(session, email) or owner.name) if owner else "等待认领",
+            "purpose": lease.purpose,
+            "expires_at": _iso(lease.expires_at),
+            "agent_label": cred.agent_label if cred and lease.origin == "agent" else None,
+            "origin": lease.origin,
+            "coms": [{k: r.get(k) for k in ("com", "slot", "role", "baud", "node_name")}
+                     for r in rows if r["kind"] == SERIAL],
+            "powercom": [{k: r.get(k) for k in ("power_dev", "channel", "label", "node_name")}
+                         for r in rows if r["kind"] == POWER],
+        }
+
+
 @router.get("/leases")
 def leases(
     identity: web_auth.WebIdentity | None = Depends(web_auth.optional_identity),
@@ -1210,6 +1248,8 @@ def leases(
                 "origin": getattr(l, "origin", None) or "agent",
             }
         )
+    if isinstance(identity, web_auth.WebIdentity):
+        out.extend(_debug_occupancy(session, identity))
     return out
 
 

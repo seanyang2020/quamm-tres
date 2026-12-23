@@ -633,3 +633,35 @@ def test_upgrade_preserves_claimed_device_on_timeout(session, setup_debug):
     card, = debug.catalog(session, auth)["devices"]
     assert card["device_id"] == grant["device_id"]
     assert card["state"] == "IDLE"
+
+
+def test_virtual_scheduling_visibility_and_release(session, setup_debug, client, db):
+    from app import web_auth
+    from app.api.router import leases
+
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"])[:3]
+    pending = debug.node_catalog(session, node["node_token"], dict(resource_ids=ids))
+    did = pending["device_id"]
+    owner = web_auth.WebIdentity(auth.email, None, "user", auth.principal.id, auth.credential.id)
+    stranger = web_auth.WebIdentity("other@test.com", None, "user", -1, -1)
+
+    def visible(identity):
+        return [r for r in leases(identity, session) if r.get("virtual")]
+
+    client.cookies.update(_cookie(db, True))
+    reserved, = client.get("/api/leases").json()
+    assert reserved["state"] == "RESERVED" and reserved["device_id"] == did
+    assert pending["claim_code"] not in str(reserved)
+    assert not visible(owner)
+    grant = debug.claim(session, auth, did, pending["claim_code"], "TestAgent/1")
+    row, = visible(owner)
+    assert row["device_id"] == did and row["lease_id"] == grant["lease"]["lease_id"]
+    assert row["state"] == "GRANTED" and row["agent_label"] == "TestAgent/1"
+    assert row["expires_at"] == grant["lease"]["expires_at"] + "Z"
+    assert len(row["coms"]) == 1 and len(row["powercom"]) == 2
+    assert "endpoint" not in str(row) and "resource_id" not in str(row)
+    assert not visible(stranger) and not visible(None)
+    debug.release(session, auth, row["lease_id"])
+    assert not visible(owner)
+    assert debug.catalog(session, auth)["devices"][0]["device_id"] == did
