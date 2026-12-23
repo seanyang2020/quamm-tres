@@ -182,7 +182,13 @@ def test_desk_only_lease_capabilities_and_control(db, monkeypatch):
     assert db.call("user02@corp.com", server.res_serial_stream, endpoint=ep)["error"] == "SERIAL_TARGET"
     owned, = db.call(user, server.res_serial_targets)["ports"]
     assert owned["state"] == "owned" and owned["com"] == "COM7" and owned["endpoint"] == ep
-    assert not db.call("user02@corp.com", server.res_serial_targets)["ports"]
+    assert db.call("user02@corp.com", server.res_serial_targets) == {"ports": []}
+    catalog = db.call("user02@corp.com", server.res_serial_targets, include_catalog=True)
+    assert not catalog["ports"]
+    blocked = [p for station in catalog["stations"] for p in station["blocked"] if p["com"] == "COM7"]
+    assert blocked and all(set(p) == {"com", "reason"} for p in blocked)
+    assert ep not in str(catalog)
+    assert db.call(user, server.res_serial_targets, include_catalog=True)["ports"] == [owned]
     assert db.call(user, server.res_serial_stream, endpoint=ep, resource_id="stale")["error"] == "PORT_CHANGED"
     assert db.call(user, server.res_serial_stream, endpoint=ep)["ok"]
     assert calls[-1]["op"] == "stream" and calls[-1]["port_sn"] == "bridge7"

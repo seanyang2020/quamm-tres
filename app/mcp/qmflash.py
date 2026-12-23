@@ -48,7 +48,7 @@ def authorize(db, token, rpc):
     args = rpc["params"]["arguments"]
     purpose = "QMFlash " + grant.id
     if name == "res_serial_targets":
-        require(not args)
+        require(set(args) <= {"include_catalog"} and isinstance(args.get("include_catalog", False), bool))
     elif name == "res_serial_stream":
         require(set(args) <= {"endpoint", "resource_id"} and isinstance(args.get("endpoint"), str))
     elif name == "res_debug_apply":

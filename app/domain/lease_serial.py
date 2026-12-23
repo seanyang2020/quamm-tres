@@ -220,7 +220,7 @@ def lifecycle(session, lease, op):
     except Exception:
         log.exception("serial lease cleanup unavailable")
 
-def targets(session, auth):
+def targets(session, auth, include_catalog=False):
     """List only selectable serial resources. No port opens, leases or node secrets."""
     from app.domain import debug
 
@@ -259,8 +259,54 @@ def targets(session, auth):
     for item, _ in debug._inventory(session).values():
         add(item, "available")
     counts = Counter(r["endpoint"] for r in rows)
-    return {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
+    result = {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
                             key=lambda r: (r["node_name"] or "", r["node_id"], r["com"]))}
+    if include_catalog:
+        result["stations"] = _stations(session, authorized, result["ports"], counts)
+    return result
+
+
+def _stations(session, authorized, ports, counts):
+    """Display-only inventory. Blocked ports never expose endpoints or grant IDs."""
+    from app.models import WireLogPortBinding, PowerResInventory
+    stations = {}
+    usable = {(p["node_id"], p["com"]) for p in ports}
+    for node in session.query(WireLogNode):
+        if node.status == "retired" or not comres_apply.is_node_pool_authorized(node.node_id, authorized):
+            continue
+        stations[node.node_id] = dict(node_id=node.node_id, node_name=node.display_name,
+            online=node.status == "online" and node_effectively_online(node), blocked=[])
+    relays = {(r.node_id, r.com.casefold()) for r in session.query(PowerResInventory)
+              if r.registered and r.com}
+    bindings = session.query(WireLogPortBinding).filter(WireLogPortBinding.node_id.in_(stations.keys()))
+    seen = set(usable)
+    for b in bindings.order_by(WireLogPortBinding.id.desc()):
+        station = stations[b.node_id]
+        key = b.node_id, b.com_name
+        if not b.com_name or key in seen or b.health_state == "superseded":
+            continue
+        seen.add(key)
+        if not station["online"]:
+            reason = "工位离线"
+        elif (b.node_id, b.com_name.casefold()) in relays:
+            reason = "电源控制口"
+        elif not comres._is_online_binding(b) or b.detached_by_node or b.health_state == "no_listen":
+            reason = "未共享或串口离线"
+        elif b.reach_ok is False or (b.link_state or "").lower() in ("down", "failed", "offline", "error"):
+            reason = "端口不可达"
+        elif comres._is_allocated(b):
+            reason = "已分配，请核对租约"
+        elif comres._is_bound(b):
+            reason = "已绑定，请先申请对应设备"
+        elif counts[b.endpoint] > 1:
+            reason = "TCP 地址冲突"
+        elif "res_serial_stream" not in capabilities(session.get(WireLogNode, b.node_id),
+                                                      b.com_name, b.endpoint).get("tools", []):
+            reason = "端侧未提供高速直连"
+        else:
+            reason = "当前不可申请，请核对共享和租约"
+        station["blocked"].append({"com": b.com_name, "reason": reason})
+    return list(stations.values())
 
 
 def stream(session, auth, endpoint, resource_id=None):

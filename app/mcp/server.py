@@ -1632,9 +1632,9 @@ def res_serial_status(lease_id: str, slot: int, node_id: str | None = None) -> d
 
 
 @mcp.tool()
-def res_serial_targets() -> dict:
-    """按当前凭据列出可选直连工位与串口。owned 已持有，available 需先 res_debug_apply。"""
-    return _guard(lease_serial.targets)
+def res_serial_targets(include_catalog: bool = False) -> dict:
+    """按当前凭据列出可选直连工位与串口。owned 已持有，available 需先 res_debug_apply。include_catalog 增加工位和不可用原因。"""
+    return _guard(lease_serial.targets, include_catalog=include_catalog)
 
 
 @mcp.tool()

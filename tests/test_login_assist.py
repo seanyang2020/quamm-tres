@@ -213,6 +213,7 @@ def test_qmflash_limited_grant_and_revoke(db, pair, hours):
         assert call("res_admin").status_code == 403
         assert call("res_release", lease_id="wrong").status_code == 403
         assert call("res_debug_apply", resource_ids=["x"], confirm=True).status_code == 403
+        assert '"stations"' in call("res_serial_targets", include_catalog=True).text
         result = call("res_serial_targets")
         assert result.status_code == 200 and '"ports"' in result.text
         assert mobile.post(BASE+f"sessions/{key}/revoke").is_success
