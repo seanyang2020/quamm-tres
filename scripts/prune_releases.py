@@ -15,21 +15,26 @@ def version_key(name):
 
 
 def assert_active(root, version):
+    pids = []
     active = root / "releases" / version
     if not version_key(version) or active.is_symlink() or (root / "current").resolve() != active:
         raise RuntimeError("Unexpected current release")
     if (active / "VERSION").read_text().strip() != version:
         raise RuntimeError("Unexpected release marker")
     for service in ("quamm-tres", "quamm-worker"):
-        subprocess.run(["systemctl", "is-active", "--quiet", service], check=True)
+        subprocess.run(["systemctl", "is-active", "--quiet", service], check=True, timeout=5)
         pid = subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", service],
-                                      text=True).strip()
+                                      text=True, timeout=5).strip()
         if Path("/proc", pid, "cwd").resolve() != active:
             raise RuntimeError("Service has not switched: " + service)
+        pids.append(pid)
     with urlopen("http://127.0.0.1:9100/api/health", timeout=8) as response:
+        if response.status != 200:
+            raise RuntimeError("Unexpected health HTTP status")
         health = json.load(response)
     if health.get("status") != "ok" or health.get("version") != version:
         raise RuntimeError("Unexpected health response")
+    return tuple(pids)
 
 
 def preserve_data(folder, dest):

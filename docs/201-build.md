@@ -72,6 +72,14 @@ python "$TOOL" build --repo "$RSB_ROOT" --entry TRESEndPoint.py --name "ds${RUN}
 - 检查 201 的 `/home/versions/build201/src` 为空，`out` 仅留 `put.log`，虚拟机工作目录已清理。用 `python "$TOOL" vm status` 确认 VM_STOPPED 和 WinRM 关闭。
 
 
+## TRES 服务端发布与回滚
+
+在主仓运行 `bash scripts/release-to-201.sh --preflight`，会构建 Web 并在 201 临时目录演练安装，结束后清理，不切换服务。无参数只安装到新版本目录。`--activate` 可直接发布，也可启用已安装的同版本目录。已安装目录不会被本地文件覆盖，修改构建后请使用新版本号。201 上同时只允许一个部署事务。
+
+- 新增运行依赖时同步维护 `requirements.txt` 和 `requirements.lock`。发布按 `requirements.txt` 解析，复用共享 venv 里满足约束的包。201 的 quamm 用户需要能从配置的 pip 源获取缺少的 wheel。补装的包随版本存放，依赖两个 systemd 服务从 `current` 执行 `python -m` 的加载顺序。离线复检、`pip check` 或 API、Worker 导入失败均在切换前退出。
+- 激活要求已有有效的 `current` 软链接供回滚。原子切换后重启两项服务，在约 60 秒内重试，要求两项服务均为 active、进程号稳定、工作目录正确且 `/api/health` 返回 HTTP 200、status 为 ok、版本匹配。若设置 `TRES_PUBLIC_BASE`，201 还必须能访问该地址的首页、入口 JS、Shell 和 xterm 脚本。
+- 重启失败或验收超时会恢复旧链接，重启并复查两个服务。回滚成功也返回非零并保留失败版本。若提示回滚验收失败，请立即检查 `readlink -f /opt/quamm-tres/current` 和 `journalctl -u quamm-tres -u quamm-worker -n 100`。回滚仅覆盖代码和随版本安装的依赖，数据库迁移需单独确保向后兼容。
+
 ## TRES 历史目录
 
 `scripts/release-to-201.sh --activate` 默认在两项服务都切换到新目录且健康检查通过后删除版本号更低、VERSION 标记匹配的发布目录。数据库、配置、日志、备份和数据目录移至 `/opt/quamm-tres/retained-data/<旧版本>/`。显式传 `--keep-old` 可保留历史代码。清理后回滚需重新部署旧构建。25 使用原地更新，无历史发布目录。
