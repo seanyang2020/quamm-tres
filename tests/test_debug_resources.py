@@ -16,6 +16,8 @@ from app.models import (
 from app.security import AuthContext
 from app.utils import utcnow
 
+_real_post = lease_serial._post
+
 
 @pytest.fixture
 def session(db):
@@ -714,9 +716,8 @@ def test_virtual_scheduling_visibility_and_release(session, setup_debug, client,
         return [r for r in leases(identity, session) if r.get("virtual")]
 
     client.cookies.update(_cookie(db, True))
-    reserved, = client.get("/api/leases").json()
-    assert reserved["state"] == "RESERVED" and reserved["device_id"] == did
-    assert pending["claim_code"] not in str(reserved)
+    assert not [r for r in client.get("/api/leases").json() if r.get("virtual")]
+    assert client.get("/api/debug/releasing").json() == []
     assert not visible(owner)
     grant = debug.claim(session, auth, did, pending["claim_code"], "TestAgent/1")
     row, = visible(owner)
@@ -953,3 +954,127 @@ def test_own_debug_port_unavailable_reasons(session, setup_debug):
     lease.state = "RELEASING"
     session.flush()
     assert "释放中" in reason(auth)
+
+
+@pytest.mark.parametrize("status,code", [(401, "NODE_REQUIRED"), (403, "NOT_SHARING")])
+def test_denied_guard_never_creates_releasing_card(session, setup_debug, monkeypatch, status, code):
+    import httpx
+    from app.models import DebugDevice
+
+    _, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:1])
+    calls = []
+    def post(*a, **kw):
+        calls.append(kw["json"]["op"])
+        return httpx.Response(status, json={"detail": {"code": code}})
+
+    monkeypatch.setattr(lease_serial.serial_link, "_hub_token", lambda n: "test")
+    monkeypatch.setattr(lease_serial.serial_link, "_hub_base", lambda n: "http://example.test")
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(lease_serial, "_post", _real_post)
+    with pytest.raises(lease_serial.GuardRejected):
+        debug.apply(session, auth, ids)
+    assert calls == ["debug_guard"]
+    assert not session.query(DebugLease).count() and not session.query(DebugDevice).count()
+    assert ids[0] in debug._ids(debug.catalog(session, auth)["resources"])
+
+
+def test_schedule_retry_keeps_guard_and_cannot_release_new_lease(session, setup_debug, db, client, monkeypatch):
+    _, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:1])
+    lease = debug.apply(session, auth, ids, purpose="qmflash")["lease"]
+    lid = lease["lease_id"]
+    url = f"/api/leases/{lid}/force-release?reason=test"
+    client.cookies.update(_cookie(db, True))
+    def offline(*args, **kw):
+        raise DomainError("SERIAL_UNREACHABLE", "timeout")
+
+    monkeypatch.setattr(lease_serial, "_post", offline)
+    assert client.post(url).json() == {"ok": False, "state": "RELEASING"}
+    assert all(r["lease_id"] != lid for r in client.get("/api/leases").json())
+    row, = client.get("/api/debug/releasing").json()
+    assert row["lease_id"] == lid and row["release_since"] and "endpoint" not in str(row)
+    session.expire_all()
+    assert ids[0] not in debug._ids(debug.catalog(session, auth)["resources"])
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **kw: {"released": True, "protected": True})
+    assert client.post(url).json() == {"ok": True, "state": "FORCED"}
+    assert client.get("/api/debug/releasing").json() == []
+    session.expire_all()
+    later = debug.apply(session, auth, ids, purpose="qmflash")["lease"]
+    assert later["device_id"] == lease["device_id"] and later["lease_id"] != lid
+    assert client.post(url).json()["state"] == "FORCED"
+    session.expire_all()
+    assert debug.active(session).one().lease_id == later["lease_id"]
+
+
+def test_same_resources_reuse_preserves_name_history_and_owner(session, setup_debug, guest):
+    from app.models import DebugDevice
+    from app.domain import debug_device
+
+    _, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:2])
+    def cycle(actor=auth, purpose="test", **opts):
+        row = debug.apply(session, actor, ids, purpose=purpose, **opts)["lease"]
+        debug.release(session, actor, row["lease_id"])
+        return row["device_id"]
+
+    did = cycle()
+    debug_device.manage(session, auth, did, "edit", name="我的工位")
+    ids.reverse()
+    assert cycle() == did
+    assert session.get(DebugDevice, did).resources[0]["device_name"] == "我的工位"
+    assert session.query(DebugLease).filter_by(device_id=did, state="RELEASED").count() == 2
+    assert cycle(purpose="different") != did
+    assert cycle(labels={ids[0]: "不同接线"}) != did
+    assert cycle(actor=guest) != did
+
+
+def test_partial_guard_rejection_compensates_only_touched_node(session, setup_debug, monkeypatch):
+    from app.models import WireLogNode
+    _, auth = setup_debug
+    other = _prov(session, "second")
+    _register_com(session, other, ip="10.9.50.2", port=20002)
+    session.get(WireLogNode, other["node_id"]).caps_json = {"debug_guard": 1}
+    session.commit()
+    rows = [r for r in debug.catalog(session, auth)["resources"] if r["kind"] == debug.SERIAL]
+    calls = []
+    def post(node, payload, **kw):
+        calls.append((node.node_id, payload["op"]))
+        if len(calls) == 2:
+            raise lease_serial.GuardRejected("NODE_REQUIRED", "denied")
+        if len(calls) == 3:
+            raise DomainError("SERIAL_UNREACHABLE", "lost")
+        return {"protected": True, "released": True}
+    monkeypatch.setattr(lease_serial, "_post", post)
+    with pytest.raises(lease_serial.GuardRejected):
+        debug.apply(session, auth, debug._ids(rows))
+    assert session.query(DebugLease).one().state == "RELEASING"
+    debug.sweep(session)
+    assert calls[2:] == [(calls[0][0], "release")] * 2
+    assert session.query(DebugLease).one().state == "RELEASED"
+
+
+def test_releasing_requires_ack_or_expiry(session, setup_debug, client, db, monkeypatch):
+    import httpx
+    from app.models import DebugDevice
+    _, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:1])
+    grant = debug.apply(session, auth, ids)["lease"]
+    lid, did = grant["lease_id"], grant["device_id"]
+    client.cookies.update(_cookie(db, True))
+    with pytest.raises(DomainError, match="租约已变化"):
+        debug.force_release(session, auth, did, "old action", True, expected_lease_id="DL-stale")
+    monkeypatch.setattr(lease_serial.serial_link, "_hub_token", lambda n: "test")
+    monkeypatch.setattr(lease_serial.serial_link, "_hub_base", lambda n: "http://example.test")
+    monkeypatch.setattr(lease_serial, "_post", _real_post)
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: httpx.Response(200, json={}))
+    assert debug.release(session, auth, lid)["state"] == "RELEASING"
+    debug.sweep(session)
+    lease = session.get(DebugLease, lid)
+    assert lease.state == "RELEASING"
+    lease.expires_at = utcnow() - timedelta(seconds=1)
+    session.commit()
+    debug.sweep(session)
+    assert lease.state == "RELEASED"
+    assert session.get(DebugDevice, did) is not None
+    assert ids[0] in debug._ids(debug.catalog(session, auth)["resources"])

@@ -98,6 +98,10 @@ def _guard_error(node, payload, detail, code):
         raise DomainError(code, f"{source}：{message}", info)
 
 
+class GuardRejected(DomainError):
+    """DeskSerialHub refused a new guard before executing the operation."""
+
+
 def _post(node, payload, timeout=12):
     base = serial_link._hub_base(node)
     token = serial_link._hub_token(node)
@@ -115,9 +119,19 @@ def _post(node, payload, timeout=12):
     if not r.is_success:
         detail = data.get("detail", data)
         code = detail.get("code") if isinstance(detail, dict) else None
+        if payload.get("op") == "debug_guard" and (
+            (r.status_code == 401 and code == "NODE_REQUIRED")
+            or (r.status_code == 403 and code == "NOT_SHARING")
+        ):
+            message = ("端侧节点凭据不匹配，请升级 DeskSerialHub 并核对 TRES 地址"
+                       if r.status_code == 401 else "端侧未开启共享")
+            raise GuardRejected(code, message)
         if isinstance(detail, dict) and (payload.get("op") == "debug_guard" or (code == "PORT_BUSY" and payload.get("com"))):
             _guard_error(node, payload, detail, code)
         raise DomainError(code or "SERIAL_REJECTED", f"端侧拒绝操作 (HTTP {r.status_code})")
+    if (payload.get("op") == "release" and payload.get("lease_id", "").startswith("DL-")
+            and data.get("released") is not True):
+        raise DomainError("RELEASE_UNCONFIRMED", "端侧未确认释放")
     return data
 
 

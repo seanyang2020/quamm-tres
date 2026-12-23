@@ -491,6 +491,7 @@ function backToOverview() {
 }
 
 const leases = ref([])
+const releasingDevices = ref([])
 const credentials = ref([])
 const credentialTab = ref('active')
 const notices = ref([])
@@ -1943,9 +1944,13 @@ async function loadLeases() {
   const request = ++leaseRequest
   const rows = await api('/api/leases')
   if (request === leaseRequest) leases.value = rows
+  if (me.value) {
+    const waiting = await api('/api/debug/releasing')
+    if (request === leaseRequest) releasingDevices.value = waiting
+  } else releasingDevices.value = []
 }
 watch([active, schedulingTab], ([page, tab], _, cleanup) => {
-  if (page !== 'scheduling' || tab !== 'leases') return
+  if (page !== 'scheduling' || !['leases', 'anomaly'].includes(tab)) return
   loadLeases()
   const timer = setInterval(() => {
     if (!document.hidden) loadLeases().catch(() => {})
@@ -7342,15 +7347,21 @@ async function forceDeleteCredential(id) {
     ElMessage.success('已强制删除并清理关联数据'); loadCredentials()
   } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败') }
 }
-async function forceReleaseLease(leaseId) {
+async function forceReleaseLease(leaseId, retry = false) {
   try {
-    const { value: reason } = await ElMessageBox.prompt('请填写强制回收原因', '强制回收租约', {
-      confirmButtonText: '强制回收', cancelButtonText: '取消',
-      inputValue: '管理员强制回收', inputValidator: (v) => !!(v && v.trim()) || '原因不能为空',
-    })
-    await api('/api/leases/' + encodeURIComponent(leaseId) + '/force-release?reason=' + encodeURIComponent(reason.trim()), { method: 'POST' })
-    ElMessage.success('已强制回收'); loadLeases(); loadDevices()
-  } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败') }
+    const title = retry ? '重试释放' : '强制回收'
+    const { value: reason } = await ElMessageBox.prompt(
+      retry ? '仅向原租约重发释放请求。端侧未确认时会继续保护资源。' : '请填写强制回收原因',
+      title, {
+        confirmButtonText: title, cancelButtonText: '取消',
+        inputValue: '管理员' + title, inputValidator: (v) => !!(v && v.trim()) || '原因不能为空',
+      })
+    const result = await api('/api/leases/' + encodeURIComponent(leaseId) + '/force-release?reason=' + encodeURIComponent(reason.trim()), { method: 'POST' })
+    if (result?.state === 'RELEASING') ElMessage.warning('等待端侧确认，可在「异常/待修复」查看')
+    else ElMessage.success('租约已结束')
+    loadLeases()
+    loadDevices()
+  } catch (e) { if (!['cancel', 'close'].includes(e)) ElMessage.error(e.message || '操作失败') }
 }
 async function renewCredential(id) {
   await api('/api/credentials/renew', {
@@ -9088,7 +9099,10 @@ const legendRole = [
           </el-table-column>
           <el-table-column label="操作" width="190" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="row.virtual" size="small" type="primary" link @click="showDebugLease(row)">查看设备</el-button>
+              <div v-if="row.virtual" class="sched-lease-ops">
+                <el-button size="small" type="primary" link @click="showDebugLease(row)">查看设备</el-button>
+                <el-button v-if="me?.role === 'admin'" size="small" type="danger" @click="forceReleaseLease(row.lease_id)">强制回收</el-button>
+              </div>
               <div v-else class="sched-lease-ops">
                 <template v-if="isMyLeaseRow(row)">
                   <el-tooltip :content="leaseMaxTip() + ' · 到期 ' + formatLocal(row.expires_at)" placement="top">
@@ -9149,7 +9163,21 @@ const legendRole = [
         </el-table>
           </el-tab-pane>
 
-          <el-tab-pane label="异常/待修复" name="anomaly">
+          <el-tab-pane :label="releasingDevices.length ? '异常/待修复 · 释放中 ' + releasingDevices.length : '异常/待修复'" name="anomaly">
+        <template v-if="releasingDevices.length">
+          <h3>虚拟设备等待端侧确认释放</h3>
+          <p>系统自动重试，确认释放或保护到期前不能再次分配。长时间未确认时，请检查节点版本、共享状态和 TRES 授权。</p>
+          <el-table :data="releasingDevices" border>
+            <el-table-column prop="display_name" label="设备" min-width="220" />
+            <el-table-column prop="device_id" label="设备 ID" min-width="210" />
+            <el-table-column prop="lease_id" label="原租约" min-width="200" />
+            <el-table-column label="开始释放" width="170"><template #default="{ row }">{{ row.release_since ? formatLocal(row.release_since) : '—' }}</template></el-table-column>
+            <el-table-column label="保护到期" width="170"><template #default="{ row }">{{ formatLocal(row.expires_at) }}</template></el-table-column>
+            <el-table-column v-if="me?.role === 'admin'" label="操作" width="120">
+              <template #default="{ row }"><el-button size="small" @click="forceReleaseLease(row.lease_id, true)">重试释放</el-button></template>
+            </el-table-column>
+          </el-table>
+        </template>
         <h3>offline 设备（连续失败轮次）</h3>
         <el-table :data="anomalies ? anomalies.offline : []" border>
           <el-table-column prop="device_id" label="ID" width="140" />

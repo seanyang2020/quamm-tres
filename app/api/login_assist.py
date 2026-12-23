@@ -15,6 +15,7 @@ from app.api.comres_router import _client_ip
 from app.db import get_session
 from app.domain import audit, comres_apply
 from app.domain.catalog import DomainError
+from app.constants import QMFLASH_TOKEN_PREFIX
 from app.models import LoginAssist
 from app.utils import hash_token, utcnow
 
@@ -189,7 +190,7 @@ def exchange_qmflash(form: Browser, db: Session = Depends(get_session)):
     user = web_auth.session_identity(db, {"cid": row.credential_id})
     if not user:
         raise HTTPException(403, "授权账号已失效")
-    token = "qmf_" + secrets.token_urlsafe(32)
+    token = QMFLASH_TOKEN_PREFIX + secrets.token_urlsafe(32)
     _change(query, state="active", expires_at=utcnow() + timedelta(hours=row.hours),
             browser_hash=hash_token(token))
     audit.record(db, user.email, "qmflash_exchange", detail={"id": row.id, "hours": row.hours})

@@ -228,7 +228,7 @@ def _select(inventory, ids, *, creating=True):
     return selected
 
 
-def _send_guard(session, lease, release=False, *, force_target=None):
+def _send_guard(session, lease, release=False, *, force_target=None, pending=None):
     groups = {}
     confirmed = True
     for row in lease.resources:
@@ -240,13 +240,21 @@ def _send_guard(session, lease, release=False, *, force_target=None):
     for nid, resources in groups.items():
         node = session.get(WireLogNode, nid)
         if release:
+            if pending is not None and nid not in pending:
+                continue
+            if resources[0].get("release_pending") is False:
+                continue
             try:
                 if not node:
                     confirmed = False
                 else:
-                    lease_serial._post(
+                    reply = lease_serial._post(
                         node, dict(op="release", lease_id=lease.lease_id), timeout=4
                     )
+                    if reply.get("released") is False or reply.get("ok") is False:
+                        confirmed = False
+                    elif pending is not None:
+                        pending.discard(nid)
             except DomainError:
                 confirmed = False
                 logging.getLogger(__name__).warning(
@@ -276,6 +284,11 @@ def _send_guard(session, lease, release=False, *, force_target=None):
         extra = {}
         if force_target and force_target["node_id"] == nid:
             extra["force_tcp_com"] = force_target["key"]
+        # Include ambiguous failures (e.g. lost replies), but never wait for a
+        # release on a node which explicitly refused the first guard.
+        first_attempt = pending is not None and nid not in pending
+        if first_attempt:
+            pending.add(nid)
         try:
             response = lease_serial._post(
                 node,
@@ -289,6 +302,10 @@ def _send_guard(session, lease, release=False, *, force_target=None):
                 ),
                 timeout=6,
             )
+        except lease_serial.GuardRejected:
+            if first_attempt:
+                pending.discard(nid)
+            raise
         except DomainError as exc:
             # Give the caller an exact retry target, derived from the locked
             # resource snapshot, never an identifier supplied by the endpoint.
@@ -306,17 +323,20 @@ def _send_guard(session, lease, release=False, *, force_target=None):
     return confirmed
 
 
-def _defer(session, lease, final_state):
+def _defer(session, lease, final_state, pending):
     # Keep both allocation markers until all endpoints acknowledge release.
     lease.state = "RELEASING"
     lease.handoff_hash = lease.handoff_until = None
-    lease.resources = [dict(r, release_state=final_state) for r in lease.resources]
+    since = lease.resources[0].get("release_since") or utcnow().isoformat() + "Z"
+    lease.resources = [dict(r, release_state=final_state, release_since=since,
+                            release_pending=r["node_id"] in pending) for r in lease.resources]
     session.flush()
 
 
 def _start(session, lease, selected, actor, profile=None, *, force_target=None, reserve_after=False):
     session.add(lease)
     guarding = False
+    pending = set()
     try:
         _extend_rows(session, lease, selected, True)
         _event(
@@ -333,7 +353,7 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None, 
                          detail={"resource_id": force_target["resource_id"],
                                  "node_id": force_target["node_id"], "com": force_target["key"]})
         try:
-            _send_guard(session, lease, force_target=force_target)
+            _send_guard(session, lease, force_target=force_target, pending=pending)
         except DomainError as exc:
             # A desktop session may still be closing just after release.
             # Never replay a disconnect or retry active sessions.
@@ -341,14 +361,14 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None, 
                     or exc.detail.get("busy_reason") not in ("closing", "holder")):
                 raise
             time.sleep(0.4)
-            _send_guard(session, lease)
+            _send_guard(session, lease, pending=pending)
         if reserve_after:
             # 1.2.62 accepts disconnect only on an authenticated initial grant.
             # Downgrade in this transaction, without returning any control handle.
             lease.state = LeaseState.RESERVED
             lease.principal_id = lease.credential_id = 0
             lease.origin = "invite"
-            _send_guard(session, lease)
+            _send_guard(session, lease, pending=pending)
             _event(session, lease, actor, "reserve")
         if profile is not None:
             profile.lease_id = lease.lease_id
@@ -361,11 +381,11 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None, 
             session.rollback()
         elif not session.is_active:
             session.rollback()
-            _send_guard(session, lease, release=True)
-        elif _send_guard(session, lease, release=True):
+            _send_guard(session, lease, release=True, pending=pending)
+        elif _send_guard(session, lease, release=True, pending=pending):
             session.rollback()
         else:
-            _defer(session, lease, LeaseState.RELEASED)
+            _defer(session, lease, LeaseState.RELEASED, pending)
             if profile is not None:
                 profile.lease_id = lease.lease_id
             session.commit()
@@ -719,24 +739,39 @@ def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web
     return grant(session, lease)
 
 
-def force_release(session, auth, device_id, reason, confirm=False):
+def force_release(session, auth, device_id, reason, confirm=False, *, expected_lease_id=None):
     require(auth.is_admin and confirm is True, "仅管理员确认后可回收", "FORBIDDEN")
     require(isinstance(reason, str) and reason.strip(), "请填写回收原因", "BAD_PARAM")
     require(isinstance(device_id, str), "无效设备编号", "BAD_PARAM")
-    row = active(session).filter_by(device_id=device_id).first()
+    row = session.query(DebugLease).filter(
+        DebugLease.device_id == device_id, DebugLease.state.in_(debug_device.BUSY)
+    ).first()
     require(row, "未找到设备", "NOT_FOUND")
-    lease = _locked(session, row.lease_id)
-    require(lease.state in LeaseState.ACTIVE, "已释放")
+    require(expected_lease_id is None or expected_lease_id == row.lease_id,
+            "租约已变化，请刷新后再操作")
+    return force_lease(session, auth, row.lease_id, reason)
+
+
+def force_lease(session, auth, lid, reason):
+    """Retry exactly the selected lease, even if its device has since been reused."""
+    require(auth.is_admin, "仅管理员可回收", "FORBIDDEN")
+    require(isinstance(reason, str) and reason.strip(), "请填写回收原因", "BAD_PARAM")
+    lease = _locked(session, lid)
+    if lease.state in debug_device.IDLE:
+        return dict(ok=True, state=lease.state)
+    require(lease.state in debug_device.BUSY, "租约状态已变化")
+    retry = lease.state == "RELEASING"
     audit.record(
         session,
         actor=auth.email,
-        action="debug_emergency",
+        action="debug_release_retry" if retry else "debug_emergency",
         lease_id=lease.lease_id,
         detail={"reason": reason[:256]},
     )
-    _close(session, lease, auth.email, LeaseState.FORCED)
+    target = lease.resources[0]["release_state"] if retry else LeaseState.FORCED
+    _close(session, lease, auth.email, target)
     session.commit()
-    return dict(ok=True, state=lease.state)
+    return dict(ok=lease.state != "RELEASING", state=lease.state)
 
 
 def active(session):
@@ -996,6 +1031,13 @@ def apply(
     else:
         name = _describe(selected, dict(labels={} if labels is None else labels,
                          roles={} if roles is None else roles, request_id=request_id))
+        profile = debug_device.reusable(session, auth, [r for r, _ in selected],
+                                        str(purpose or name)[:256])
+        if profile:
+            device_id = profile.device_id
+            name = profile.resources[0]["device_name"]
+            for row, _ in selected:
+                row["device_name"] = name
 
     now = utcnow()
     ttl = (
@@ -1231,13 +1273,13 @@ def rename(session, auth, lid, payload):
 
 
 def _close(session, lease, actor, state):
-    if not _send_guard(session, lease, release=True) and lease.expires_at > utcnow():
-        _defer(session, lease, state)
+    pending = {r["node_id"] for r in lease.resources if r.get("release_pending", True)}
+    if not _send_guard(session, lease, release=True, pending=pending) and lease.expires_at > utcnow():
+        _defer(session, lease, state, pending)
         return
     profile = session.get(DebugDevice, lease.device_id)
-    if state == LeaseState.FORCED and profile and profile.principal_id == lease.principal_id:
-        session.delete(profile)
-    elif not profile and lease.state == LeaseState.GRANTED and state != LeaseState.FORCED:
+    # Returning a lease does not revoke the owner's reusable configuration.
+    if not profile and lease.state == LeaseState.GRANTED and state != LeaseState.FORCED:
         debug_device.remember(session, lease)
     lease.state = state
     lease.handoff_until = lease.handoff_hash = None

@@ -1134,7 +1134,7 @@ def _batch_lease_caps_summaries(
         return {}
 
 
-def _debug_occupancy(session: Session, identity: web_auth.WebIdentity):
+def _debug_occupancy(session: Session, identity: web_auth.WebIdentity, *, releasing=False):
     """Only expose scheduling fields, never invitation codes or control endpoints."""
     from app.domain.debug import POWER, SERIAL
 
@@ -1142,10 +1142,12 @@ def _debug_occupancy(session: Session, identity: web_auth.WebIdentity):
         session.query(DebugLease, Principal, Credential)
         .outerjoin(Principal, Principal.id == DebugLease.principal_id)
         .outerjoin(Credential, Credential.id == DebugLease.credential_id)
-        .filter(DebugLease.state.in_([*LeaseState.ACTIVE, "RELEASING"]),
-                DebugLease.expires_at > utcnow())
+        .filter(DebugLease.state == "RELEASING" if releasing else
+                DebugLease.state.in_((LeaseState.GRANTED, LeaseState.EXPIRING)))
         .order_by(DebugLease.created_at.desc())
     )
+    if not releasing:
+        q = q.filter(DebugLease.expires_at > utcnow())
     if identity.role != "admin":
         q = q.filter(DebugLease.principal_id == identity.principal_id)
     for lease, owner, cred in q:
@@ -1154,6 +1156,7 @@ def _debug_occupancy(session: Session, identity: web_auth.WebIdentity):
         yield {
             "virtual": True,
             "lease_id": lease.lease_id,
+            **({"release_since": rows[0].get("release_since")} if releasing else {}),
             "device_id": lease.device_id,
             "display_name": rows[0].get("device_name") or lease.device_id,
             "device_model": "虚拟设备",
@@ -1171,6 +1174,12 @@ def _debug_occupancy(session: Session, identity: web_auth.WebIdentity):
         }
 
 
+@router.get("/debug/releasing")
+def releasing_devices(identity: web_auth.WebIdentity = Depends(web_auth.require_login),
+                      session: Session = Depends(get_session)):
+    return list(_debug_occupancy(session, identity, releasing=True))
+
+
 @router.get("/leases")
 def leases(
     identity: web_auth.WebIdentity | None = Depends(web_auth.optional_identity),
@@ -1183,7 +1192,7 @@ def leases(
             joinedload(Lease.principal),
             joinedload(Lease.credential),
         )
-        .filter(Lease.state.in_(LeaseState.ACTIVE))
+        .filter(Lease.state.in_((LeaseState.GRANTED, LeaseState.EXPIRING)))
         .order_by(Lease.created_at.desc())
     )
     if _is_user_view(identity):
@@ -1305,7 +1314,8 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
             return debug.claim(session, auth, payload.get("device_id"), payload.get("claim_code"),
                                minutes=payload.get("minutes"), web=True)
         if operation == "revoke":
-            return debug.force_release(session,auth,payload.get("device_id"),payload.get("reason"),payload.get("confirm"))
+            return debug.force_release(session, auth, payload.get("device_id"), payload.get("reason"),
+                                       payload.get("confirm"), expected_lease_id=payload.get("lease_id"))
         if operation == "apply":
             return debug.apply(session, auth, payload.get("resource_ids"), payload.get("device_id"),
                                payload.get("purpose"), payload.get("minutes"), web=True,
@@ -1405,15 +1415,11 @@ def force_release(
     identity: web_auth.WebIdentity = Depends(web_auth.require_admin),
     session: Session = Depends(get_session),
 ):
-    from app.security import AuthContext
-
-    admin_principal = (
-        session.query(Principal).filter(Principal.is_admin.is_(True)).first()
-    )
-    if admin_principal is None:
-        raise HTTPException(status_code=500, detail="no admin principal; run seed first")
-    auth = AuthContext(principal=admin_principal, credential=None, email=admin_principal.email, is_admin=True)
+    auth = _auth_from_web(session, identity)
     try:
+        if lease_id.startswith("DL-"):
+            from app.domain import debug
+            return debug.force_lease(session, auth, lease_id, reason)
         return leasing.force_release(session, auth, lease_id, reason)
     except catalog.DomainError as e:
         raise HTTPException(status_code=400, detail=e.message)

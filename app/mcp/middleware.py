@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import urllib.parse
 
+from app.constants import QMFLASH_TOKEN_PREFIX
 from app.db import SessionLocal
 from app.security import AuthError, current_auth, resolve_token
 from app.utils import mask_token
@@ -52,7 +53,7 @@ class McpAuthMiddleware:
             return
 
         try:
-            if token.startswith("qmf_"):
+            if token.startswith(QMFLASH_TOKEN_PREFIX):
                 from app.mcp import qmflash
                 rpc = await qmflash.read_rpc(scope, receive)
             else:

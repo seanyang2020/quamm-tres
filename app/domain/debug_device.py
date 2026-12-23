@@ -45,6 +45,33 @@ def idle(session, auth, node_id):
             yield dict(describe(profile), owned=True, owns_device=True, state="IDLE")
 
 
+def resource_signature(rows):
+    """Resource order and request IDs are incidental. Channel semantics are not."""
+    fields = ("node_id", "kind", "key", "role", "access", "note", "product", "instructions")
+    return sorted((r.get("reuse_key") or r["resource_id"], *(r.get(k) or "" for k in fields))
+                  for r in rows)
+
+
+def reusable(session, auth, rows, purpose):
+    # Only direct TRES profiles participate. A node publication may carry
+    # additional ownership restrictions and must be requested by device ID.
+    candidates = (session.query(DebugDevice)
+        .join(DebugLease, DebugLease.lease_id == DebugDevice.lease_id)
+        .filter(DebugDevice.principal_id == auth.principal.id, DebugDevice.node_id.is_(None),
+                DebugDevice.expires_at > utcnow(), DebugLease.state.in_(IDLE),
+                ~DebugDevice.device_id.in_(session.query(DebugInvite.device_id)))
+        .order_by(DebugLease.created_at.desc(), DebugDevice.device_id))
+    signature = resource_signature(rows)
+    for candidate in candidates:
+        if candidate.purpose != purpose or resource_signature(candidate.resources) != signature:
+            continue
+        profile, previous = locked(session, auth, candidate.device_id)
+        if (previous.state in IDLE and profile.purpose == purpose
+                and resource_signature(profile.resources) == signature):
+            return profile
+    return None
+
+
 def locked(session, auth, did):
     from app.domain.debug import require, _locked
     require(isinstance(did, str) and did.startswith("DBG-"), "虚拟设备 ID 无效", "BAD_PARAM")

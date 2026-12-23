@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 
 # /api/version 的 name：产品展示名统一为 Quamm TRES（网页 title / MCP server name / README / 邮件）。
 APP_NAME = "Quamm TRES"
+QMFLASH_TOKEN_PREFIX = "qmf_"
 
 # VERSION 文件相对 app 包的位置（仓库根）
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"

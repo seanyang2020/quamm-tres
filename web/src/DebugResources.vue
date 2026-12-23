@@ -155,7 +155,8 @@ async function operate(op, data, msg) {
       focus.value = result.lease.lease_id
       back()
     }
-    if (op !== 'invite') ElMessage.success(result.state === 'RELEASING' ? '正在等待节点确认释放' : msg)
+    if (result.state === 'RELEASING') ElMessage.warning('等待端侧确认，可在资源调度的「异常/待修复」查看')
+    else if (op !== 'invite') ElMessage.success(msg)
     await refresh()
   } catch (e) {
     error.value = e.message
@@ -253,7 +254,7 @@ async function manage(op, c) {
   try {
     if (op === 'release') await ElMessageBox.confirm(c.shared ? '将释放本次借用的串口和电源，设备配置归原所有者。确定继续？' : '将释放整组串口和电源。保留期内可按原设备 ID 重新申请，确定继续？', c.name)
     if (op === 'revoke') {
-      const { value } = await ElMessageBox.prompt(c.shared ? '将中断本次借用，保留原设备配置。请填写回收原因' : '将中断所有通道并删除配置，请填写回收原因', c.name, {
+      const { value } = await ElMessageBox.prompt(c.shared ? '将中断本次借用，保留原设备配置。请填写回收原因' : '将回收本次租约，保留已有设备配置。请填写回收原因', c.name, {
         inputValidator: v => !!v?.trim() && v.length <= 80 || '请输入 1 至 80 个字符',
       })
       Object.assign(data, { device_id: c.device_id, reason: value, confirm: true })
