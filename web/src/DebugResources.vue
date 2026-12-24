@@ -50,14 +50,16 @@ function openDetail(c) { detailCard.value = c; queryDetailPower(c) }
 function cardName(c) { return displayDeviceName(c?.name, c?.device_id, true) }
 const powerStates = ref({})
 const powerBusy = ref({})
-const capKey = (c, r) => String(c?.lease_id || c?.device_id || '') + '|' + String(r?.resource_id || '')
-const canQueryPower = c => !!(c && c.lease_id && c.owned && c.state === 'GRANTED' && !c.masked)
+const capKey = (c, r) => String(c?.device_id || '') + '|' + String(r?.resource_id || '')
+const canControlPower = c => !!(c && !c.masked && c.device_id && (c.owns_device || props.admin))
+const powerBusyOther = c => !!(c && c.state === 'GRANTED' && !c.owned)
+const canQueryPower = c => canControlPower(c)
 const writablePower = r => !!(r && r.kind === 'powercom' && r.access !== 'read_only' && r.role !== 'board_id')
-const canOperatePower = (c, r) => canQueryPower(c) && writablePower(r)
+const canOperatePower = (c, r) => canQueryPower(c) && writablePower(r) && !powerBusyOther(c)
 function powerHint(c, r) {
   if (!c || c.masked) return ''
-  if (c.state !== 'GRANTED') return '占用后可操作'
-  if (!canQueryPower(c)) return '仅租约持有人可操作'
+  if (!canControlPower(c)) return '仅设备所有者或管理员可操作'
+  if (powerBusyOther(c)) return '设备使用中，仅租约持有人可操作'
   if (!writablePower(r)) return '只读通道'
   return ''
 }
@@ -68,7 +70,7 @@ async function queryPower(c, r, { silent = false } = {}) {
   if (cur.loading) return
   powerStates.value = { ...powerStates.value, [k]: { ...cur, loading: true } }
   try {
-    const out = await post('power', { lease_id: c.lease_id, resource_id: r.resource_id, action: 'power_query' })
+    const out = await post('power', { device_id: c.device_id, resource_id: r.resource_id, action: 'power_query' })
     if (out && out.ok === false) throw new Error(out.message || out.code || '查询失败')
     powerStates.value = { ...powerStates.value, [k]: { loading: false, state: out?.state || cur.state || '', error: '', at: Date.now() } }
   } catch (e) {
@@ -92,7 +94,7 @@ async function operatePower(c, r, action) {
   }
   powerBusy.value = { ...powerBusy.value, [k]: true }
   try {
-    const out = await post('power', { lease_id: c.lease_id, resource_id: r.resource_id, action, confirm: true })
+    const out = await post('power', { device_id: c.device_id, resource_id: r.resource_id, action, confirm: true })
     if (out && out.ok === false) throw new Error(out.message || out.code || '操作失败')
     const cur = powerStates.value[k] || {}
     powerStates.value = { ...powerStates.value, [k]: { ...cur, loading: false, state: out?.state || cur.state || '', error: '', at: Date.now() } }
@@ -755,17 +757,17 @@ h4 { margin:14px 0 6px; font-weight:600 }
 .bound { margin-top:12px }
 .bottom { border-top:1px solid var(--el-border-color); padding-top:12px }
 .bottom .el-button + .el-button { margin-left:8px }
-.devices { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr)); gap:16px; align-items:stretch; grid-auto-rows:1fr }
+.devices { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr)); gap:16px; align-items:start; grid-auto-rows:auto }
 .did { user-select:all; color:var(--el-text-color-regular); font-size:13px }
 .time { font-size:13px; margin:6px 0; color:var(--el-text-color-regular) }
-article { display:flex; flex-direction:column; min-width:0; height:100%; background:var(--el-bg-color); overflow-wrap:anywhere; border:1px solid var(--el-border-color); border-radius:10px; padding:12px 16px 14px; margin:0 }
+article { display:flex; flex-direction:column; min-width:0; height:auto; background:var(--el-bg-color); overflow-wrap:anywhere; border:1px solid var(--el-border-color); border-radius:10px; padding:12px 16px 14px; margin:0 }
 .card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; margin-bottom:6px }
 .card-head .card-name { flex:1 1 auto; min-width:0; max-width:160px; font-weight:600 }
 .card-id-row, .card-lease-row { display:flex; align-items:center; gap:8px; min-height:24px; flex-wrap:nowrap }
 .card-lease-label { color:var(--el-text-color-secondary); font-size:12px; flex:0 0 auto }
 .card-body { flex:1 1 auto; min-width:0 }
 .card-purpose { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.card-actions { margin-top:auto; padding-top:8px; align-items:center }
+.card-actions { margin-top:8px; padding-top:0; align-items:center }
 .vdev-caps { display:flex; flex-direction:column; gap:6px }
 .card-cap { min-width:0; padding:7px 9px; border:1px solid var(--el-border-color-lighter); border-radius:6px; background:var(--el-fill-color-blank) }
 .card-cap--power { border-color:var(--el-color-warning-light-5) }

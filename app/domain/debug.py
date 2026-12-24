@@ -1274,6 +1274,81 @@ def power(session, auth, lid, resource_id, action, confirm=False, hold_ms=None):
     return result
 
 
+def device_power(session, auth, device_id, resource_id, action, confirm=False, hold_ms=None):
+    """按虚拟设备 ID 操作电源能力：持有自身有效租约走调试保护通道，空闲态由所有者/管理员走 PowerRes 短租约操作。"""
+    did = str(device_id or "").strip()
+    require(did.startswith("DBG-"), "虚拟设备 ID 无效", "BAD_PARAM")
+    profile, lease = debug_device.locked(session, auth, did, allow_admin=True)
+    row = next(
+        (r for r in profile.resources if r.get("resource_id") == resource_id and r.get("kind") == POWER),
+        None,
+    )
+    require(row, "资源不在虚拟设备内或不是电源通道", "FORBIDDEN")
+    action = str(action or "")
+    require(action in powerres.CHANNEL_ACTIONS, "无效电源动作", "BAD_PARAM")
+    own_active = (
+        lease.state == LeaseState.GRANTED
+        and lease.expires_at > utcnow()
+        and lease.principal_id == auth.principal.id
+        and lease.credential_id == auth.credential.id
+    )
+    if action == "power_query":
+        if own_active:
+            try:
+                return power(session, auth, lease.lease_id, resource_id, action, False, hold_ms)
+            except DomainError:
+                # DeskSerialHub 未登记调试电源项时退回 PowerRes 只读查询
+                pass
+        out = powerres.channel_action(
+            session, row["node_id"], row["power_dev"], row["channel"], "power_query",
+            by=f"web:{auth.email}", refresh=True,
+        )
+        return dict(
+            ok=out.get("result") == "ok",
+            state=out.get("state"),
+            result=out.get("result"),
+            error=out.get("error") or out.get("message"),
+            error_code=out.get("error_code"),
+        )
+    require(confirm is True, "电源写操作须 confirm=true", "CONFIRM_REQUIRED")
+    if own_active:
+        out = power(session, auth, lease.lease_id, resource_id, action, True, hold_ms)
+        if isinstance(out, dict):
+            out = dict(out)
+            out.setdefault("lease_id", lease.lease_id)
+        return out
+    if lease.state == LeaseState.GRANTED and lease.expires_at > utcnow():
+        raise DomainError("POWER_BUSY", "设备正在使用中，仅租约持有人可操作电源")
+    require(
+        profile.principal_id == auth.principal.id or auth.is_admin,
+        "仅设备所有者或管理员可操作",
+        "FORBIDDEN",
+    )
+    holder = f"web:{auth.email}"
+    node_id, power_dev, channel = row["node_id"], row["power_dev"], row["channel"]
+    powerres_lease.acquire(
+        session, node_id, power_dev, channel, holder,
+        ttl_sec=30, created_by=holder, reason=f"虚拟设备 {did} 电源操作",
+    )
+    try:
+        out = powerres.channel_action(
+            session, node_id, power_dev, channel, action,
+            by=holder, hold_ms=hold_ms,
+        )
+    finally:
+        try:
+            powerres_lease.release(session, node_id, power_dev, channel, holder, reason="虚拟设备电源操作结束")
+        except Exception:
+            pass
+    return dict(
+        ok=out.get("result") == "ok",
+        state=out.get("state"),
+        result=out.get("result"),
+        error=out.get("error") or out.get("message"),
+        error_code=out.get("error_code"),
+    )
+
+
 def web_heartbeat(session, auth, lid):
     lease = _locked(session, lid)
     _check(lease, auth, owner=True)

@@ -1375,3 +1375,57 @@ def test_node_debug_single_power_without_serial(session, client, monkeypatch):
     assert response.status_code == 200
     assert response.json()["claim_code"]
     assert not client.get(path, headers=headers).json()["available_resources"]
+
+
+def test_device_power_idle_admin_and_owner(session, setup_debug, monkeypatch):
+    """未占用虚拟设备按 device_id 查询/操作电源：管理员与他人空闲设备走 PowerRes 短租约，写操作需确认。"""
+    from dataclasses import replace
+
+    _, admin = setup_debug
+    rows = debug.catalog(session, admin)["resources"]
+    power = next(r for r in rows if r["kind"] == debug.POWER)
+    rid = power["resource_id"]
+    grant = debug.apply(session, admin, [rid])
+    did, lid = grant["lease"]["device_id"], grant["lease"]["lease_id"]
+    debug.release(session, admin, lid)
+
+    calls = {"acquire": [], "release": [], "action": []}
+
+    def fake_acquire(session, node_id, power_dev, channel, holder, **kw):
+        calls["acquire"].append((node_id, power_dev, channel, holder, kw))
+        return {"lease_id": "pr-test"}
+
+    def fake_release(session, node_id, power_dev, channel, holder, **kw):
+        calls["release"].append((node_id, power_dev, channel, holder, kw))
+        return {"lease_id": "pr-test"}
+
+    def fake_action(session, node_id, power_dev, channel, action, *, by, **kw):
+        calls["action"].append((node_id, power_dev, channel, action, by))
+        return {"result": "ok", "state": "off" if action == "power_query" else "on"}
+
+    monkeypatch.setattr(debug.powerres_lease, "acquire", fake_acquire)
+    monkeypatch.setattr(debug.powerres_lease, "release", fake_release)
+    monkeypatch.setattr(debug.powerres, "channel_action", fake_action)
+
+    q = debug.device_power(session, admin, did, rid, "power_query")
+    assert q["ok"] is True and q["state"] == "off"
+    assert calls["action"][-1][3:] == ("power_query", "web:user@test.com")
+
+    with pytest.raises(DomainError, match="confirm=true"):
+        debug.device_power(session, admin, did, rid, "power_on")
+    out = debug.device_power(session, admin, did, rid, "power_on", True)
+    assert out["ok"] is True and out["state"] == "on"
+    assert len(calls["acquire"]) == 1 and calls["acquire"][0][3] == "web:user@test.com"
+    assert len(calls["release"]) == 1 and calls["release"][0][3] == "web:user@test.com"
+
+    # 其他管理员在设备被有效租约占用时不可越过持有人操作
+    active = debug.apply(session, admin, device_id=did)
+    other_admin = replace(admin, principal=Principal(id=-1, email="other-admin@test.com"), is_admin=True)
+    with pytest.raises(DomainError) as busy:
+        debug.device_power(session, other_admin, did, rid, "power_off", True)
+    assert busy.value.code == "POWER_BUSY"
+    # 普通用户不能操作他人设备
+    with pytest.raises(DomainError) as denied:
+        debug.device_power(session, replace(admin, is_admin=False, principal=Principal(id=-2, email="x@test.com")), did, rid, "power_query")
+    assert denied.value.code == "FORBIDDEN"
+    debug.release(session, admin, active["lease"]["lease_id"])

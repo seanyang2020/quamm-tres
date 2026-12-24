@@ -31,6 +31,12 @@ const cards = [
     remaining_seconds: 1200, serial_channels: [], power_channels: [],
   },
   {
+    device_id: 'DBG-eeeeeeeeeeeeeeeeeeee', name: '管理员查看的未占用虚拟设备', owned: false, owns_device: false,
+    state: 'IDLE', source: 'tres', product: 'QM102V', purpose: '未占用时也应可直接查询并操作电源',
+    device_expires_at: '2027-01-01T00:00:00Z', remaining_seconds: 1800, serial_channels: [],
+    power_channels: [{ resource_id: 'r5', kind: 'powercom', node_id: 'n5', node_name: 'QUAMING-54', key: 'power_com18:CH4', power_dev: 'power_com18', channel: 4, access: 'control' }],
+  },
+  {
     device_id: 'masked123456', name: '本机创建的虚拟设备', masked: true, state: 'RESERVED', source: 'node',
     remaining_seconds: 600, serial_channels: [], power_channels: [],
   },
@@ -113,7 +119,15 @@ const api = (pathname) => {
     assert.equal(boxes.length, cards.length)
     for (const b of boxes) {
       assert.ok(Math.abs(b.w - boxes[0].w) <= 1, '卡片宽度应一致: ' + JSON.stringify(boxes))
-      assert.ok(Math.abs(b.h - boxes[0].h) <= 1, '卡片高度应一致: ' + JSON.stringify(boxes))
+    }
+    // 列表卡片按内容自适应高度，避免等高拉伸造成资源详情下方大片空白
+    const gaps = await page.locator('.devices article').evaluateAll((els) => els.map((el) => {
+      const box = el.getBoundingClientRect()
+      const acts = el.querySelector('.card-actions')
+      return acts ? Math.round(box.bottom - acts.getBoundingClientRect().bottom) : 0
+    }))
+    for (const gap of gaps) {
+      assert.ok(gap <= 24, '卡片操作区下方不应出现大片空白: ' + JSON.stringify(gaps))
     }
 
     // 2) 编号统一宽度：设备编号 14 字符、租约编号 12 字符；未命名回退不显示完整 DBG
@@ -155,13 +169,13 @@ const api = (pathname) => {
 
     // 4b) PowerCom 打开设备卡片时自动查询状态（off -> 关），并可实际操作（开 -> 开）
     await dlg.locator('.card-cap--power .card-cap-state', { hasText: '关' }).waitFor({ timeout: 5000 })
-    assert.ok(powerCalls.some((c) => c.action === 'power_query' && c.lease_id === FULL_LEASE && c.resource_id === 'r2'), '应通过租约查询电源状态: ' + JSON.stringify(powerCalls))
+    assert.ok(powerCalls.some((c) => c.action === 'power_query' && c.device_id === FULL_DEVICE && c.resource_id === 'r2'), '应通过设备查询电源状态: ' + JSON.stringify(powerCalls))
     await dlg.locator('.card-cap--power button', { hasText: '开' }).click()
     await dlg.locator('.card-cap--power .card-cap-state', { hasText: '开' }).waitFor({ timeout: 5000 })
     const onCall = powerCalls.find((c) => c.action === 'power_on')
     assert.ok(onCall, '应调用 power_on: ' + JSON.stringify(powerCalls))
     assert.equal(onCall.confirm, true)
-    assert.equal(onCall.lease_id, FULL_LEASE)
+    assert.equal(onCall.device_id, FULL_DEVICE)
     assert.equal(onCall.resource_id, 'r2')
 
     // 4c) TCP COM 浏览器打开：复用 COMRes console-url，带 node_id 和 slot
@@ -172,6 +186,25 @@ const api = (pathname) => {
     assert.ok(consoleQueries.some((q) => q.includes('node_id=n1') && q.includes('slot=1')), '浏览器打开应请求节点控制台: ' + JSON.stringify(consoleQueries))
     await popup.close()
     await dlg.locator('.el-dialog__footer button', { hasText: '关闭' }).click()
+
+    // 4d) 未占用虚拟设备（管理员查看他人设备）也能直接查询并操作 PowerCom，不依赖调试租约
+    powerState = "off"
+    const idleCard = page.locator('.devices article', { hasText: '管理员查看的未占用虚拟设备' }).first()
+    await idleCard.locator('.card-id-row .entity-id').click()
+    await page.waitForSelector('.vdev-detail-dialog', { state: 'visible' })
+    const idleDlg = page.locator('.vdev-detail-dialog')
+    await idleDlg.locator('.card-cap--power .card-cap-state', { hasText: '关' }).waitFor({ timeout: 5000 })
+    const idleQuery = powerCalls.find((c) => c.action === 'power_query' && c.device_id === 'DBG-eeeeeeeeeeeeeeeeeeee')
+    assert.ok(idleQuery, '未占用设备应以 device_id 查询电源: ' + JSON.stringify(powerCalls))
+    assert.ok(!idleQuery.lease_id, '未占用设备没有租约，不应传 lease_id')
+    const idleOffBtn = idleDlg.locator('.card-cap--power button', { hasText: '开' })
+    assert.equal(await idleOffBtn.isDisabled(), false, '未占用设备的电源开按钮应可操作')
+    await idleOffBtn.click()
+    await idleDlg.locator('.card-cap--power .card-cap-state', { hasText: '开' }).waitFor({ timeout: 5000 })
+    const idleOn = powerCalls.find((c) => c.action === 'power_on' && c.device_id === 'DBG-eeeeeeeeeeeeeeeeeeee')
+    assert.ok(idleOn, '未占用设备应能实际执行 power_on: ' + JSON.stringify(powerCalls))
+    assert.equal(idleOn.confirm, true)
+    await idleDlg.locator('.el-dialog__footer button', { hasText: '关闭' }).click()
 
     // 5) 资源调度占用表复用同一编号/名称组件：12/14 字符宽度
     await page.locator('.el-menu-item', { hasText: '资源调度' }).click()

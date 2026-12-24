@@ -1334,6 +1334,10 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
                                labels=payload.get("labels"), roles=payload.get("roles"), request_id=payload.get("request_id",""),
                                force_tcp_resource_id=payload.get("force_tcp_resource_id"),
                                confirm=payload.get("confirm", False))
+        if operation == "power" and payload.get("device_id"):
+            return debug.device_power(session, auth, payload.get("device_id"), payload.get("resource_id"),
+                                      payload.get("action"), payload.get("confirm") is True,
+                                      payload.get("hold_ms"))
         if not isinstance(lid, str) or not lid.startswith("DL-"):
             raise HTTPException(400, "缺少调试租约 ID")
         if operation == "power":
