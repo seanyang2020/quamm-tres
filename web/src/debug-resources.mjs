@@ -123,15 +123,32 @@ export function canEditBinding(card, admin) {
     (card.owns_device || admin) && !!card.device_expires_at
 }
 
-export function editPool(channels, available) {
-  const rows = []
-  const seen = new Set()
-  for (const r of [...(channels || []), ...(available || [])]) {
-    if (!r?.resource_id || seen.has(r.resource_id)) continue
-    seen.add(r.resource_id)
-    rows.push(r)
+function samePowerStrip(a, b) {
+  const controller = r => r.power_dev || r.key?.replace(/:CH\d+$/i, '')
+  return a.kind === 'powercom' && b.kind === 'powercom' && a.node_id === b.node_id &&
+    !!controller(a) && controller(a) === controller(b)
+}
+
+export function otherBoundPower(channels, bound, deviceId) {
+  return bound.filter(r => r.device_id !== deviceId &&
+    channels.some(c => samePowerStrip(c, r)) &&
+    !channels.some(c => sameResource(c, r) || (samePowerStrip(c, r) && c.key && c.key === r.key)))
+}
+
+export function editPool(channels = [], available = []) {
+  const nearby = [], rest = []
+  for (const r of available) {
+    const sameStrip = channels.some(c => samePowerStrip(c, r))
+    if (sameStrip) nearby.push(r)
+    else rest.push(r)
   }
-  return rows
+  return lookupPool(channels, [...nearby, ...rest])
+}
+
+export function filterEditPool(pool, kind, search) {
+  const query = search.trim().toLowerCase()
+  return pool.filter(r => (!kind || r.kind === kind) &&
+    [resourceLabel(r), r.node_ip, r.label, r.endpoint].join(' ').toLowerCase().includes(query))
 }
 
 export function idsChanged(before, after) {

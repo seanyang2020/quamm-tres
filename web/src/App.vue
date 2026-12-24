@@ -1,5 +1,6 @@
 <script setup>
 import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
+import { virtualSerialTargets, serialPoolCounts } from './virtualSerial.mjs'
 import DebugResources from './DebugResources.vue'
 import ComputerLogin from './ComputerLogin.vue'
 import PhoneAssist from './PhoneAssist.vue'
@@ -16,6 +17,7 @@ import {
   filterBindTargets,
 } from './powerresBindTargets.js'
 import {
+  virtualPowerTargets,
   aggregateDevices as prAggregateDevices,
   filterDeviceOverview as prFilterDeviceOverview,
 } from './powerresDevices.js'
@@ -624,7 +626,7 @@ function openDeviceAdd(presetModel) {
 async function loadSerialAddResources() {
   serialAddLoading.value = true
   try {
-    const r = await api('/api/wirelog/serial-resources')
+    const [r] = await Promise.all([api('/api/wirelog/serial-resources'), refreshVirtualBindings(true)])
     serialAddResources.value = (r.resources || [])
   } catch (e) { ElMessage.error('读取串口资源失败：' + String(e.message || e)) }
   finally { serialAddLoading.value = false }
@@ -693,6 +695,10 @@ async function probeSerialResource(row) {
 }
 
 function onSerialRowClick(row) {
+  if (serialTarget.value(row) || virtualUnknown.value) {
+    ElMessage.info(serialTarget.value(row) || '虚拟绑定待核实，请刷新')
+    return
+  }
   if (row.bound_device_id) {
     ElMessage.info('该串口已绑定设备：' + serialBoundRemark(row))
     return
@@ -2494,6 +2500,36 @@ const packageForm = reactive({
   file: null,
 })
 
+// Both resource views use the same permission-filtered virtual wiring snapshot.
+const virtualBindings = ref(null)
+const virtualUnknown = computed(() => virtualBindings.value === null)
+const serialTarget = computed(() => virtualSerialTargets(virtualBindings.value || []))
+const prVirtualTarget = computed(() => virtualPowerTargets(virtualBindings.value || []))
+let bindingChecked = 0
+let bindingRequest
+watch(me, () => {
+  virtualBindings.value = null
+  bindingChecked = 0
+  bindingRequest = null
+}, { flush: 'sync' })
+function refreshVirtualBindings(force = false) {
+  if (bindingRequest) return bindingRequest
+  if (!force && Date.now() - bindingChecked < 15000) return
+  const user = me.value
+  const request = api('/api/debug/resources').then(data => {
+    if (me.value === user) virtualBindings.value = Array.isArray(data?.bound_resources) ? data.bound_resources : null
+  }).catch(() => {
+    if (me.value === user) virtualBindings.value = null
+  }).finally(() => {
+    if (bindingRequest === request) {
+      bindingChecked = Date.now()
+      bindingRequest = null
+    }
+  })
+  bindingRequest = request
+  return request
+}
+
 const comresAllRows = computed(() => {
   const inactive = comresInactive.value || []
   if (comresShowInactiveOnly.value) {
@@ -2509,14 +2545,13 @@ const comresAllRows = computed(() => {
 /** 设备中心顶部：串口资源 / 在池端口（来自 /api/comres/resources） */
 const comresPortStats = computed(() => {
   const allocated = (comresAllocated.value || []).length
-  const bound = (comresBound.value || []).length
-  const pool = (comresPool.value || []).length
+  const { bound, pool } = serialPoolCounts(comresBound.value, comresPool.value, serialTarget.value)
   const inactive = (comresInactive.value || []).length
   return {
     total: allocated + bound + pool + inactive,
     allocated,
-    bound,
-    pool,
+    bound: virtualUnknown.value ? '—' : bound,
+    pool: virtualUnknown.value ? '—' : pool,
     inactive,
   }
 })
@@ -2791,8 +2826,8 @@ function portOccupancyLabel(row) {
     const exp = meta.allocated_expire ? formatLocal(meta.allocated_expire) : '—'
     return '占用：' + by + ' · 到期 ' + exp
   }
-  if (meta && meta.state === 'bound') return '已绑定未分配'
-  return '资源池'
+  if (serialTarget.value(row, wlDetailId.value) || meta?.state === 'bound') return '已绑定未分配'
+  return virtualUnknown.value ? '虚拟绑定待核实' : '资源池'
 }
 function portSn(row) {
   if (row.sn) return row.sn
@@ -2811,8 +2846,8 @@ function comresOccupancyLabel(row) {
     const exp = row.allocated_expire ? formatLocal(row.allocated_expire) : '—'
     return '占用：' + by + ' · 到期 ' + exp
   }
-  if (row && row.state === 'bound') return '已绑定未分配'
-  return '资源池'
+  if (serialTarget.value(row) || row?.state === 'bound') return '已绑定未分配'
+  return virtualUnknown.value ? '虚拟绑定待核实' : '资源池'
 }
 function comresRowClass({ row }) {
   const parts = []
@@ -2942,7 +2977,7 @@ async function loadComresResources(retry = 2) {
   comresLoading.value = true
   comresError.value = ''
   try {
-    const r = await api('/api/comres/resources')
+    const [r] = await Promise.all([api('/api/comres/resources'), refreshVirtualBindings(true)])
     comresAllocated.value = Array.isArray(r && r.allocated) ? r.allocated : []
     comresBound.value = Array.isArray(r && r.bound) ? r.bound : []
     comresPool.value = Array.isArray(r && r.pool) ? r.pool : []
@@ -3649,12 +3684,12 @@ const prStats = computed(() => {
       const nid = it.node_id || prNodeId.value || ''
       devs.add(nid + '\0' + it.power_dev)
     }
-    if (prRowBound(it)) bound += 1
+    if (prRowBound(it) || prVirtualTarget.value(it)) bound += 1
   }
   return { devices: devs.size, channels: items.length, bound }
 })
 
-const prDeviceOverview = computed(() => prAggregateDevices(prAllItems.value || []))
+const prDeviceOverview = computed(() => prAggregateDevices(prAllItems.value || [], prVirtualTarget.value))
 
 const prFilteredDevices = computed(() => {
   let list = prDeviceOverview.value || []
@@ -5568,6 +5603,8 @@ function prBindingEnabled(row) {
 // ---- 0.54.42b：四态（未注册 / 离线 / 绑定设备已删除 / 正常） --------------
 
 function prBlockedReason(row) {
+  if (prVirtualTarget.value(row)) return '已绑定虚拟设备，请在虚拟设备中管理'
+  if (!prRowBound(row) && virtualUnknown.value) return '虚拟设备绑定状态待核实'
   const r = row && row.disabled_reason
   if (r === 'unregistered') return '未注册（本机使用中），不可远端操作'
   if (r === 'offline') return '通道离线，动作不可用'
@@ -5585,6 +5622,8 @@ function prStateTag(row) {
   if (r === 'offline') return { text: '离线', type: 'info' }
   if (r === 'device_missing') return { text: '绑定设备已删除', type: 'danger' }
   if (r === 'device_absent') return { text: '设备未接', type: 'danger' }
+  if (prVirtualTarget.value(row)) return { text: '虚拟设备已绑定', type: 'success' }
+  if (!prRowBound(row) && virtualUnknown.value) return { text: '绑定待核实', type: 'warning' }
   if (!prRowBound(row)) return { text: '未绑定', type: 'info' }
   if (prRowLease(row)) return { text: prLeaseText(row), type: 'warning' }
   if (!prBindingEnabled(row)) return { text: '停用', type: 'info' }
@@ -6096,6 +6135,7 @@ async function enterPowerRes() {
 }
 
 async function loadPowerResOverview() {
+  await refreshVirtualBindings(true)
   prError.value = ''
   prUnsupported.value = false
   prLoading.value = true
@@ -6210,6 +6250,7 @@ function prPatchItems(next) {
 async function prSilentRefresh() {
   if (!prPageActive() || prSilentBusy) return
   prSilentBusy = true
+  refreshVirtualBindings()
   let ok = true
   try {
     // ① overview（节点视图 + 下拉数据源）
@@ -6379,6 +6420,7 @@ function comresPatchNodes(nodes) {
 async function comresSilentRefresh(tab = comresTab.value) {
   if (!comresPageActive() || comresSilentBusy) return
   comresSilentBusy = true
+  refreshVirtualBindings()
   let ok = true
   try {
     if (tab === 'nodes') {
@@ -6539,6 +6581,7 @@ async function prIncrPull(nid) {
 async function prIncrRefresh() {
   if (prIncrBusy || !prPageActive()) return
   prIncrBusy = true
+  refreshVirtualBindings()
   let ok = true
   try {
     const nid = prNodeId.value
@@ -9836,8 +9879,9 @@ const legendRole = [
                     {{ portMac(row) || '无 MAC' }}
                   </div>
                 </template>
-                <template v-else>
-                  <el-tag size="small" type="info">未绑定设备</el-tag>
+                <div v-if="serialTarget(row, wlDetailId)">{{ serialTarget(row, wlDetailId) }}</div>
+                <template v-else-if="!row.bound_device_id">
+                  <el-tag size="small" type="info">{{ virtualUnknown ? '虚拟绑定待核实' : '未绑定设备' }}</el-tag>
                   <div class="wl-com-sub">
                     {{ portMac(row) ? '指纹 MAC ' + portMac(row) : '等待指纹识别' }}
                   </div>
@@ -9942,8 +9986,8 @@ const legendRole = [
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <span>资源池视图（/api/comres/resources）
                 <el-tag size="small" type="warning" style="margin-left:8px">已分配 {{ comresAllocated.length }}</el-tag>
-                <el-tag size="small" type="success" style="margin-left:4px">已绑定 {{ comresBound.length }}</el-tag>
-                <el-tag size="small" type="info" style="margin-left:4px">池 {{ comresPool.length }}</el-tag>
+                <el-tag size="small" type="success" style="margin-left:4px">已绑定 {{ comresPortStats.bound }}</el-tag>
+                <el-tag size="small" type="info" style="margin-left:4px">池 {{ comresPortStats.pool }}</el-tag>
                 <el-tag size="small" type="info" effect="plain" style="margin-left:4px">失效 {{ comresInactive.length }}</el-tag>
                 <el-tag size="small" :type="comresReachSummary.fail ? 'danger' : 'success'" style="margin-left:4px">
                   可达 {{ comresReachSummary.ok }}/{{ comresReachSummary.total }}
@@ -10003,7 +10047,10 @@ const legendRole = [
                     {{ row.bound_device ? (row.bound_device.name || row.bound_device_id || row.device_id) : (row.bound_device_id || row.device_id) }}
                   </el-button>
                 </template>
-                <el-tag v-else size="small" type="info">未绑定</el-tag>
+                <div v-if="serialTarget(row)">{{ serialTarget(row) }}</div>
+                <el-tag v-else-if="!row.bound_device_id && !row.device_id" size="small" type="info">
+                  {{ virtualUnknown ? '虚拟绑定待核实' : '未绑定' }}
+                </el-tag>
                 <div class="wl-com-sub">{{ row.mac || '无 MAC' }}</div>
               </template>
             </el-table-column>
@@ -10378,7 +10425,7 @@ const legendRole = [
                 <template #default="{ row }">{{ row.channels != null ? row.channels : '—' }}</template>
               </el-table-column>
               <el-table-column label="已绑定" width="90">
-                <template #default="{ row }">{{ row.bound != null ? row.bound : '—' }}</template>
+                <template #default="{ row }">{{ prDeviceOverview.filter(d => d.node_id === row.node_id).reduce((n, d) => n + d.bound_channels, 0) }}</template>
               </el-table-column>
               <el-table-column label="在线设备" width="110">
                 <template #default="{ row }">
@@ -10538,7 +10585,8 @@ const legendRole = [
                       </a>
                       <span v-if="prBoundSlot(row) != null" class="comres-muted">({{ prBoundSlot(row) }})</span>
                     </template>
-                    <span v-else>-</span>
+                    <span v-if="prVirtualTarget(row)"> {{ prVirtualTarget(row) }}</span>
+                    <span v-else-if="!prRowBound(row)">{{ virtualUnknown ? '虚拟绑定待核实' : '-' }}</span>
                   </template>
                 </el-table-column>
                 <el-table-column label="操作" min-width="280" fixed="right">
@@ -10705,7 +10753,8 @@ const legendRole = [
                       >{{ prDeviceName(prBoundDeviceId(row)) || prBoundDeviceId(row) }}</a>
                       <span v-if="prBoundSlot(row) != null" class="comres-muted">({{ prBoundSlot(row) }})</span>
                     </template>
-                    <span v-else>-</span>
+                    <span v-if="prVirtualTarget(row)"> {{ prVirtualTarget(row) }}</span>
+                    <span v-else-if="!prRowBound(row)">{{ virtualUnknown ? '虚拟绑定待核实' : '-' }}</span>
                   </template>
                 </el-table-column>
                 <el-table-column label="操作" min-width="380" fixed="right">
@@ -10772,7 +10821,8 @@ const legendRole = [
                                    :loading="prIsActionBusy(row)" :disabled="prIsActionBusy(row)"
                                    @click="doPrCompensateOn(row)">补偿开</el-button>
                       </span>
-                      <el-tooltip v-if="!prRowBound(row) && me.role === 'admin' && prBlockedReason(row)"
+                      <span v-if="prVirtualTarget(row)" class="comres-muted">虚拟设备中管理</span>
+                      <el-tooltip v-else-if="!prRowBound(row) && me.role === 'admin' && prBlockedReason(row)"
                                   :content="prBlockedReason(row)" placement="top">
                         <span style="display:inline-flex">
                           <el-button size="small" type="primary" link disabled>绑定</el-button>
@@ -11848,7 +11898,7 @@ const legendRole = [
             </div>
             <el-table :data="serialAddResources" border size="small" max-height="320"
                       v-loading="serialAddLoading" style="width:100%"
-                      :row-class-name="({ row }) => row.bound_device_id ? 'serial-row-bound' : ''"
+                      :row-class-name="({ row }) => row.bound_device_id || serialTarget(row) ? 'serial-row-bound' : ''"
                       :row-style="{ cursor: 'pointer' }" @row-click="onSerialRowClick">
               <el-table-column label="日志机/路" min-width="150">
                 <template #default="{ row }">
@@ -11881,6 +11931,8 @@ const legendRole = [
                   <template v-if="row.bound_device_id">
                     <div>{{ serialBoundRemark(row) }}</div>
                   </template>
+                  <div v-if="serialTarget(row)">{{ serialTarget(row) }}</div>
+                  <div v-else-if="virtualUnknown">虚拟绑定待核实</div>
                 </template>
               </el-table-column>
               <el-table-column label="操作" width="200">
@@ -11889,7 +11941,8 @@ const legendRole = [
                              @click.stop="jumpToDevice(row.bound_device_id)">查看设备</el-button>
                   <el-button v-if="row.bound_device_id" size="small" link type="danger"
                              @click.stop="unbindSerialSlot(row)">解绑</el-button>
-                  <template v-else>
+                  <span v-else-if="serialTarget(row)">虚拟设备中管理</span>
+                  <template v-else-if="!virtualUnknown">
                     <el-button size="small" link type="primary"
                                :loading="serialProbingKey === (row.node_id + ':' + row.slot)"
                                :disabled="!!serialProbingKey"

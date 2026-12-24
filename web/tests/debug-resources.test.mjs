@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
-  creationPayload, deviceEditPayload, editPool, idsChanged, idleTcpTarget, labelsFor,
-  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLabel, resourceLocked,
+  creationPayload, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor,
+  locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked,
   rolesFor, sections,
 } from '../src/debug-resources.mjs'
 
@@ -147,4 +147,25 @@ test('PowerCom channels identify the controller even on the same node and channe
   assert.equal(resourceLabel({ ...b, key: undefined }), resourceLabel(b))
   assert.equal(resourceLabel({ ...base, key: a.key }), 'QUAMING-54 · quam54-cmd-com17:CH2')
   assert.equal(resourceLabel(rows[0]), 'desk · COM3')
+})
+
+test('editing CH2 surfaces CH1 on the same strip before unrelated ports and preserves hidden selections', () => {
+  const ch1 = { ...rows[1], com: 'COM34' }
+  const ch2 = { ...ch1, resource_id: 'ch2', key: 'relay:CH2' }
+  const pool = editPool([rows[0], ch2], [rows[2], rows[3], ch1, ch2])
+  assert.deepEqual(pool, [rows[0], ch2, ch1, rows[2], rows[3]])
+  assert.deepEqual(filterEditPool(pool, 'powercom', ' com34 '), [ch2, ch1])
+  assert.deepEqual(filterEditPool(pool, '', 'relay:ch1'), [ch1, rows[3]])
+  assert.deepEqual(filterEditPool(pool, 'tcp-com', 'CH1'), [])
+  assert.deepEqual(filterEditPool(pool, '', ''), [rows[0], ch2, ch1, rows[2], rows[3]])
+})
+
+test('editor explains other bindings on this strip without offering them for selection', () => {
+  const current = { ...rows[1], device_id: 'me' }
+  const other = { ...current, key: 'relay:CH2', resource_id: 'ch2', device_id: 'other', name: 'COM3' }
+  const bound = [current, other, rows[3], { ...other, power_dev: 'another' }]
+  assert.deepEqual(otherBoundPower([current], bound, 'me'), [other])
+  assert.equal(bindingHint(other, []), '已绑定到 COM3')
+  assert.deepEqual(otherBoundPower([rows[0]], bound, 'me'), [])
+  assert.deepEqual(editPool([current], []), [current])
 })
