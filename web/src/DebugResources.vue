@@ -39,6 +39,17 @@ const post = (op, data) => props.api('/api/debug/' + op, {
 
 function openDetail(c) { detailCard.value = c }
 function cardName(c) { return displayDeviceName(c?.name, c?.device_id, true) }
+function capKind(r) { return r.kind === 'powercom' ? '电源' : '串口' }
+function capMeta(r) {
+  const parts = []
+  if (r.baud) parts.push(String(r.baud) + ' baud')
+  if (r.access === 'read_only' || r.role === 'board_id') parts.push('只读 / 板号')
+  const label = r.note || (r.label && r.label !== r.key ? r.label : '')
+  if (label) parts.push(label)
+  const proto = r.capabilities?.modem?.protocols?.join(' / ')
+  if (proto) parts.push(proto)
+  return parts.join(' · ')
+}
 async function copyLeaseId(id) {
   try {
     await navigator.clipboard.writeText(id)
@@ -492,12 +503,23 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <p v-if="c.shared && c.state === 'GRANTED'">{{ c.owns_device ? '已借出，释放后可再次使用' : '借用中，设备配置归原所有者' }}</p>
             <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
             <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
-            <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
-            <details v-if="!c.masked"><summary>资源详情</summary>
-              <p v-if="c.instructions" style="white-space:pre-wrap">{{ c.instructions }}</p>
-              <p v-for="r in channels(c)" :key="r.resource_id">{{ resourceLabel(r) }} {{ r.baud }}
-                {{ r.note || (r.label !== r.key ? r.label : '') }} {{ r.access === 'read_only' ? '只读' : '' }}
-                {{ r.capabilities?.modem?.protocols?.join(' / ') }}</p>
+            <template v-else>
+              <p class="card-source">{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
+              <div class="card-caps-head"><span>能力</span><span>{{ channels(c).length }} 项</span></div>
+              <div v-if="channels(c).length" class="card-caps">
+                <div v-for="r in channels(c)" :key="r.resource_id" class="card-cap"
+                     :title="[resourceLabel(r), capMeta(r)].filter(Boolean).join(' · ')">
+                  <div class="card-cap-head">
+                    <el-tag size="small" :type="r.kind === 'powercom' ? 'warning' : 'info'" effect="plain">{{ capKind(r) }}</el-tag>
+                    <span class="card-cap-name">{{ resourceLabel(r) }}</span>
+                  </div>
+                  <div v-if="capMeta(r)" class="card-cap-meta">{{ capMeta(r) }}</div>
+                </div>
+              </div>
+              <p v-else class="vdev-empty">未绑定串口 / 电源资源</p>
+            </template>
+            <details v-if="!c.masked && c.instructions"><summary>使用说明</summary>
+              <p style="white-space:pre-wrap">{{ c.instructions }}</p>
             </details>
           </div>
           <div v-if="!c.masked" class="row tags card-actions">
@@ -688,6 +710,13 @@ article { display:flex; flex-direction:column; min-width:0; height:100%; backgro
 .card-body { flex:1 1 auto; min-width:0 }
 .card-purpose { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .card-actions { margin-top:auto; padding-top:8px; align-items:center }
+.card-source { margin:4px 0 6px }
+.card-caps-head { display:flex; align-items:center; justify-content:space-between; color:var(--el-text-color-secondary); font-size:12px; margin:8px 0 4px }
+.card-caps { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; max-height:132px; overflow:auto; align-content:start }
+.card-cap { min-width:0; padding:6px 8px; border:1px solid var(--el-border-color-lighter); border-radius:6px; background:var(--el-fill-color-blank) }
+.card-cap-head { display:flex; align-items:center; gap:6px; min-width:0 }
+.card-cap-name { flex:1 1 auto; min-width:0; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.card-cap-meta { margin-top:4px; font-size:12px; color:var(--el-text-color-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .vdev-detail h4 { margin:14px 0 6px; font-weight:600; font-size:14px }
 .vdev-detail-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px }
 .vdev-detail-head :deep(.entity-name) { font-weight:700; font-size:15px; max-width:100% !important }

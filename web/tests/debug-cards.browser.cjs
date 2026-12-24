@@ -107,6 +107,13 @@ const api = (pathname) => {
     assert.ok(compact[1].text.includes('未命名虚拟设备'), '未命名虚拟设备应回退为统一文案')
     assert.ok(!compact[1].text.includes('DBG-aaaaaaaaaaaaaaaaaaaa'), '未命名卡片不应回退显示完整 DBG 编号')
 
+    // 2b) 卡片直接展示已申请的串口 / 电源能力卡片
+    const caps = await page.locator('.devices article').first().locator('.card-cap').allInnerTexts()
+    assert.equal(caps.length, 2, '卡片应展示 2 项能力: ' + JSON.stringify(caps))
+    assert.ok(caps.some((t) => t.includes('串口') && t.includes('COM12') && t.includes('115200')), '串口能力卡: ' + JSON.stringify(caps))
+    assert.ok(caps.some((t) => t.includes('电源') && t.includes('CH1')), '电源能力卡: ' + JSON.stringify(caps))
+    assert.ok(compact[1].text.includes('未绑定串口 / 电源资源'), '无资源卡片应展示占位文案')
+
     // 3) 悬浮显示完整编号 + 复制入口
     await page.locator('.devices article .card-id-row .entity-id').first().hover()
     await page.waitForTimeout(300)
