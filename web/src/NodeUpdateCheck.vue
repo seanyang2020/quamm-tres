@@ -7,6 +7,7 @@ const states = {
   received: '端侧已收到', checking: '检查中', current: '已是最新版本',
   available: '发现更新，请查看本机策略', waiting_idle: '等待空闲或维护窗口',
   scheduled: '已安排安装，等待新版上线', disabled: '本机禁止远程检查',
+  incompatible: '版本不兼容', manual_required: '需要手动升级',
   busy: '已有检查或请求过于频繁', retry_later: '暂未完成，稍后重试', expired: '请求已过期',
 }
 const policies = {
