@@ -3,8 +3,8 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   STATE_TEXT, bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
-  creationPayload, deviceEditPayload, editPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
-  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLabel, resourceLocked, rolesFor, sections,
+  creationPayload, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
+  locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked, rolesFor, sections,
 } from './debug-resources.mjs'
 
 const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
@@ -142,7 +142,7 @@ function edit(c) {
     r.identity_changed && r.device_id === c.device_id && r.state !== 'CONFLICT')]
     .filter(r => c.source !== 'node' || r.node_id === rows[0]?.node_id)
   editor.value = {
-    id: c.device_id, card: c, bind, original: rows.map(r => r.resource_id),
+    id: c.device_id, card: c, bind, kind: '', search: '', original: rows.map(r => r.resource_id),
     ids: rows.map(r => r.resource_id),
     pool: bind ? editPool(rows, candidates) : rows,
     board: Object.fromEntries(rows.filter(r => r.access === 'read_only' || r.role === 'board_id').map(r => [r.resource_id, true])),
@@ -152,6 +152,18 @@ function edit(c) {
     },
   }
 }
+const visibleEditorRows = computed(() => {
+  const current = editor.value
+  return current ? filterEditPool(current.pool, current.kind, current.search) : []
+})
+
+const occupiedPower = computed(() => {
+  const current = editor.value
+  if (!current?.bind) return []
+  const others = otherBoundPower(channels(current.card), bound.value, current.id)
+  return filterEditPool(others, current.kind, current.search)
+})
+
 function editorRows() {
   return editor.value.pool.filter(r => editor.value.ids.includes(r.resource_id))
 }
@@ -511,8 +523,20 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
         <el-form-item label="接线与使用说明"><el-input type="textarea" v-model="editor.changes.instructions" maxlength="1024"/></el-form-item>
         <template v-if="editor.bind">
           <p>可保留现有资源，或勾选未绑定资源。最多 3 路电源。变更绑定需确认。</p>
+          <div class="editor-filters">
+            <el-radio-group v-model="editor.kind" size="small">
+              <el-radio-button value="">全部</el-radio-button>
+              <el-radio-button value="tcp-com">串口</el-radio-button>
+              <el-radio-button value="powercom">电源</el-radio-button>
+            </el-radio-group>
+            <el-input v-model="editor.search" clearable placeholder="搜索节点、串口、插线板或通道" />
+          </div>
           <div class="list editor-list">
-            <div v-for="r in editor.pool" :key="r.resource_id" class="resource">
+            <p v-for="r in occupiedPower" :key="'bound-' + r.resource_id">
+              {{ resourceLabel(r) }} · {{ bindingHint(r, cards) }}
+            </p>
+            <p v-if="!visibleEditorRows.length && !occupiedPower.length">没有匹配的资源，请检查筛选条件或通道占用情况。</p>
+            <div v-for="r in visibleEditorRows" :key="r.resource_id" class="resource">
               <el-checkbox :model-value="editor.ids.includes(r.resource_id)" :disabled="busy || editorLocked(r)"
                 @change="checked => toggleEdit(r, checked)">
                 {{ resourceLabel(r) }}
@@ -556,6 +580,8 @@ h4 { margin:14px 0 6px; font-weight:600 }
 .resource { padding:5px 8px; border-bottom:1px solid var(--el-border-color-lighter) }
 .resource .el-input { width:min(240px,100%) }
 .list { max-height:52vh; overflow:auto; margin-top:10px; overflow-wrap:anywhere }
+.editor-filters { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
+.editor-filters .el-input { flex:1 1 220px }
 .editor-list { max-height:32vh }
 .editor-list .resource .el-checkbox:first-child { flex-basis:300px; height:auto; min-height:32px; min-width:0 }
 .editor-list :deep(.el-checkbox__label) { white-space:normal; overflow-wrap:anywhere }

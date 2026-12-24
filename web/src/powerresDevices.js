@@ -67,7 +67,7 @@ function rowBound(row) {
  * @param {Array<object>} items 通道级 inventory 行（可跨节点）
  * @returns {Array<object>} 设备总览行
  */
-export function aggregateDevices(items) {
+export function aggregateDevices(items, virtualTarget) {
   const groups = new Map()
   for (const row of items || []) {
     if (!row || typeof row !== 'object') continue
@@ -113,7 +113,7 @@ export function aggregateDevices(items) {
       } else if (channelFailed(r)) {
         failN += 1
       }
-      if (rowBound(r)) boundN += 1
+      if (rowBound(r) || virtualTarget?.(r)) boundN += 1
       if (r.stale) {
         stale = true
         if (r.stale_since && (stale_since == null || String(r.stale_since) < String(stale_since))) {
@@ -186,3 +186,15 @@ export function filterDeviceOverview(devices, keyword) {
 }
 
 export { channelOnline, channelFailed, isChannelAbsent }
+
+// 功能上仍区分实体绑定与虚拟接线，避免将 DBG 设备传给实体解绑接口。
+export function virtualPowerTargets(resources) {
+  const targets = new Map()
+  const key = r => JSON.stringify([r.node_id, r.power_dev, String(r.channel)])
+  for (const r of resources) {
+    if (r.kind !== 'powercom' || !r.node_id || !r.power_dev || r.channel == null) continue
+    const name = [r.name, r.device_id].filter(Boolean).join(' · ')
+    targets.set(key(r), ['虚拟设备', name, r.state === 'CONFLICT' ? '绑定冲突' : ''].filter(Boolean).join(' · '))
+  }
+  return row => targets.get(key(row))
+}
