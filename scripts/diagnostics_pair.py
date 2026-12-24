@@ -5,17 +5,29 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 import re
 import secrets
+
+
+def valid_origin(origin: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+        return bool(
+            parsed.scheme == "https"
+            and parsed.hostname
+            and parsed.port != 0
+            and origin == "https://" + parsed.netloc
+            and re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", parsed.netloc)
+        )
+    except ValueError:
+        return False
 
 
 def provision(directory: Path, site: str, origins: list[str], pairs: list[str]):
     if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", site):
         raise ValueError("站点编号无效")
-    if not origins or not all(
-        re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", value)
-        for value in origins
-    ):
+    if not origins or not all(valid_origin(value) for value in origins):
         raise ValueError("请指定可信 HTTPS Origin，不含路径")
     if os.name != "posix":
         raise ValueError("请在受保护的 Linux 管理机上生成配对材料")

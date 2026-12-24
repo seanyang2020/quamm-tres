@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .diag_events import EventBuffer, sanitize_event, sanitize_snapshot, DiagEventError
 from .diag_sessions import (
@@ -25,6 +26,20 @@ COM = re.compile(r"COM[1-9][0-9]{0,4}")
 IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 
 
+def valid_origin(origin: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+        return bool(
+            parsed.scheme == "https"
+            and parsed.hostname
+            and parsed.port != 0
+            and origin == "https://" + parsed.netloc
+            and re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", parsed.netloc)
+        )
+    except ValueError:
+        return False
+
+
 def load_registry():
     path = os.getenv("TRES_DIAGNOSTICS_CONFIG")
     if not path:
@@ -37,11 +52,7 @@ def load_registry():
         if (
             not isinstance(origins, list)
             or not origins
-            or not all(
-                isinstance(x, str)
-                and re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", x)
-                for x in origins
-            )
+            or not all(isinstance(x, str) and valid_origin(x) for x in origins)
         ):
             return {}
         pairs = cfg["nodes"]
