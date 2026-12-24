@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api import diagnostics
 from app.api.router import router as api_router
 from app.api.comres_router import router as comres_router
 from app.api.recovery_router import router as recovery_router
@@ -60,6 +61,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Quamm TRES", lifespan=lifespan)
+app.include_router(diagnostics.router, prefix="/api")
+app.include_router(diagnostics.stream, prefix="/api")
 app.include_router(api_router)
 app.include_router(wirelog_router, prefix="/api")
 app.include_router(comres_router, prefix="/api")  # COMRes §2.7；旧 /api/wirelog 并存

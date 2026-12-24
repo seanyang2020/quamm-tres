@@ -270,7 +270,7 @@ describe('injected request client', () => {
 
 describe('NodeDiagnostics.vue contract', () => {
   const vue = readFileSync(join(here, '../src/NodeDiagnostics.vue'), 'utf8')
-  it('is an independent component with injectable inputs and no App.vue edit', () => {
+  it('is an independent component with injectable inputs mounted in CtrlRes', () => {
     assert.match(vue, /nodeId/)
     assert.match(vue, /ports/)
     assert.match(vue, /capabilities/)
@@ -279,6 +279,8 @@ describe('NodeDiagnostics.vue contract', () => {
     assert.match(vue, /跟踪/)
     assert.match(vue, /需升级/)
     assert.doesNotMatch(vue, /from ['"]\.\/App\.vue['"]/)
-    assert.equal(readFileSync(join(here, '../src/App.vue'), 'utf8').includes('NodeDiagnostics'), false)
+    const app = readFileSync(join(here, '../src/App.vue'), 'utf8')
+    assert.match(app, /<NodeDiagnostics v-if="diagNode\?\.diag_v1"/)
+    assert.match(app, /:capabilities="diagNode" :request="api"/)
   })
 })

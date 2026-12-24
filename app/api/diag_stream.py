@@ -84,6 +84,7 @@ def create_diag_stream_router(
     allowed_origins: Iterable[str] | None = None,
     service: DiagEventService | None = None,
     stream_tick_s: float = 1.0,
+    websocket_only: bool = False,
 ) -> APIRouter:
     clock = clock or SystemClock()
     origins = frozenset(allowed_origins or ())
@@ -287,6 +288,8 @@ def create_diag_stream_router(
                     pass
 
     router.diag_service = svc  # type: ignore[attr-defined]
+    if websocket_only:
+        router.routes[:] = [r for r in router.routes if r.path.endswith('/stream')]
     router.stream_hub = hub  # type: ignore[attr-defined]
     return router
 

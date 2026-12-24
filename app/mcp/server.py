@@ -1835,3 +1835,42 @@ def wl_merge_mac_conflicts() -> dict:
     def _impl(session, auth):
         return wl_svc.merge_mac_conflicts(session, auth.email)
     return _guard(_impl)
+
+
+def _diagnostic(operation, **kwargs):
+    from app.domain.diagnostics import runtime, DiagError
+    auth = require_auth()
+    if not auth.is_admin or auth.qmflash_scope:
+        return {"error": "FORBIDDEN"}
+    try:
+        return getattr(runtime, operation)(runtime.operator(auth.email), **kwargs)
+    except PermissionError:
+        return {"error": "FORBIDDEN"}
+    except DiagError as exc:
+        return {"error": exc.code}
+
+
+@mcp.tool()
+def diag_start(node_id: str, ports: list[str], reason: str, ticket_ref: str,
+               mode: str = "snapshot", ttl: int | None = None) -> dict:
+    """管理员申请已配对节点的只读快照或 trace。工单号不授予权限。"""
+    return _diagnostic("start", node_id=node_id, ports=ports, reason=reason,
+                       ticket_ref=ticket_ref, mode=mode, ttl=ttl)
+
+
+@mcp.tool()
+def diag_status(session_id: str) -> dict:
+    """查看本人发起的诊断进度和脱敏快照。"""
+    return _diagnostic("status", sid=session_id)
+
+
+@mcp.tool()
+def diag_events(session_id: str, after: int = 0, limit: int = 100) -> dict:
+    """按序号获取脱敏状态事件。"""
+    return _diagnostic("read", sid=session_id, after=after, limit=limit)
+
+
+@mcp.tool()
+def diag_stop(session_id: str) -> dict:
+    """终止本人的诊断会话。"""
+    return _diagnostic("stop", sid=session_id)

@@ -58,7 +58,7 @@ const running = computed(() => session.value && !isTerminal(session.value.state)
 const stateLabel = computed(() => STATE_TEXT[session.value?.state] || session.value?.state || '未开始')
 
 function resetForm() {
-  selected.value = availablePorts.value.slice()
+  selected.value = availablePorts.value.slice(0, 1)
   mode.value = 'snapshot'
   ttl.value = QUEUE_TTL_SECONDS
   reason.value = ''
@@ -105,7 +105,7 @@ async function refresh() {
         const seen = new Set(events.value.map((e) => e.seq))
         events.value = events.value.concat(batch.events.filter((e) => !seen.has(e.seq)))
       }
-      ackSeq.value = batch.ack_seq
+      if (batch.events.length) ackSeq.value = batch.events[batch.events.length - 1].seq
     }
     tick()
     if (isTerminal(session.value.state) || expired.value) stopTimers()
@@ -143,6 +143,10 @@ async function start(nextMode) {
   error.value = ''
   if (status.value !== 'ready') {
     error.value = status.value === 'upgrade' ? OLD_CLIENT_TEXT : '未知授权，已拒绝启动诊断'
+    return
+  }
+  if (!reason.value.trim() || !/^[a-zA-Z0-9_.:-]{1,80}$/.test(ticketRef.value.trim())) {
+    error.value = '请填写排查原因和工单编号（不要粘贴含密钥的链接）'
     return
   }
   const client = diag.value
@@ -184,6 +188,7 @@ async function stop() {
   busy.value = true
   error.value = ''
   try {
+    generation++
     session.value = await client.stopSession(session.value.session_id)
     stopTimers()
     emit('stopped', session.value)
@@ -195,6 +200,20 @@ async function stop() {
   }
 }
 
+function downloadEvents() {
+  if (!session.value) return
+  const data = JSON.stringify({
+    session_id: session.value.session_id, collected_at: session.value.collected_at,
+    snapshot: session.value.snapshot, center: session.value.center,
+    gap: gap.value, events: visibleEvents.value,
+  }, null, 2)
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
+  link.download = 'diagnostics-' + session.value.session_id + '.json'
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+}
+
 function togglePort(com, checked) {
   if (checked) {
     if (!selected.value.includes(com)) selected.value = selected.value.concat(com)
@@ -203,12 +222,16 @@ function togglePort(com, checked) {
   }
 }
 
-watch(() => [props.nodeId, props.ports], () => {
+watch(() => props.nodeId, () => {
   resetForm()
 }, { immediate: true, deep: true })
 
 onMounted(() => { nowMs.value = props.now() })
-onUnmounted(stopTimers)
+onUnmounted(() => {
+  generation++
+  stopTimers()
+  if (running.value && session.value?.session_id) diag.value?.stopSession(session.value.session_id).catch(() => {})
+})
 </script>
 
 <template>
@@ -262,6 +285,7 @@ onUnmounted(stopTimers)
         · boot {{ session.boot_id || MISSING_TEXT }}
         · 接线代次 {{ session.wiring_generation ?? MISSING_TEXT }}
       </p>
+      <button type="button" :disabled="!session.collected_at" @click="downloadEvents">导出快照与已筛选事件</button>
       <p v-if="session.reject_reason" class="banner bad">拒绝原因：{{ session.reject_reason }}</p>
       <table>
         <thead>

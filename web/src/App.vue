@@ -1,4 +1,5 @@
 <script setup>
+import NodeDiagnostics from './NodeDiagnostics.vue'
 import { scheduleId } from './scheduleIds.js'
 import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
 import DebugResources from './DebugResources.vue'
@@ -2421,6 +2422,7 @@ const wlDetailError = ref('')
 const wlConfigForm = ref({
   heartbeat_interval_s: 60,
   log_level: 'info',
+const diagNode = ref(null)
   keepalive_enabled: true,
   keepalive_interval_s: 60,
   consistency_interval_s: 600,
@@ -3505,6 +3507,12 @@ const PR_TABS = [
   { key: 'pool', label: '资源视图' },
   { key: 'settings', label: '设置' },
 ]
+    diagNode.value = null
+    if (me.value?.role === 'admin' && !me.value.assist_id) {
+      api('/api/diagnostics/nodes/' + encodeURIComponent(nodeId)).then(data => {
+        if (wlDetailId.value === nodeId) diagNode.value = data
+      }).catch(() => {})
+    }
 const prNodeId = ref('')
 const prNodes = ref([]) // overview：仅有 power 资源或绑定的节点
 const prItems = ref([])
@@ -9846,6 +9854,10 @@ const legendRole = [
                     <el-button size="small" link type="primary"
                                @click="jumpToDevice(row.bound_device_id)">
                       {{ row.bound_device ? (row.bound_device.name || row.bound_device_id) : row.bound_device_id }}
+          <NodeDiagnostics v-if="diagNode?.diag_v1" :key="wlDetail.node_id"
+            :node-id="wlDetail.node_id" :capabilities="diagNode" :request="api"
+            :ports="diagNode.ports.map(com => ({ ...(wlDetail.ports || []).find(p => (p.com_name || p.tty || p.com) === com), com }))" />
+          <div v-else-if="me?.role === 'admin'" class="comres-muted">远程诊断未就绪 · 请检查版本、HTTPS、节点配对及最近心跳</div>
                     </el-button>
                     <el-tag v-if="row.bound_device && row.bound_device.status" size="small"
                             :type="row.bound_device.status === 'online' ? 'success' : 'info'"
