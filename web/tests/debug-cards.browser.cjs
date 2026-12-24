@@ -146,12 +146,49 @@ const api = (pathname) => {
     assert.ok(compact[1].text.includes('未命名虚拟设备'), '未命名虚拟设备应回退为统一文案')
     assert.ok(!compact[1].text.includes('DBG-aaaaaaaaaaaaaaaaaaaa'), '未命名卡片不应回退显示完整 DBG 编号')
 
-    // 3) 悬浮显示完整编号 + 复制入口
-    await page.locator('.devices article .card-id-row .entity-id').first().hover()
-    await page.waitForTimeout(300)
+    // 3) 悬浮显示完整编号 + 复制入口：必须持续停留满 1 秒才显示，提前移开不显示
+    const idCell = page.locator('.devices article .card-id-row .entity-id').first()
+    await idCell.hover()
+    await page.waitForTimeout(600)
+    const earlyTips = (await page.locator('.el-popper:visible').allTextContents()).join(' ')
+    assert.ok(!earlyTips.includes(FULL_DEVICE), '悬浮不足 1 秒不应显示设备编号提示')
+    await page.waitForFunction((deviceId) => {
+      const tips = [...document.querySelectorAll('.el-popper')]
+        .filter((el) => el.getClientRects().length && getComputedStyle(el).display !== 'none')
+        .map((el) => el.textContent || '')
+        .join(' ')
+      return tips.includes(deviceId)
+    }, FULL_DEVICE, { timeout: 2500 })
     const tipText = (await page.locator('.el-popper:visible').allTextContents()).join(' ')
-    assert.ok(tipText.includes(FULL_DEVICE), '悬浮应显示完整设备编号')
-    assert.ok(tipText.includes('复制'), '悬浮应保留复制入口')
+    assert.ok(tipText.includes(FULL_DEVICE), '停留满 1 秒后应显示完整设备编号')
+    assert.ok(tipText.includes('复制'), '悬浮提示应保留复制入口')
+    // 提前移开：不足 1 秒离开后等待一段时间也不能补弹
+    await page.mouse.move(5, 5)
+    await page.waitForTimeout(400)
+    await idCell.hover()
+    await page.waitForTimeout(500)
+    await page.mouse.move(5, 5)
+    await page.waitForTimeout(800)
+    const abortedTips = (await page.locator('.el-popper:visible').allTextContents()).join(' ')
+    assert.ok(!abortedTips.includes(FULL_DEVICE), '悬浮不足 1 秒离开后不应显示提示')
+
+    // 3b) 原生 title 悬浮提示同样延迟 1 秒；提前离开不显示，离开后恢复 title
+    const purpose = firstCard.locator('.card-purpose')
+    const originalTitle = await purpose.getAttribute('title')
+    assert.ok(originalTitle && originalTitle.length > 0, '卡片用途应带有原生 title')
+    await purpose.hover()
+    await page.waitForTimeout(650)
+    assert.equal(await page.locator('.delayed-native-tip:visible').count(), 0, '原生 title 悬浮不足 1 秒不应显示')
+    await page.waitForSelector('.delayed-native-tip:visible', { timeout: 1500 })
+    assert.ok((await page.locator('.delayed-native-tip').innerText()).includes('很长的用途说明'), '原生 title 满 1 秒后应显示提示')
+    await page.mouse.move(5, 5)
+    await page.waitForTimeout(200)
+    assert.equal(await purpose.getAttribute('title'), originalTitle, '离开后应恢复原生 title 属性')
+    await purpose.hover()
+    await page.waitForTimeout(500)
+    await page.mouse.move(5, 5)
+    await page.waitForTimeout(800)
+    assert.equal(await page.locator('.delayed-native-tip:visible').count(), 0, '原生 title 提前移开不应显示')
 
     // 4) 点击设备 ID 进入设备卡片：能力卡片在设备卡片内展示且可操作
     await firstCard.locator('.card-id-row .entity-id').click()
