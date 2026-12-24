@@ -6,8 +6,8 @@
 
 | 仓库 | 分支 | worktree | 基线 | 新提交 |
 |---|---|---|---|---|
-| TRES | `fix/review-p0p1-tres-20261224` | `/home/scm/github_gitee/quamm-res-worktrees/review-p0p1` | `037ecec0c7a8e689d1a2c90cb4f4395bb656c568` | `fcf2c0e` |
-| DeskSerialHub | `fix/review-p0p1-dsh-20261224` | `/home/scm/github_gitee/quamm-res/vendor/deskserialhub-worktrees/review-p0p1` | `24c89c37e1f1ec0e23ab40bda1473eff278cd1fb` | `068551c` |
+| TRES | `fix/review-p0p1-tres-20261224` | `/home/scm/github_gitee/quamm-res-worktrees/review-p0p1` | `037ecec0c7a8e689d1a2c90cb4f4395bb656c568` | `fcf2c0e`, `5aab082` |
+| DeskSerialHub | `fix/review-p0p1-dsh-20261224` | `/home/scm/github_gitee/quamm-res/vendor/deskserialhub-worktrees/review-p0p1` | `24c89c37e1f1ec0e23ab40bda1473eff278cd1fb` | `068551c`, `47bdb18` |
 
 父仓原检出仍为 `main` @ `037ecec`，子模块指针记录仍为 `95040a0`，当前父仓子模块工作区仍为 `24c89c37`。未执行 `git submodule update` 于父仓。
 
