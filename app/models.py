@@ -289,7 +289,7 @@ class Lease(Base):
     # review P0-2：本租约触达过的串口控制节点；lifecycle 不再只靠 audit 反查
     serial_touched_nodes: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # review P0-2：release/extend 未确认时的待重试状态（不含票明文）
-    serial_lifecycle_pending: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    serial_lifecycle_pending: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # v1.1.0：租约来源（agent / web / web_admin）；旧行迁移默认 agent
     origin: Mapped[str] = mapped_column(
         String(16), default="agent", server_default="agent", nullable=False

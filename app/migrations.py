@@ -266,6 +266,7 @@ def migrate(session: Session) -> None:
     _backfill_db_project_names(session)
     _ensure_columns(session, "lease", _LEASE_COLUMNS)
     _ensure_columns(session, "lease", _LEASE_SERIAL_COLUMNS)
+    _normalize_lease_lifecycle_pending_null(session)
     _ensure_columns(session, "lease", _LEASE_ORIGIN_COLUMNS)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_CHIP_COLUMNS)
     _ensure_screenshot_table(session)
@@ -674,6 +675,30 @@ def _ensure_columns(session: Session, table: str, ddl_map: dict[str, str]) -> No
             added.append(name)
     if added:
         session.commit()
+
+
+def _normalize_lease_lifecycle_pending_null(session: Session) -> None:
+    """把 serial_lifecycle_pending 的 JSON null 收成 SQL NULL，避免重试扫描误计入。"""
+    engine = session.get_bind()
+    if "lease" not in inspect(engine).get_table_names():
+        return
+    columns = {c["name"] for c in inspect(engine).get_columns("lease")}
+    if "serial_lifecycle_pending" not in columns:
+        return
+    dialect = engine.dialect.name
+    if dialect == "sqlite":
+        session.execute(text(
+            "UPDATE lease SET serial_lifecycle_pending = NULL "
+            "WHERE serial_lifecycle_pending IS NOT NULL "
+            "AND json_type(serial_lifecycle_pending) = 'null'"
+        ))
+    elif dialect == "postgresql":
+        session.execute(text(
+            "UPDATE lease SET serial_lifecycle_pending = NULL "
+            "WHERE serial_lifecycle_pending IS NOT NULL "
+            "AND json_typeof(serial_lifecycle_pending) = 'null'"
+        ))
+    session.commit()
 
 
 def _migrate_product_type_flash_unified(session: Session) -> None:

@@ -94,4 +94,4 @@ res_serial_reopen(lease_id, slot=1, force=True)
 
 中心把端侧 `code` 映射为稳定的 `DomainError.code`，并尽量附带 `retryable` / `force_allowed`。清单与 DeskSerialHub `elsb/core/lease_serial_codes.py` 对齐，包括：`PORT_BUSY`、`JOB_NOT_FOUND`、`BAD_LEASE`、`PORT_NOT_SHARED`、`DEBUG_NOT_CLAIMED`、`PORT_CHANGED`、`LEASE_EXPIRED`、`NODE_REQUIRED`、`NOT_SHARING`、`RELEASE_UNCONFIRMED`、`SERIAL_UNREACHABLE`。未知但端侧给出的 code 原样保留；端侧未给 code 时才落 `SERIAL_REJECTED`。`SERIAL_UNREACHABLE` 可附 `exc_class`（timeout / connect / dns / tls / decode）。
 
-中心→端侧超时按 op 分级，可用 `RES_LEASE_SERIAL_TIMEOUT_*` 覆盖：status 类默认 8s，普通操作 12s，open/close/reopen/stream 20s，modem 90s，release/extend 12s 且失败进入重试队列。`L-` 与 `DL-` 的 release 都要求端侧 `released: true`。
+中心→端侧超时按 op 分级，可用 `RES_LEASE_SERIAL_TIMEOUT_*` 覆盖：status 类默认 8s，普通操作 12s，open/close/reopen/stream 20s，modem 90s，release/extend 12s 且失败进入重试队列。`L-` 与 `DL-` 的 release 都要求端侧 `released: true`。重试队列跳过已耗尽记录，按 `lease_id` 扫描；`extend` 与 `release` 的失败次数分开计；租约已非 ACTIVE 时丢弃挂起的 `extend`，不再向端侧续期。

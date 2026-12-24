@@ -257,6 +257,7 @@ def test_apply_serial_token_failed_still_granted(db, monkeypatch):
                     purpose="p1-token", expected_minutes=20)
         assert r["state"] == "GRANTED", r
         assert r["serial_token_state"] == "failed"
+        assert r["lease"]["serial_token_state"] == "failed"
         assert "serial_access" not in r
         dumped = str(r)
         assert "rt_" not in dumped

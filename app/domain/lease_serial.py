@@ -7,6 +7,7 @@ import base64
 import logging
 
 import httpx
+from sqlalchemy import func, or_
 
 from app.config import settings
 from app.constants import LeaseState
@@ -172,12 +173,14 @@ def _exc_class(exc):
     text = str(exc).lower()
     if isinstance(exc, httpx.TimeoutException) or "timed out" in text or "timeout" in text:
         return "timeout"
-    if isinstance(exc, httpx.ConnectError) or "refused" in text:
-        return "connect"
-    if "dns" in text or "name or service not known" in text or "nodename" in text:
-        return "dns"
+    # httpx wraps DNS and TLS failures as ConnectError; classify by message first.
     if "ssl" in text or "tls" in text or "certificate" in text:
         return "tls"
+    if ("dns" in text or "name or service not known" in text or "nodename" in text
+            or "name resolution" in text or "getaddrinfo" in text):
+        return "dns"
+    if isinstance(exc, httpx.ConnectError) or "refused" in text:
+        return "connect"
     if isinstance(exc, ValueError):
         return "decode"
     return name
@@ -211,6 +214,8 @@ def metrics_snapshot():
         "lease_serial_release_unacked": int(METRICS["lease_serial_release_unacked"]),
         "lease_serial_lifecycle_fail_total": int(METRICS["lease_serial_lifecycle_fail_total"]),
         "lease_serial_lifecycle_retry_ok": int(METRICS["lease_serial_lifecycle_retry_ok"]),
+        "lease_serial_lifecycle_retry_fail": int(METRICS["lease_serial_lifecycle_retry_fail"]),
+        "lease_serial_lifecycle_exhausted": int(METRICS["lease_serial_lifecycle_exhausted"]),
         "lease_serial_lifecycle_no_target": int(METRICS["lease_serial_lifecycle_no_target"]),
     }
 
@@ -390,15 +395,20 @@ def _backoff_s(attempts):
 
 def _record_pending(lease, op, failed_nodes, last_error):
     prev = lease.serial_lifecycle_pending if isinstance(getattr(lease, "serial_lifecycle_pending", None), dict) else {}
-    attempts = int(prev.get("attempts") or 0) + 1
+    if prev.get("op") and prev.get("op") != op:
+        attempts = 1
+    else:
+        attempts = int(prev.get("attempts") or 0) + 1
+    exhausted = attempts >= _retry_limit()
     lease.serial_lifecycle_pending = {
         "op": op,
         "nodes": sorted(failed_nodes),
         "attempts": attempts,
         "next_at": (utcnow() + timedelta(seconds=_backoff_s(attempts))).isoformat(),
         "last_error": str(last_error)[:120],
-        "exhausted": attempts >= _retry_limit(),
+        "exhausted": exhausted,
     }
+    return exhausted
 
 
 def _clear_pending(lease):
@@ -455,23 +465,48 @@ def lifecycle(session, lease, op):
             log.exception("serial lease pending persist failed")
 
 
+def _retryable_pending_query(session):
+    """Pending object rows that are not exhausted. SQLite/PG JSON; skip JSON null."""
+    pending = Lease.serial_lifecycle_pending
+    dialect = session.get_bind().dialect.name
+    query = session.query(Lease)
+    if dialect == "sqlite":
+        exhausted = func.json_extract(pending, "$.exhausted")
+        query = query.filter(
+            func.json_type(pending) == "object",
+            or_(exhausted.is_(None), exhausted == 0, exhausted.is_(False)),
+        )
+    elif dialect == "postgresql":
+        exhausted = pending["exhausted"].as_boolean()
+        query = query.filter(
+            func.json_typeof(pending) == "object",
+            or_(exhausted.is_(None), exhausted.is_(False)),
+        )
+    else:
+        query = query.filter(pending.isnot(None))
+    return query.order_by(Lease.lease_id.asc())
+
+
 def retry_pending_lifecycle(session, limit=20):
     """worker：重试未确认的 release/extend。成功清除 pending，超限停止。"""
     now = utcnow()
-    rows = (
-        session.query(Lease)
-        .filter(Lease.serial_lifecycle_pending.isnot(None))
-        .limit(limit * 4)
-        .all()
-    )
+    rows = _retryable_pending_query(session).all()
     done = 0
     scanned = 0
+    dirty = False
     for lease in rows:
         pending = lease.serial_lifecycle_pending
         if not isinstance(pending, dict):
             lease.serial_lifecycle_pending = None
+            dirty = True
             continue
         if pending.get("exhausted"):
+            continue
+        op = pending.get("op") or "release"
+        if op == "extend" and lease.state not in LeaseState.ACTIVE:
+            _clear_pending(lease)
+            dirty = True
+            log.warning("serial extend retry dropped lease=%s state=%s", lease.lease_id, lease.state)
             continue
         next_at = pending.get("next_at")
         if next_at:
@@ -485,7 +520,6 @@ def retry_pending_lifecycle(session, limit=20):
         scanned += 1
         if scanned > limit:
             break
-        op = pending.get("op") or "release"
         nodes = [n for n in (pending.get("nodes") or []) if n and n != "*"]
         if not nodes:
             nodes = list(lifecycle_targets(session, lease))
@@ -494,15 +528,27 @@ def retry_pending_lifecycle(session, limit=20):
             ok, err = _notify_node(session, lease, nid, op)
             if not ok:
                 failed[nid] = err or "SERIAL_UNREACHABLE"
+        dirty = True
         if failed:
-            _record_pending(lease, op, failed, next(iter(failed.values())))
+            exhausted = _record_pending(lease, op, failed, next(iter(failed.values())))
+            METRICS["lease_serial_lifecycle_retry_fail"] += 1
+            METRICS["lease_serial_lifecycle_fail_total"] += 1
+            err = next(iter(failed.values()))
+            if exhausted:
+                METRICS["lease_serial_lifecycle_exhausted"] += 1
+                log.warning("serial %s retry exhausted lease=%s code=%s attempts=%s",
+                            op, lease.lease_id, err, lease.serial_lifecycle_pending.get("attempts"))
+            else:
+                log.warning("serial %s retry failed lease=%s code=%s attempts=%s",
+                            op, lease.lease_id, err, lease.serial_lifecycle_pending.get("attempts"))
         else:
             _clear_pending(lease)
             METRICS["lease_serial_lifecycle_retry_ok"] += 1
             done += 1
-    if scanned:
+    if dirty:
         session.commit()
     return done
+
 
 def targets(session, auth, include_catalog=False):
     """List only selectable serial resources. No port opens, leases or node secrets."""

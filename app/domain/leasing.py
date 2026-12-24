@@ -953,9 +953,11 @@ def apply(
                 origin="agent",
             )
             session.commit()
-            lease_dict = _lease_dict(lease, device)
             # v0.30：租约级串口派生票（best-effort；写不进日志机则标 pending，worker 重试）
             serial_access = _provision_serial_token(session, lease, device, principal.email)
+            lease_dict = _lease_dict(lease, device)
+            token_state = _serial_token_state(lease, serial_access)
+            lease_dict["serial_token_state"] = token_state
             result = {
                 "state": "GRANTED",
                 "lease": lease_dict,
@@ -990,7 +992,7 @@ def apply(
                     "串口已开通：用 serial_access.token 直连日志机（MCP Bearer / raw TCP login）。"
                     "丢了再调 res_serial_token(lease_id) 重取。"
                 )
-            result["serial_token_state"] = _serial_token_state(lease, serial_access)
+            result["serial_token_state"] = token_state
             result["serial_channels"] = _serial_channels(session, lease)
             # v0.14：版本门禁只拦 X/Y；未知版本放行但警告，patch 落后仅提示
             state = (verdict or {}).get("state")
