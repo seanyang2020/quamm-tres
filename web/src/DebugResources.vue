@@ -38,20 +38,16 @@ const post = (op, data) => props.api('/api/debug/' + op, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
 })
 
-function openDetail(c) { detailCard.value = c }
-function cardName(c) { return displayDeviceName(c?.name, c?.device_id, true) }
-function capKind(r) { return r.kind === 'powercom' ? '电源' : '串口' }
-function capMeta(r) {
-  const parts = []
-  if (r.baud) parts.push(String(r.baud) + ' baud')
-  if (r.access === 'read_only' || r.role === 'board_id') parts.push('只读 / 板号')
-  if (r.endpoint) parts.push(r.endpoint)
-  const label = r.note || (r.label && r.label !== r.key ? r.label : '')
-  if (label) parts.push(label)
-  const proto = r.capabilities?.modem?.protocols?.join(' / ')
-  if (proto) parts.push(proto)
-  return parts.join(' · ')
+function queryDetailPower(c, { onlyMissing = false } = {}) {
+  if (!canQueryPower(c)) return
+  for (const r of c.power_channels || []) {
+    const k = capKey(c, r)
+    if (onlyMissing && powerStates.value[k]) continue
+    queryPower(c, r, { silent: true })
+  }
 }
+function openDetail(c) { detailCard.value = c; queryDetailPower(c) }
+function cardName(c) { return displayDeviceName(c?.name, c?.device_id, true) }
 const powerStates = ref({})
 const powerBusy = ref({})
 const capKey = (c, r) => String(c?.lease_id || c?.device_id || '') + '|' + String(r?.resource_id || '')
@@ -78,16 +74,6 @@ async function queryPower(c, r, { silent = false } = {}) {
   } catch (e) {
     powerStates.value = { ...powerStates.value, [k]: { loading: false, state: cur.state || '', error: String(e.message || e) } }
     if (!silent) ElMessage.error('电源状态查询失败：' + String(e.message || e))
-  }
-}
-function ensurePowerQueries() {
-  for (const c of cards.value) {
-    if (!canQueryPower(c)) continue
-    for (const r of c.power_channels || []) {
-      const k = capKey(c, r)
-      if (powerStates.value[k]) continue
-      queryPower(c, r, { silent: true })
-    }
   }
 }
 async function operatePower(c, r, action) {
@@ -184,10 +170,10 @@ async function refresh() {
     nodes.value = nodes.value.filter(id => options.value.some(o => o.id === id))
     if (!nodes.value.length && options.value.length === 1) nodes.value = [options.value[0].id]
     cards.value = (data.cards || []).map(c => ({ ...c, until: Date.now() + c.remaining_seconds * 1000 }))
-    ensurePowerQueries()
     if (detailCard.value) {
       const fresh = cards.value.find(c => c.device_id === detailCard.value.device_id)
       detailCard.value = fresh && !fresh.masked ? fresh : null
+      if (detailCard.value) queryDetailPower(detailCard.value, { onlyMissing: true })
     }
     if (instruction.value && !cards.value.some(matchesInstruction)) instruction.value = null
     if (retry.value && !cards.value.some(c => c.device_id === retry.value.id && c.state === 'IDLE')) {
@@ -587,19 +573,12 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <p v-if="c.shared && c.state === 'GRANTED'">{{ c.owns_device ? '已借出，释放后可再次使用' : '借用中，设备配置归原所有者' }}</p>
             <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
             <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
-            <template v-else>
-              <p class="card-source">{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
-              <div class="card-caps-head"><span>能力</span><span>{{ channels(c).length }} 项</span></div>
-              <div v-if="channels(c).length" class="card-caps">
-                <DebugCapability v-for="r in channels(c)" :key="r.resource_id" :channel="r" :card="c"
-                  :state="powerStates[capKey(c, r)]" :busy="!!powerBusy[capKey(c, r)]"
-                  :can-query="canQueryPower(c)" :operable="canOperatePower(c, r)" :hint="powerHint(c, r)"
-                  @power="operatePower(c, r, $event)" @query="queryPower(c, r)" @open="openSerialConsole(c, r)" />
-              </div>
-              <p v-else class="vdev-empty">未绑定串口 / 电源资源</p>
-            </template>
-            <details v-if="!c.masked && c.instructions"><summary>使用说明</summary>
-              <p style="white-space:pre-wrap">{{ c.instructions }}</p>
+            <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
+            <details v-if="!c.masked"><summary>资源详情</summary>
+              <p v-if="c.instructions" style="white-space:pre-wrap">{{ c.instructions }}</p>
+              <p v-for="r in channels(c)" :key="r.resource_id">{{ resourceLabel(r) }} {{ r.baud }}
+                {{ r.note || (r.label !== r.key ? r.label : '') }} {{ r.access === 'read_only' ? '只读' : '' }}
+                {{ r.capabilities?.modem?.protocols?.join(' / ') }}</p>
             </details>
           </div>
           <div v-if="!c.masked" class="row tags card-actions">
@@ -787,10 +766,7 @@ article { display:flex; flex-direction:column; min-width:0; height:100%; backgro
 .card-body { flex:1 1 auto; min-width:0 }
 .card-purpose { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .card-actions { margin-top:auto; padding-top:8px; align-items:center }
-.card-source { margin:4px 0 6px }
-.card-caps-head { display:flex; align-items:center; justify-content:space-between; color:var(--el-text-color-secondary); font-size:12px; margin:8px 0 4px }
-.card-caps, .vdev-caps { display:flex; flex-direction:column; gap:6px }
-.card-caps { max-height:300px; overflow:auto }
+.vdev-caps { display:flex; flex-direction:column; gap:6px }
 .card-cap { min-width:0; padding:7px 9px; border:1px solid var(--el-border-color-lighter); border-radius:6px; background:var(--el-fill-color-blank) }
 .card-cap--power { border-color:var(--el-color-warning-light-5) }
 .card-cap-head { display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap }

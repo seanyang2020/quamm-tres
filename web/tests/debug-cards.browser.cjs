@@ -3,7 +3,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
 
-// 浏览器回归：虚拟设备卡片等高对齐、编号统一、能力卡片内嵌且可直接操作（PowerCom 状态/开关、TCP COM 浏览器打开）。
+// 浏览器回归：虚拟设备列表卡片保持紧凑等高、编号统一；点击设备 ID 进入设备卡片后才展示可操作能力卡片
+// （PowerCom 状态/开关、TCP COM 浏览器打开）。
 // 运行：NODE_PATH=<含 playwright-core 的 node_modules> CHROME=/bin/google-chrome node web/tests/debug-cards.browser.cjs
 const dist = path.resolve(__dirname, '../dist')
 const FULL_DEVICE = 'DBG-0123456789abcdef0123'
@@ -101,7 +102,10 @@ const api = (pathname) => {
     await page.locator('.cat-card', { hasText: '虚拟设备' }).click()
     await page.waitForSelector('.devices article')
 
-    // 1) 卡片大小对齐：同屏所有卡片等宽等高
+    // 1) 列表卡片保持紧凑：不展示能力卡片；卡片等高对齐
+    const firstCard = page.locator('.devices article').first()
+    assert.equal(await firstCard.locator('.card-cap').count(), 0, '虚拟设备列表卡片不应展示能力卡片')
+    assert.ok((await firstCard.innerText()).includes('1 路串口 · 1 路电源'), '列表卡片保留能力数量摘要')
     const boxes = await page.locator('.devices article').evaluateAll((els) => els.map((el) => {
       const r = el.getBoundingClientRect()
       return { w: r.width, h: r.height }
@@ -128,33 +132,6 @@ const api = (pathname) => {
     assert.ok(compact[1].text.includes('未命名虚拟设备'), '未命名虚拟设备应回退为统一文案')
     assert.ok(!compact[1].text.includes('DBG-aaaaaaaaaaaaaaaaaaaa'), '未命名卡片不应回退显示完整 DBG 编号')
 
-    // 2b) 卡片内嵌能力卡片：串口 / 电源均显示，不再只是计数
-    const firstCard = page.locator('.devices article').first()
-    const caps = await firstCard.locator('.card-cap').allInnerTexts()
-    assert.equal(caps.length, 2, '卡片应展示 2 项能力: ' + JSON.stringify(caps))
-    assert.ok(caps.some((t) => t.includes('串口') && t.includes('COM12') && t.includes('115200') && t.includes('浏览器打开')), '串口能力卡: ' + JSON.stringify(caps))
-    assert.ok(caps.some((t) => t.includes('电源') && t.includes('CH1') && t.includes('开') && t.includes('关') && t.includes('重启')), '电源能力卡: ' + JSON.stringify(caps))
-    assert.ok(compact[1].text.includes('未绑定串口 / 电源资源'), '无资源卡片应展示占位文案')
-
-    // 2c) PowerCom 自动查询状态（off -> 关），并可实际操作（开 -> 开）
-    await firstCard.locator('.card-cap--power').locator('.card-cap-state', { hasText: '关' }).waitFor({ timeout: 5000 })
-    assert.ok(powerCalls.some((c) => c.action === 'power_query' && c.lease_id === FULL_LEASE && c.resource_id === 'r2'), '应通过租约查询电源状态: ' + JSON.stringify(powerCalls))
-    await firstCard.locator('.card-cap--power button', { hasText: '开' }).click()
-    await firstCard.locator('.card-cap--power .card-cap-state', { hasText: '开' }).waitFor({ timeout: 5000 })
-    const onCall = powerCalls.find((c) => c.action === 'power_on')
-    assert.ok(onCall, '应调用 power_on: ' + JSON.stringify(powerCalls))
-    assert.equal(onCall.confirm, true)
-    assert.equal(onCall.lease_id, FULL_LEASE)
-    assert.equal(onCall.resource_id, 'r2')
-
-    // 2d) TCP COM 浏览器打开：复用 COMRes console-url，带 node_id 和 slot
-    const popupPromise = context.waitForEvent('page')
-    await firstCard.locator('.card-cap:not(.card-cap--power) button', { hasText: '浏览器打开' }).click()
-    const popup = await popupPromise
-    await popup.waitForURL('http://hub.test:8787/#t=test', { timeout: 5000 })
-    assert.ok(consoleQueries.some((q) => q.includes('node_id=n1') && q.includes('slot=1')), '浏览器打开应请求节点控制台: ' + JSON.stringify(consoleQueries))
-    await popup.close()
-
     // 3) 悬浮显示完整编号 + 复制入口
     await page.locator('.devices article .card-id-row .entity-id').first().hover()
     await page.waitForTimeout(300)
@@ -162,14 +139,39 @@ const api = (pathname) => {
     assert.ok(tipText.includes(FULL_DEVICE), '悬浮应显示完整设备编号')
     assert.ok(tipText.includes('复制'), '悬浮应保留复制入口')
 
-    // 4) 点击设备 ID 打开设备卡片（详情）并对齐正常设备关键区块，能力卡同样可操作
-    await page.locator('.devices article .card-id-row .entity-id').first().click()
+    // 4) 点击设备 ID 进入设备卡片：能力卡片在设备卡片内展示且可操作
+    await firstCard.locator('.card-id-row .entity-id').click()
     await page.waitForSelector('.vdev-detail-dialog', { state: 'visible' })
-    const detailText = await page.locator('.vdev-detail-dialog').innerText()
+    const dlg = page.locator('.vdev-detail-dialog')
+    await dlg.locator('.card-cap').first().waitFor()
+    const detailText = await dlg.innerText()
     for (const label of ['指纹', '健康摘要', '能力', FULL_DEVICE, 'COM12', '浏览器打开', '复制 ID']) {
-      assert.ok(detailText.includes(label), '虚拟设备卡片应包含: ' + label)
+      assert.ok(detailText.includes(label), '设备卡片应包含: ' + label)
     }
-    await page.locator('.vdev-detail-dialog .el-dialog__footer button', { hasText: '关闭' }).click()
+    const caps = await dlg.locator('.card-cap').allInnerTexts()
+    assert.equal(caps.length, 2, '设备卡片应展示 2 项能力: ' + JSON.stringify(caps))
+    assert.ok(caps.some((t) => t.includes('串口') && t.includes('COM12') && t.includes('115200') && t.includes('浏览器打开')), '串口能力卡: ' + JSON.stringify(caps))
+    assert.ok(caps.some((t) => t.includes('电源') && t.includes('CH1') && t.includes('开') && t.includes('关') && t.includes('重启')), '电源能力卡: ' + JSON.stringify(caps))
+
+    // 4b) PowerCom 打开设备卡片时自动查询状态（off -> 关），并可实际操作（开 -> 开）
+    await dlg.locator('.card-cap--power .card-cap-state', { hasText: '关' }).waitFor({ timeout: 5000 })
+    assert.ok(powerCalls.some((c) => c.action === 'power_query' && c.lease_id === FULL_LEASE && c.resource_id === 'r2'), '应通过租约查询电源状态: ' + JSON.stringify(powerCalls))
+    await dlg.locator('.card-cap--power button', { hasText: '开' }).click()
+    await dlg.locator('.card-cap--power .card-cap-state', { hasText: '开' }).waitFor({ timeout: 5000 })
+    const onCall = powerCalls.find((c) => c.action === 'power_on')
+    assert.ok(onCall, '应调用 power_on: ' + JSON.stringify(powerCalls))
+    assert.equal(onCall.confirm, true)
+    assert.equal(onCall.lease_id, FULL_LEASE)
+    assert.equal(onCall.resource_id, 'r2')
+
+    // 4c) TCP COM 浏览器打开：复用 COMRes console-url，带 node_id 和 slot
+    const popupPromise = context.waitForEvent('page')
+    await dlg.locator('.card-cap:not(.card-cap--power) button', { hasText: '浏览器打开' }).click()
+    const popup = await popupPromise
+    await popup.waitForURL('http://hub.test:8787/#t=test', { timeout: 5000 })
+    assert.ok(consoleQueries.some((q) => q.includes('node_id=n1') && q.includes('slot=1')), '浏览器打开应请求节点控制台: ' + JSON.stringify(consoleQueries))
+    await popup.close()
+    await dlg.locator('.el-dialog__footer button', { hasText: '关闭' }).click()
 
     // 5) 资源调度占用表复用同一编号/名称组件：12/14 字符宽度
     await page.locator('.el-menu-item', { hasText: '资源调度' }).click()
