@@ -174,7 +174,9 @@ DeskSerialHub:
 ### 提交
 
 - TRES：`7b612c4` fix: stop lease-serial retry starvation and align apply token state
+- TRES 记录：`21071cc` docs: record follow-up review verification and fixes
 - DSH：`e9cdfcd` fix: include hub stream relay failures in fail counts
+- DSH 记录：`b7c96ce` docs: record follow-up review verification and fixes
 
 ### 测试命令与结果
 
