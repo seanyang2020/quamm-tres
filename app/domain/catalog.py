@@ -31,6 +31,7 @@ from app.domain.device_naming import (
     resolve_device_display_name,
 )
 from app.domain.identity import (
+    board_sn,
     comres_tombstone_keys,
     comres_port_tombstone_key,
     is_placeholder_mac,
@@ -734,6 +735,8 @@ def device_info(
         lease_info=lease_info,
         viewer_email=viewer_email,
     )
+    if (link_status._json_obj(d.eng_config) or {}).get("provisional"):
+        info["identity_provisional"] = True
     if not for_agent and viewer_email:
         from app.domain import network_identity
         info["network_identity"] = network_identity.detail(session, d)
@@ -1414,7 +1417,7 @@ def device_probe(
         "source": resolved_source,
         "level": result.level,
         "mac": result.mac,
-        "sn": result.sn,
+        "sn": board_sn(result.sn),
         "model": result.model,
         "android_version": result.android_version,
         "build_fingerprint": result.build_fingerprint,
@@ -1510,7 +1513,7 @@ def device_register(
     position_code = " ".join(position_code.split())
     owner = " ".join(owner.split())
 
-    probe = form.probe
+    probe = {**form.probe, "sn": board_sn(form.probe.get("sn"))}
     form_source = _resolve_probe_source(probe.get("source"))
 
     # 机型字典校验（10 §3.1：不在字典里的 model_class 拒绝，或转 unknown_model）

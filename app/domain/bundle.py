@@ -82,9 +82,8 @@ def _active_lease(session: Session, device_id: str) -> dict | None:
     }
 
 
-def build_bundles(session: Session) -> dict:
-    """全量设备资源包视图（Web 与 MCP 共用）。"""
-    resources = comres.list_resources(session)
+def bound_serial_items(session: Session, resources: dict) -> dict[str, list[dict]]:
+    """批量索引已绑定串口，供资源包和 MCP 只读查询共用。"""
     nodes = {
         n.node_id: n
         for n in session.query(WireLogNode).all()
@@ -101,6 +100,13 @@ def build_bundles(session: Session) -> dict:
                         node, item.get("com"), item.get("endpoint"))
                 by_device.setdefault(dev, []).append(item)
 
+    return by_device
+
+
+def build_bundles(session: Session, *, read_only: bool = False) -> dict:
+    """全量设备资源包视图（Web 与 MCP 共用）。"""
+    resources = comres.list_resources(session, read_only=read_only)
+    by_device = bound_serial_items(session, resources)
     devices = (
         session.query(Device)
         .filter(Device.retired_at.is_(None))
@@ -168,13 +174,13 @@ def build_bundles(session: Session) -> dict:
     }
 
 
-def device_bundle(session: Session, device_id: str) -> dict:
+def device_bundle(session: Session, device_id: str, *, read_only: bool = False) -> dict:
     device = session.get(Device, device_id)
     if device is None:
         from app.utils import DomainError
 
         raise DomainError("DEVICE_NOT_FOUND", f"设备不存在: {device_id}")
-    bundles = build_bundles(session)
+    bundles = build_bundles(session, read_only=read_only)
     for b in bundles["devices"]:
         if b["device_id"] == device_id:
             return b

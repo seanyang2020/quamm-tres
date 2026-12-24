@@ -37,6 +37,10 @@ def observe(session, b, p):
     rec.usb = usb
     fp = snapshot(p.get("fingerprint"))
     if fp or p.get("identity_state") == "unknown":
+        # Diagnostic evidence only. Never use the previous sample for matching.
+        previous = json.loads(rec.observed or "{}")
+        if not fp and previous:
+            fp = {"last_observed": previous.get("last_observed") or previous}
         rec.observed = json.dumps(fp, ensure_ascii=False)
     if b.bound_device_id and b.allocated_by != "auto:corrected":
         if rec.correction:
@@ -50,10 +54,10 @@ def observe(session, b, p):
     data = json.loads(rec.correction)
     ident = fp.get("identity") if isinstance(fp.get("identity"), dict) else {}
     original = data["anchor"]
-    sn = ident.get("sn")
+    sn = board_sn(ident.get("sn"))
     mac = mac_match_key(ident.get("mac"))
     conflict = (not usb or usb != data["usb"] or
-                (sn and original.get("sn") and sn != original["sn"]) or
+                (sn and board_sn(original.get("sn")) and sn != board_sn(original["sn"])) or
                 (mac and original.get("mac") and mac != original["mac"]))
     if b.bound_device_id and b.bound_device_id != rec.device_id:
         rec.reason = "manual_binding"
@@ -123,19 +127,28 @@ def handle(session, node_id, body):
     if not node or comres_apply.resolve_node_auth(
             node, comres_apply.auth_rows_by_node(session).get(node_id))[0] != "approved":
         reject("节点未授权")
-    if not b or node.status != "online" or node_res.is_tcp_com_detached(b):
+    if b and node_res.is_tcp_com_detached(b):
+        reject("串口已收回，请重新勾选共享并等待注册")
+    if not b or node.status != "online":
         reject("请先共享串口并等待注册")
     if not rec or not usb or rec.usb != usb:
         reject("接线未确认，请等待下一次注册或心跳")
     if action == "status":
         return {"correction": json.loads(rec.correction)["fields"] if rec.correction else {},
-                "reason": rec.reason, "device_id": b.bound_device_id}
+                "reason": rec.reason, "device_id": b.bound_device_id,
+                "binding": ("unbound" if not b.bound_device_id else
+                            "corrected" if b.allocated_by == "auto:corrected" else
+                            "automatic" if comres._automatic_relation(b) else "manual")}
     if (comres._is_allocated(b) or (rec.expires_at and rec.expires_at > utcnow())
             or serial_tcp.holder_of(serial._dict_hold_key({"endpoint": b.endpoint, "slot": b.slot}))):
         reject("串口使用中")
     ids = net.observed_devices(session, b)
-    declared = {did for did, in session.query(DeviceSerialPort.device_id).filter_by(
-        endpoint=b.endpoint)} if b.endpoint else set()
+    links = session.query(DeviceSerialPort.device_id).filter_by(endpoint=b.endpoint)
+    if action == "probe":
+        # Only inactive historical wiring is excluded. Binding, holders and
+        # current observed devices still participate in the lease check.
+        links = links.filter(DeviceSerialPort.enabled.is_(True))
+    declared = {did for did, in links} if b.endpoint else set()
     ids.update(declared)
     if rec.device_id:
         ids.add(rec.device_id)
@@ -165,20 +178,29 @@ def handle(session, node_id, body):
                 or comres._other_binding_for_device(session, d.device_id, b.id)):
             reject("请由管理员在 TRES 设备页确认关联或改绑")
         if action == "preview":
+            info = association.inspect_port(session, b, d, net.active_ids(session))
+            if info["busy"]:
+                reject("目标设备或串口正在使用")
             return {"candidate": {"device_id": d.device_id, "name": d.display_name,
-                                   "bound": b.bound_device_id, "ip": d.ip, "port": d.adb_port}}
+                                   "bound": b.bound_device_id, "ip": d.ip, "port": d.adb_port,
+                                   "revision": info["revision"], "conflict": info["conflict"]}}
         if body.get("confirm") is not True or body.get("target") != d.device_id:
             reject("请先核实并确认目标设备")
+        expected = {"expected_device_id": body.get("previous"), "expected_usb": usb, "expected_com": com}
+        if "revision" in body:
+            expected["expected_revision"] = body["revision"]
         return wirelog.bind_port(session, node_id, b.slot, d.device_id, node_id, confirm=True,
-                                 expected={"expected_device_id": body.get("previous"), "expected_usb": usb, "expected_com": com})
+                                 expected=expected)
     if action not in ("save", "clear"):
         reject("未知操作")
-    if declared or (b.bound_device_id and (b.bound_device_id != rec.device_id or b.allocated_by != "auto:corrected")):
+    promote = action == "save" and b.allocated_by == "auto:provisional" and not rec.correction
+    if declared or (not promote and b.bound_device_id and (
+            b.bound_device_id != rec.device_id or b.allocated_by != "auto:corrected")):
         reject("已有设备绑定，不能覆盖，请在 TRES 核实")
     old = json.loads(rec.correction) if rec.correction else {}
     if old and old["usb"] != usb and action != "clear":
         reject("串口桥已更换，请先核实并清除旧矫正")
-    did = rec.device_id
+    did = b.bound_device_id if promote else rec.device_id
     if action == "clear":
         if not did:
             if rec.reason == "manual_detach":
@@ -220,9 +242,10 @@ def handle(session, node_id, body):
         d.sn, d.mac = sn, mac if is_usable_mac(mac) else None
         evidence = json.loads(rec.observed or "{}")
         seen = evidence.get("identity") if isinstance(evidence.get("identity"), dict) else {}
-        anchor = dict(sn=seen.get("sn") or sn, mac=mac_match_key(seen.get("mac") or mac))
+        anchor = dict(sn=board_sn(seen.get("sn")) or sn, mac=mac_match_key(seen.get("mac") or mac))
         info = dict(fields=fields, usb=usb, anchor=anchor)
         config = json.loads(d.eng_config or "{}")
+        config.pop("provisional", None)
         config.update(manual_identity=info, comres_origin=dict(node_id=node_id, com_name=com, usb_serial=usb))
         d.eng_config = json.dumps(config, ensure_ascii=False)
         rec.correction, rec.device_id, rec.reason = json.dumps(info), did, "corrected"

@@ -660,3 +660,82 @@ def test_manual_correction_scope_and_guard(session, client, monkeypatch):
     session.expire_all()
     assert not session.query(WireLogPortBinding).one().bound_device_id
     do("status", 409)
+
+
+@pytest.mark.register_reach
+def test_secondary_interface_adb_evidence_and_preview_revision(session, monkeypatch):
+    from app.domain import association, serial_link
+    from app.domain.catalog import DomainError
+    from app.domain.probe import ProbeResult
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *a: (True, None))
+    h = _prov(session)
+    wifi = "a0:ac:78:a0:d7:66"
+    ip = "172.16.60.208"
+    d = _seed_device(session, ip=ip)
+    d.source = "real"
+    session.commit()
+    def send(fn):
+        data = _dual(h, (ETH, wifi))
+        data["ports"][0]["fingerprint"]["net"][1]["ip"] = ip
+        fn(session, h["node_token"], data)
+        session.expire_all()
+        return association.options(session, d.device_id)["items"][0]
+    first = send(comres.register)
+    assert first["match_level"] == "candidate" and ip in first["ips"]
+    assert not first["bound_device_id"] and session.query(Device).count() == 1
+    serial_link.record_adb_probe(d, utcnow(), ProbeResult("L3", mac=wifi))
+    session.commit()
+    b = session.query(WireLogPortBinding).one()
+    with pytest.raises(DomainError, match="资料已变化"):
+        association.guard(session, b, d.device_id, {"expected_revision": first["revision"]}, True, False)
+    session.rollback()
+    after = send(comres.heartbeat)
+    assert after["match_level"] == "verified"
+    assert after["bound_device_id"] == d.device_id and d.mac == wifi and d.ip == ip
+
+
+@pytest.mark.register_reach
+def test_no_cross_interface_mac_ip_pairing(session, monkeypatch):
+    from app.domain import serial_link
+    from app.domain.probe import ProbeResult
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *a: (True, None))
+    host = _prov(session)
+    target = _seed_device(session, ip="172.16.60.208")
+    target.source = "real"
+    serial_link.record_adb_probe(target, utcnow(), ProbeResult("L3", mac=ETH))
+    session.commit()
+    data = _dual(host, (ETH, "a0:ac:78:a0:d7:66"))
+    data["ports"][0]["fingerprint"]["net"][1]["ip"] = target.ip
+    comres.register(session, host["node_token"], data)
+    session.expire_all()
+    assert not session.query(WireLogPortBinding).one().bound_device_id
+    assert session.query(Device).count() == 1 and not target.mac
+
+
+@pytest.mark.register_reach
+def test_android_same_local_mac_on_two_bridges_and_lease(session, monkeypatch):
+    from app.models import Lease
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    host = _prov(session)
+    def request(mac):
+        data = _dual(host, (mac,))
+        row = data["ports"][0]
+        fp = row["fingerprint"]
+        fp.update(source="probe", verdict="ok", pattern_id="android-console")
+        fp["net"][0].update(iface="eth0", ip="192.168.1.101")
+        fp["identity"].update(mac_iface="eth0", ip="192.168.1.101", sn="0123456789")
+        data["ports"].append(dict(row, com="COM31", usb_serial="BRIDGE2", endpoint="tcp://10.9.0.1:9261"))
+        return data
+    mac = "72:da:a2:5a:82:72"
+    comres.register(session, host["node_token"], request(mac))
+    rows = session.query(WireLogPortBinding).order_by(WireLogPortBinding.com_name).all()
+    first, second = [row.bound_device_id for row in rows]
+    assert first and second and first != second
+    session.add(Lease(lease_id="wire", device_id=first, state="GRANTED", ttl_minutes=5,
+                      principal_id=session.query(Principal).first().id, created_at=utcnow()))
+    session.commit()
+    comres.heartbeat(session, host["node_token"], request("72:da:a2:5a:82:74"))
+    session.expire_all()
+    assert [row.bound_device_id for row in rows] == [first, second]
+    assert rows[0].shell_mac == mac and rows[1].shell_mac == "72:da:a2:5a:82:74"
+    assert session.query(Device).count() == 2

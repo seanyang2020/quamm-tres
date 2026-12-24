@@ -29,6 +29,7 @@ from app.secret_crypto import decrypt_secret, encrypt_secret
 from app.utils import hash_token, new_id, new_device_id, new_token, token_prefix, utcnow
 from app.domain.catalog import DomainError, _apply_share
 from app.domain.device_naming import resolve_device_display_name
+from app.domain.identity import board_sn
 from app.constants import DeviceStatus, HealthLevel, RegisterChannel
 
 HEARTBEAT_INTERVAL_S = 60
@@ -288,6 +289,7 @@ def uart_register(session, node_id, slot, actor=None,
     rport = int(caps.get("raw_tcp_port") or 9001)
     token = caps.get("local_token") or ""
     res = UartProber().probe(node.ip, rport, token=token, full=True)
+    res.sn = board_sn(res.sn)
     if not res.reachable_l3 or (res.mac is None and res.sn is None):
         raise DomainError("WL_UART_NO_IDENTITY",
                           "uart 未取到 MAC/SN，无法注册",
@@ -380,7 +382,7 @@ def reconcile_identity(session, node_id, slot, observed, actor=None):
         return {"action": "freed", "reason": "anchored device missing"}
 
     mac = observed.get("mac")
-    sn = observed.get("sn")
+    sn = board_sn(observed.get("sn"))
     ip = observed.get("ip")
     from app.domain import network_identity
     from app.domain.identity import mac_match_key
@@ -1162,7 +1164,7 @@ def create_device_from_binding(session, node_id, slot, owner=None,
     fp_ip = str(ident.get("ip") or "").strip() or None
     # 不用 shell_mac 兜底：那是宿主本机网卡，会把宿主 MAC 写成设备 MAC。
     use_mac = str(mac or "").strip().lower() or fp_mac
-    use_sn = str(sn or "").strip() or fp_sn
+    use_sn = board_sn(sn) or board_sn(fp_sn)
     use_ip = str(ip or "").strip() or fp_ip or binding.shell_ip
 
     # 机型：显式传入选；否则用指纹 project（板端常是 framex/qm10xd），

@@ -1,4 +1,5 @@
 <script setup>
+import { scheduleId } from './scheduleIds.js'
 import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
 import DebugResources from './DebugResources.vue'
 import ComputerLogin from './ComputerLogin.vue'
@@ -8,7 +9,7 @@ function deviceReasonText(reason) {
   return ({ no_binding: "未绑定串口", node_offline: "串口节点离线", link_unknown: "链路尚未验证", endpoint_unreachable: "端点不可达", probe_no_response: "探测无响应", probe_failed: "探测失败" })[reason] || reason
 }
 
-import { ref, reactive, computed, watch, onMounted, onUnmounted, h } from 'vue'
+import { nextTick, ref, reactive, computed, watch, onMounted, onUnmounted, h } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   SLOT_MAX as PR_SLOT_MAX,
@@ -3987,13 +3988,6 @@ function leaseOriginLabel(origin) {
   return o ? o : '—'
 }
 
-/** 租约 ID 短显：末 8 位，前置半角省略号 */
-function leaseIdShort(id) {
-  const s = String(id || '')
-  if (!s) return '-'
-  return s.length > 8 ? ('…' + s.slice(-8)) : s
-}
-
 /** 占用表到期短格式 MM-DD HH:mm */
 function leaseExpireShort(iso) {
   if (!iso) return '-'
@@ -4834,6 +4828,11 @@ const deviceSerialPorts = computed(() => {
 })
 
 /** 非 admin：电源绑定只读摘要 */
+function openDevicePowerBindings() {
+  devicePowerConfigOpen.value = ['config']
+  nextTick(() => document.querySelector('.dev-power-config')?.scrollIntoView({block: 'start'}))
+}
+
 const devicePowerBindSummary = computed(() => {
   const rows = devicePowerBindings.value || []
   if (!rows.length) return '未绑定电源通道'
@@ -8678,6 +8677,20 @@ const legendRole = [
                 </el-collapse-item>
               </el-collapse>
             </el-card>
+            <el-card shadow="never" class="dev-section" v-if="canManageWirelogAssociation()">
+              <template #header>资源关联</template>
+              <el-descriptions :column="1" size="small">
+                <el-descriptions-item label="ADB">{{ devicePage.adb_address || '未配置' }}</el-descriptions-item>
+                <el-descriptions-item label="串口">
+                  {{ devicePage.serial_ports || 0 }} 路
+                  <el-button link type="primary" @click="openWirelogAssociation(devicePage)">核对候选与接线</el-button>
+                </el-descriptions-item>
+                <el-descriptions-item label="电源">
+                  {{ devicePowerBindSummary }}
+                  <el-button link type="primary" @click="openDevicePowerBindings">管理通道</el-button>
+                </el-descriptions-item>
+              </el-descriptions>
+            </el-card>
 
             <el-card shadow="never" class="dev-section" v-loading="deviceCapsLoading">
               <template #header>
@@ -9124,8 +9137,12 @@ const legendRole = [
         <el-table :data="leases" border size="small">
           <el-table-column label="租约" width="120">
             <template #default="{ row }">
-              <el-tooltip :content="row.lease_id || '-'" placement="top" :disabled="!row.lease_id">
-                <span class="sched-lease-id">{{ row.virtual ? 'DL' + leaseIdShort(row.lease_id) : row.lease_id || '-' }}</span>
+              <el-tooltip placement="top" :disabled="!row.lease_id">
+                <template #content>
+                  {{ row.lease_id }}
+                  <el-button link type="primary" size="small" @click="copyText(row.lease_id)">复制</el-button>
+                </template>
+                <span class="sched-lease-id">{{ scheduleId(row.lease_id) }}</span>
               </el-tooltip>
             </template>
           </el-table-column>
@@ -9133,10 +9150,15 @@ const legendRole = [
             <template #default="{ row }">
               <div class="sched-dev">
                 <div class="sched-dev-r1">
-                  <span v-if="healthDotClass(row.health_level)" :class="healthDotClass(row.health_level)" :title="row.health_level"></span>
-                  <el-link v-if="row.device_id" type="primary" :underline="false"
-                           class="sched-dev-id"
-                           @click="row.virtual ? showDebugLease(row) : enterDevicePage(row.device_id)">{{ row.device_id }}</el-link>
+                  <span :class="healthDotClass(row.health_level) || 'sched-health-dot'" :title="row.health_level"></span>
+                  <el-tooltip v-if="row.device_id" placement="top">
+                    <template #content>
+                      {{ row.device_id }}
+                      <el-button link type="primary" size="small" @click="copyText(row.device_id)">复制</el-button>
+                    </template>
+                    <el-link type="primary" :underline="false" class="sched-dev-id"
+                             @click="row.virtual ? showDebugLease(row) : enterDevicePage(row.device_id)">{{ scheduleId(row.device_id) }}</el-link>
+                  </el-tooltip>
                   <span v-else class="sched-dev-id">-</span>
                   <el-tooltip :content="row.display_name || '未命名设备'" placement="top" :disabled="!(row.display_name)">
                     <span class="sched-dev-name">{{ row.display_name || '未命名设备' }}</span>
@@ -12206,7 +12228,7 @@ const legendRole = [
         <el-alert v-else type="info" :closable="false" show-icon style="margin-bottom:10px"
           title="先核对当前归属和匹配依据，再确认绑定、改绑或解绑。占用中的串口不可操作。" />
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-          <el-input v-model="wlAssocDlg.keyword" size="small" clearable placeholder="筛选节点 / COM / 归属 / MAC / SN"
+          <el-input v-model="wlAssocDlg.keyword" size="small" clearable placeholder="筛选节点 / COM / IP / 归属 / MAC / SN"
             style="width:min(320px,100%)" />
           <el-button size="small" :loading="wlAssocDlg.loading" @click="loadWirelogAssociation">刷新</el-button>
         </div>
@@ -12221,7 +12243,13 @@ const legendRole = [
             <template #default="{ row }">{{ associationOwnerText(row) }}</template>
           </el-table-column>
           <el-table-column label="匹配依据" min-width="260" show-overflow-tooltip>
-            <template #default="{ row }">{{ associationMatchText(row) }}</template>
+            <template #default="{ row }">
+              <el-tag v-if="row.match_level" size="small"
+                :type="({verified:'success',candidate:'warning',conflict:'danger'})[row.match_level] || 'info'">
+                {{ ({verified:'身份吻合',candidate:'待核实',conflict:'有冲突',unknown:'证据不足'})[row.match_level] }}
+              </el-tag>
+              {{ associationMatchText(row) }}
+            </template>
           </el-table-column>
           <el-table-column label="状态" width="90">
             <template #default="{ row }">
@@ -12946,12 +12974,13 @@ const legendRole = [
 .sched-dev-r2 { margin-top: 2px; }
 .sched-dev-r3 { margin-top: 2px; }
 .sched-dev-name {
-  color: #303133; font-weight: 600; max-width: 160px;
+  color: #303133; font-weight: 600; max-width: calc(100% - 124px);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom;
 }
 .sched-dev-ip { color: #909399; font-size: 12px; white-space: nowrap; }
-.sched-dev-id { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
-.sched-dev-chip { max-width: 160px; }
+.sched-dev-id { flex: 0 0 14ch; justify-content: flex-start; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.sched-dev-chip { max-width: 100%; }
+.sched-dev-chip .el-tag__content { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sched-health-dot {
   width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
 }

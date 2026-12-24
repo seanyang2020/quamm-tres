@@ -19,6 +19,7 @@ from app import db_source, screenshot
 from app.models import Credential, Device, Lease, Notice, PatrolRun, Principal, QueueEntry
 from app.security import AuthError, require_auth
 from app.domain import build_servers as buildsvc, lease_serial
+from app.mcp import device_queries
 from app import sdk_build
 from app.roadmap import list_roadmap
 from app.utils import utcnow
@@ -290,14 +291,13 @@ def res_list_devices(
     status: str | None = None,
     limit: int = 100,
     claimable_only: bool = True,
+    device_type: str = "all",
 ) -> list[dict]:
-    """列出设备（脱敏：不含占用人身份）。可按机型/状态过滤。
-
-    默认只返回当前真正可申请的设备（available 且探测健康），
-    suspect/offline 设备不会出现在结果里；排查时可传 claimable_only=false。
+    """列出普通设备和本人可见的虚拟设备，默认仅可申请。device_type 可选 all、physical、virtual。
+    查看在租设备传 claimable_only=false。虚拟设备 model_class 为 debug，使用完整 device_id 申请。
     """
-    return _guard_ro(
-        _serial_list_devices,
+    return _guard(
+        device_queries.list_devices, _serial_list_devices, device_type=device_type,
         model_class=model_class,
         status=status,
         limit=limit,
@@ -337,14 +337,14 @@ def res_list_positions() -> list[dict]:
 
 @mcp.tool()
 def res_device_info(device_id: str) -> dict:
-    """单台设备详情：机型、位置、状态、健康级别、当前占用（脱敏）+ 串口能力。"""
-    return _guard_ro(_serial_device_info, device_id)
+    """查询 dev_ 普通设备或本人可见的 DBG- 虚拟设备，含通道和可申请状态。"""
+    return _guard(device_queries.device_info, _serial_device_info, device_id)
 
 
 @mcp.tool()
 def res_my_leases() -> list[dict]:
-    """我当前持有的所有活跃租约（含 adb_address 与剩余时间）。"""
-    return _guard(leasing.my_leases)
+    """本人全部活跃租约，含 device_type、display_name、remaining_seconds、ADB、串口和电源通道。"""
+    return _guard(device_queries.my_leases)
 
 
 # ---------- 申请 / 续约 / 释放 ----------
@@ -1422,7 +1422,7 @@ def _serial_device_info(session, device_id):
     try:
         from app.domain import bundle as bundle_svc
 
-        b = bundle_svc.device_bundle(session, device_id)
+        b = bundle_svc.device_bundle(session, device_id, read_only=True)
         info["serial_channels"] = b["channels"]["serial"]
         info["bundle"] = {
             "device_id": b["device_id"],

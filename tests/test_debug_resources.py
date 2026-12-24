@@ -1272,6 +1272,85 @@ def test_serial_targets_multi_resource_reuse(session, setup_debug, guest, monkey
                for p in scoped_single)
 
 
+def test_unified_mcp_virtual_queries(session, setup_debug, db, client, monkeypatch):
+    from tests.test_mcp_http import _call_tool
+    _, owner = setup_debug
+    token = db.token(owner.principal.email)
+    other = db.token("user03@corp.com")
+    ids = debug._ids(debug.catalog(session, owner)["resources"])[:2]
+    grant = debug.apply(session, owner, ids, minutes=30)["lease"]
+    did, lid = grant["device_id"], grant["lease_id"]
+    before = session.get(DebugLease, lid).expires_at
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: pytest.fail("query wrote to endpoint"))
+    with client:
+        def call(name, **args):
+            return _call_tool(client, token, name, args)
+        mine, = call("res_my_leases")
+        info = call("res_device_info", device_id=did)
+        listed, = call("res_list_devices", device_type="virtual", claimable_only=False, status="occupied")
+        assert call("res_list_devices", device_type="virtual") == []
+        assert call("res_list_devices", device_type="physical", claimable_only=False) == []
+        assert call("res_debug_resources")["leases"][0]["lease_id"] == lid
+        for row in (mine, info, listed):
+            assert row["device_type"] == "virtual" and row["device_id"] == did
+            assert row["lease_id"] == lid and row["granted_at"] and row["ttl_minutes"] == 45
+            assert row["name"] == row["display_name"] == grant["name"]
+            assert row["adb_address"] is None and row["channel_counts"] == dict(adb=0, serial=1, power=1)
+            assert 0 < row["remaining_seconds"] <= 2700
+            assert row["serial_channels"][0]["source"]["slot"] == row["serial_channels"][0]["slot"]
+            assert row["power_channels"][0]["source"]["node_id"]
+            assert row["device_expires_at"] and not row["claimable"]
+        assert _call_tool(client, other, "res_my_leases") == []
+        assert _call_tool(client, other, "res_device_info", dict(device_id=did))["error"] == "NOT_FOUND"
+        assert _call_tool(client, other, "res_list_devices", dict(claimable_only=False)) == []
+        session.expire_all()
+        assert session.get(DebugLease, lid).expires_at == before
+        monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: {"protected": True})
+        debug.release(session, owner, lid)
+        idle, = call("res_list_devices", model_class="debug", limit=1)
+        assert idle["claimable"] and idle["lease_id"] is None and idle["device_id"] == did
+        assert call("res_device_info", device_id=did)["status"] == "available"
+        assert _call_tool(client, other, "res_device_info", dict(device_id=did))["error"] == "NOT_FOUND"
+
+
+def test_mcp_mixed_device_field_parity(session, setup_debug, db, client, monkeypatch):
+    from app.domain import comres
+    from app.mcp.server import res_list_devices
+    from tests.conftest import register_device
+    from tests.mock_device import MockDevice
+    from tests.test_mcp_http import _call_tool
+
+    _, owner = setup_debug
+    token = db.token(owner.principal.email)
+    dev = MockDevice(model="QM102V").start()
+    try:
+        physical = register_device(db, "user01@corp.com", dev, "302-R7-01", "owner@corp.com")
+        rid = debug.catalog(session, owner)["resources"][0]["resource_id"]
+        virtual = debug.apply(session, owner, [rid])["lease"]
+        with client:
+            def call(tool, **args):
+                return _call_tool(client, token, tool, args)
+
+            grant = call("res_apply", device_id=physical["device_id"], purpose="parity", agent_info="test")
+            assert grant["state"] == "GRANTED", grant
+            monkeypatch.setattr(comres, "expire_allocations", lambda *a: pytest.fail("query ran cleanup"))
+            for rows in (
+                call("res_my_leases"),
+                call("res_list_devices", claimable_only=False),
+                [call("res_device_info", device_id=row["device_id"]) for row in (physical, virtual)],
+            ):
+                ordinary, temporary = rows
+                assert ordinary["device_type"] == "physical" and temporary["device_type"] == "virtual"
+                assert ordinary.keys() == temporary.keys(), ordinary.keys() ^ temporary.keys()
+                assert ordinary["lease_id"] == grant["lease"]["lease_id"]
+                assert temporary["lease_id"] == virtual["lease_id"]
+                assert ordinary["lease_is_mine"] and temporary["lease_is_mine"]
+            assert len(call("res_list_devices", claimable_only=False, limit=1)) == 1
+            assert db.call(owner.principal.email, res_list_devices, device_type="invalid")["error"] == "BAD_PARAM"
+    finally:
+        dev.stop()
+
+
 def test_node_debug_single_power_without_serial(session, client, monkeypatch):
     from app.domain import comres
     from app.models import WireLogNode

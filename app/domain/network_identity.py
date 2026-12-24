@@ -10,7 +10,7 @@ from app import serial_tcp
 from app.constants import DeviceStatus, LeaseState
 from app.domain import audit
 from app.domain.catalog import DomainError
-from app.domain.identity import is_usable_mac, mac_match_key
+from app.domain.identity import board_sn, is_usable_mac, mac_match_key
 from app.models import (
     Device, DeviceMacAlias, DeviceSerialPort, FlashJob, Lease, PowerResBinding,
     PowerResLease, QueueEntry, WireLogPortBinding,
@@ -110,7 +110,7 @@ def protected_bindings(session, bindings, busy):
 
 def remember(session, device, nics, *, manual=False):
     primary = mac_match_key(device.mac)
-    if primary not in nics or (local(primary) and not manual and not device.sn):
+    if primary not in nics or (local(primary) and not manual and not board_sn(device.sn)):
         return
     for key, nic in nics.items():
         if key == primary or (not manual and (local(key) or not nic["iface"].startswith(("eth", "lan", "wlan")))):
@@ -138,7 +138,7 @@ def detail(session, device):
     for b, nics, sn in _observations(session):
         if b.bound_device_id != device.device_id and primary not in nics:
             continue
-        if sn and device.sn and sn != device.sn:
+        if board_sn(sn) and board_sn(device.sn) and sn != device.sn:
             continue
         rows.update(nics)
         if primary in nics and len(nics) > 1:

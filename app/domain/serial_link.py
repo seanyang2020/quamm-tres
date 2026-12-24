@@ -657,15 +657,17 @@ def apply_fingerprint_fields(device: Device, fingerprint: dict) -> None:
     """浅层回填指纹身份 / 工程名 / evidence。"""
     ident = fingerprint.get("identity") if isinstance(fingerprint.get("identity"), dict) else {}
     system = fingerprint.get("system") if isinstance(fingerprint.get("system"), dict) else {}
-    if ident.get("mac") and not device.mac:
+    from app.domain.identity import board_sn
+    scoped = bool((_json_obj(device.eng_config) or {}).get("wired_observation"))
+    if not scoped and ident.get("mac") and not device.mac:
         device.mac = str(ident["mac"]).strip().lower()
-    if ident.get("sn") and not device.sn:
-        device.sn = str(ident["sn"]).strip()
+    if not scoped and not device.sn:
+        device.sn = board_sn(ident.get("sn"))
     from app.domain.network_identity import management_ip, select_network
     port = {"fingerprint": fingerprint}
     select_network(port)
     observed_ip = port.get("ip", ident.get("ip"))
-    if management_ip(observed_ip) and not device.ip:
+    if not scoped and management_ip(observed_ip) and not device.ip:
         device.ip = observed_ip
     project = system.get("project")
     if project and not device.project_name:

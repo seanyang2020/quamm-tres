@@ -21,6 +21,8 @@ def board_sn(value):
     sn = str(value or "").strip()
     if sn.lower() in {"unknown", "null", "none", "0123456789", "0123456789abcdef", "1234567890"}:
         return None
+    if len(sn) >= 4 and len(set(sn.lower())) == 1 and sn[0].lower() in "0f":
+        return None
     return sn or None
 
 

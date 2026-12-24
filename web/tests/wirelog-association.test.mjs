@@ -89,3 +89,14 @@ test('App.vue exposes admin association entry and explicit confirm POST', () => 
   assert.match(helper, /expected_usb/)
   assert.match(helper, /expected_device_id/)
 })
+
+test('rank and search multi-interface evidence, echo the reviewed revision', () => {
+  const candidate = {...unbound, match_level:'candidate', ips:['172.16.60.208'], revision:'rev1'}
+  const conflict = {...mine, bound_device_id:null, match_level:'conflict'}
+  const verified = {...other, match_level:'verified', interfaces:[{iface:'eth0',mac:'00:0e:c6:7b:24:ba'}]}
+  const sorted = sortAssociationOptions([candidate, conflict, verified, mine], 'dev-a')
+  assert.deepEqual(sorted, [mine, verified, candidate, conflict])
+  assert.equal(filterAssociationOptions(sorted, '60.208')[0], candidate)
+  assert.equal(filterAssociationOptions(sorted, 'eth0')[0], verified)
+  assert.equal(associationBindBody(candidate, 'dev-a', false).expected_revision, 'rev1')
+})

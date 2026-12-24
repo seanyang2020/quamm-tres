@@ -550,12 +550,134 @@ def test_confirm_shared_adb_from_node(db, monkeypatch):
         def act(action, **kw):
             return port_identity.handle(s, n, dict(action=action, com="COM30", usb=port["sn"],
                                                    fields={"mac": mac}, **kw))
-        assert act("preview")["candidate"]["device_id"] == did
+        candidate = act("preview")["candidate"]
+        assert candidate["device_id"] == did and candidate["revision"]
+        with pytest.raises(DomainError):
+            act("associate", target=did, confirm=True, revision="changed")
+        s.rollback()
         with pytest.raises(DomainError):
             act("associate", target=did)
         with pytest.raises(DomainError):
             act("associate", target="other", confirm=True)
-        assert act("associate", target=did, confirm=True)["device_id"] == did
+        assert act("associate", target=did, confirm=True, revision=candidate["revision"])["device_id"] == did
+        assert act("status")["binding"] == "manual"
         comres.heartbeat(s, host["node_token"], body)
         assert act("status")["device_id"] == did
         assert s.get(Device, did).adb_port == 16555
+
+
+@pytest.mark.register_reach
+def test_android_local_mac_rotation_per_wire(db, monkeypatch):
+    from registrar.collector import StandaloneCollector
+    from app.domain import network_identity, port_identity
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *a: (True, None))
+    with db.session() as s:
+        migrate(s)
+        host = wirelog.provision_host(s, display_name="HAPS", operator="t")
+        usb = "1209:0001:BRIDGE"
+        def report(mac, fn=comres.heartbeat):
+            fp = dict(schema="fp.v2", source="probe", verdict="ok", pattern_id="android-console",
+                      identity=dict(mac=mac, mac_iface="eth0", sn="0123456789", ip="192.168.1.101"),
+                      net=[dict(iface="eth0", mac=mac, up=True, ip="192.168.1.101")])
+            rows = StandaloneCollector.build_ports([dict(com="COM30", sn=usb, online=True,
+                tcp_endpoint="tcp://172.16.10.74:9260", fingerprint=fp)])
+            assert not rows[0].get("sn") and not rows[0]["fingerprint"]["identity"]["sn"]
+            assert fp["identity"]["sn"] == "0123456789"
+            fn(s, host["node_token"], dict(node_id=host["node_id"], ports=rows))
+            s.expire_all()
+            return s.query(WireLogPortBinding).one().bound_device_id
+        did = report("02:a1:a2:a3:a4:a5", comres.register)
+        assert did and report("72:da:a2:5a:82:72") == did
+        d = s.query(Device).one()
+        from app.domain import serial_link
+        serial_link.apply_fingerprint_fields(d, {"identity": {
+            "ip": "192.168.1.101", "mac": "72:da:a2:5a:82:72", "sn": "0123456789"}})
+        assert not d.ip and not d.mac and not d.sn
+        assert network_identity.detail(s, d)["interfaces"][0]["mac"] == "72:da:a2:5a:82:72"
+        assert port_identity.handle(s, host["node_id"], dict(
+            action="status", com="COM30", usb=usb))["binding"] == "automatic"
+
+
+@pytest.mark.register_reach
+def test_weak_shell_is_scoped_and_history_is_not_a_live_identity(db, monkeypatch):
+    from registrar.collector import StandaloneCollector
+    from app.models import PortIdentity
+    import json
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    with db.session() as session:
+        migrate(session)
+        host = wirelog.provision_host(session, display_name="QUAMING-23", operator="t")
+        node = host["node_id"]
+        fp = {"identity": {"mac": "", "sn": ""}, "system": {
+            "os": "Linux", "kernel": "Linux 4.9.129 (build)", "hostname": "ioctrl",
+            "build_info": "project=liteipc\nplatform=qm10xv_linux\n"}}
+        port = dict(com="COM4", sn="1a86:55d3:5CE4140044", online=True,
+                    tcp_endpoint="tcp://127.0.0.1:9260", fingerprint=fp)
+
+        def report(fn):
+            ports = StandaloneCollector.build_ports([port])
+            return fn(session, host["node_token"], dict(node_id=node, ports=ports))["ports"][0]
+
+        first = report(comres.register)
+        assert first["provisional"] and first["bound"]
+        did = first["bound_device_id"]
+        d = session.get(Device, did)
+        assert not d.sn and not d.mac and d.status == "pending"
+        assert "qm10xv_linux" in d.display_name
+        assert report(comres.heartbeat)["bound_device_id"] == did
+        comres.unregister(session, host["node_token"], dict(node_id=node, ports=[
+            dict(com="COM4", endpoint=first["endpoint"], temporary_absence=True)]))
+        saved = session.query(WireLogPortBinding).one()
+        assert saved.health_state == "offline" and saved.bound_device_id == did
+        assert report(comres.register)["bound_device_id"] == did
+        port["fingerprint"] = None
+        assert not report(comres.heartbeat)["bound"]
+        assert json.loads(session.get(PortIdentity, (node, "COM4")).observed)["last_observed"]["system"]
+        port["fingerprint"] = fp
+        assert report(comres.heartbeat)["bound_device_id"] == did
+        port.update(com="COM5", sn="1a86:55d3:5CE4140030", tcp_endpoint="tcp://127.0.0.1:9261")
+        assert report(comres.register)["bound_device_id"] != did
+
+
+@pytest.mark.register_reach
+def test_reshare_requires_registration_and_probe_ignores_disabled_links(db, monkeypatch):
+    from registrar.collector import StandaloneCollector
+    from registrar.main import reconcile_ports
+    from app.domain import port_identity
+    from app.models import DeviceSerialPort
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    with db.session() as s:
+        migrate(s)
+        host = wirelog.provision_host(s, display_name="QUAMING-53", operator="t")
+        node = host["node_id"]
+        port = dict(com="COM5", sn="0403:6001:A50285BIA", online=True,
+                    tcp_endpoint="tcp://127.0.0.1:9263", fingerprint=None)
+        ports = StandaloneCollector.build_ports([port])
+        payload = dict(node_id=node, ports=ports)
+        comres.register(s, host["node_token"], payload)
+        b = s.query(WireLogPortBinding).one()
+        b.detached_by_node = True
+        s.commit()
+        args = dict(com="COM5", usb=port["sn"], action="probe")
+        with pytest.raises(catalog.DomainError, match="已收回"):
+            port_identity.handle(s, node, args)
+        status = {}
+        reconcile_ports(status, comres.heartbeat(s, host["node_token"], payload), ports)
+        pending = dict(status["_resync_ports"])
+        assert "COM5" in pending and b.detached_by_node
+        reconcile_ports(status, comres.register(s, host["node_token"], payload), ports, pending)
+        assert not b.detached_by_node and not status["_resync_ports"]
+        d = Device(device_id="dev_former", display_name="previous", owner="t", locked=True,
+                   status="pending", created_at=utcnow())
+        s.add(d)
+        s.flush()
+        link = DeviceSerialPort(device_id=d.device_id, slot=1, transport="tcp",
+                                endpoint=b.endpoint, enabled=False, created_at=utcnow())
+        s.add(link)
+        s.commit()
+        ticket = port_identity.handle(s, node, args)["ticket"]
+        port_identity.handle(s, node, dict(args, action="finish", ticket=ticket))
+        link.enabled = True
+        s.commit()
+        with pytest.raises(catalog.DomainError):
+            port_identity.handle(s, node, args)

@@ -1963,7 +1963,7 @@ def _binding_identity_drifted(session, binding: WireLogPortBinding,
     dev = session.get(Device, binding.bound_device_id)
     if dev is None:
         return False
-    observed_sn = _fp_identity(port).get("sn")
+    observed_sn = board_sn(_fp_identity(port).get("sn"))
     if observed_sn and observed_sn != dev.sn:
         return True
     mac = (port.get("mac") or port.get("shell_mac") or "").strip()
@@ -2204,13 +2204,22 @@ def retire_stale_placeholders(
     }
 
 
+def _android_wired(port):
+    fp = port.get("fingerprint") or {}
+    system = fp.get("system")
+    return (bool(str(port.get("usb_serial") or "").strip())
+            and (fp.get("pattern_id") == "android-console"
+                 or (isinstance(system, dict) and str(system.get("os")).lower() == "android")))
+
+
 def _wired_observation(port):
-    """实测的本地管理连续地址只证明当前接线，不能跨节点匹配。"""
+    """工厂默认或 Android 本地管理地址仅能证明当前接线。"""
     fp = port.get("fingerprint") or {}
     ident = _fp_identity(port)
     key = mac_match_key(ident.get("mac"))
     if (port.get("identity_state") != "fresh" or not key or not netid.local(key)
-            or int(key[:2], 16) & 1 or is_usable_mac(key) or len(set(bytes.fromhex(key))) < 5
+            or int(key[:2], 16) & 1 or (is_usable_mac(key) and not _android_wired(port))
+            or len(set(bytes.fromhex(key))) < (2 if is_usable_mac(key) else 5)
             or fp.get("source") != "probe" or fp.get("verdict") not in ("ok", "partial")
             or ident.get("mac_iface") != "eth0" or not isinstance(fp.get("net"), list)):
         return None
@@ -2228,8 +2237,21 @@ def _register_wired_observation(session, b, port, card, busy):
         return "virtual_device"
     usb = str(port.get("usb_serial") or "").strip()
     origin = dict(node_id=b.node_id, com_name=b.com_name, usb_serial=usb)
-    scope = json.dumps([origin, card["mac"]], sort_keys=True).encode()
+    # Android 可在重启时重置 eth0 地址。仅在本接线内复用待核实记录。
+    android = _android_wired(port)
+    scope = json.dumps([origin, "android-eth0" if android else card["mac"]], sort_keys=True).encode()
     did = "dev_" + hashlib.sha256(scope).hexdigest()[:20]
+    if android and not session.get(Device, did):
+        # 旧版按出厂 MAC 派生 ID。只恢复同一接线上的唯一实测档案。
+        from app.domain.catalog import _eng_config_dict
+        previous_ids = [d.device_id for d in session.query(Device).filter(
+            Device.register_channel == RegisterChannel.COMRES_TCP,
+            Device.status.notin_(netid.INACTIVE), Device.eng_config.contains('"wired_observation"'))
+            if (_eng_config_dict(d) or {}).get("comres_origin") == origin]
+        if len(previous_ids) > 1:
+            return "network_conflict"
+        if previous_ids:
+            did = previous_ids[0]
     if _tombstoned_port(session, b.node_id, usb, b.com_name) or _tombstoned_identity(session, mac=card["mac"]):
         return "tombstoned"
     if did in busy:
@@ -2254,6 +2276,18 @@ def _register_wired_observation(session, b, port, card, busy):
                 or not isinstance(existing, dict) or existing.get("comres_origin") != origin
                 or _other_binding_for_device(session, did, b.id) is not None):
             return "network_conflict"
+        previous = existing.get("wired_observation") or {}
+        if previous.get("mac") != card["mac"]:
+            if d.status != DeviceStatus.PENDING or existing.get("manual_identity") or d.ip or d.model_class:
+                return "network_conflict"
+            try:
+                netid.lock_idle(session, {did})
+            except DomainError:
+                return "in_use"
+            _audit(session, b.node_id, "comres_identity_change", result="wired_mac_changed",
+                   detail={"device_id": did, "com": b.com_name, "previous": previous, "current": card})
+            if d.display_name == f'{b.com_name} · eth0 {previous.get("mac")}':
+                d.display_name = f'{b.com_name} · eth0 {card["mac"]}'
         existing["wired_observation"] = card
         d.eng_config = json.dumps(existing, ensure_ascii=False)
     d.last_seen_at = now
@@ -2282,6 +2316,62 @@ def _verified_ip_candidate(session, candidates, port, busy):
             or _tombstoned_identity(session, mac=mac, sn=sn)):
         return None
     return d
+
+
+def _provisional_port(session, node, b, p, busy):
+    """Scope a weak observation to this wiring. Never infer equivalence across ports."""
+    import hashlib
+    import re
+    from app.domain.debug_binding import serial_bound
+
+    usb = str(p.get("usb_serial") or "").strip()
+    if (p.get("identity_state") != "fresh" or not usb or not b.com_name
+            or not b.endpoint or serial_bound(session, b)
+            or _tombstoned_port(session, b.node_id, usb, b.com_name)
+            or str(b.health_state).lower() in ("offline", "silent", "booting", "open_failed")):
+        return False
+    fp = p.get("fingerprint") or {}
+    system = fp.get("system")
+    if not isinstance(system, dict):
+        return False
+    kernel = str(system.get("kernel") or "").strip()
+    build = str(system.get("build_info") or "")
+    platform = re.search(r"(?m)^platform=([a-zA-Z0-9_.-]+)", build)
+    model = (platform.group(1) if platform else
+             str(system.get("model") or system.get("project") or system.get("hostname") or "").strip())
+    if (not re.match(r"^(Linux|Android|Darwin|FreeBSD)\s+\d", kernel)
+            or not re.fullmatch(r"[\w.-]{2,64}", model) or model.lower() in {"unknown", "localhost"}):
+        return False
+    anchor = [b.node_id, b.com_name, usb, kernel[:256], model]
+    digest = hashlib.sha256(json.dumps(anchor).encode()).hexdigest()
+    did = "dev_" + digest[:20]
+    if b.bound_device_id and b.bound_device_id != did:
+        return False
+    if did in busy or _other_binding_for_device(session, did, b.id):
+        p["_decision"] = "in_use"
+        return True
+    now = utcnow()
+    d = session.get(Device, did)
+    if d is None:
+        meta = {"provisional": digest, "comres_origin": {
+            "node_id": b.node_id, "com_name": b.com_name, "usb_serial": usb}}
+        d = Device(device_id=did,
+                   display_name=f"{node.display_name}-{b.com_name} · {model}（暂定）"[:128],
+                   owner=node.ip or "system", status=DeviceStatus.PENDING,
+                   health_level=HealthLevel.L0, registered_by=node.ip or "system",
+                   register_channel=RegisterChannel.COMRES_TCP, source="serial",
+                   last_seen_at=now, created_at=now, eng_config=json.dumps(meta))
+        session.add(d)
+        session.flush()
+        _audit(session, node.node_id, "comres_provisional", detail={"com": b.com_name, "device_id": did})
+    elif (d.locked or d.status != DeviceStatus.PENDING or d.sn or d.mac
+          or json.loads(d.eng_config or "{}").get("provisional") != digest):
+        return False
+    d.last_seen_at = now
+    b.bound_device_id = did
+    _mark_allocated(b, "auto:provisional")
+    p["_decision"] = "provisional"
+    return True
 
 
 def _plan_identity_batch(session, node, touched, ports):
@@ -2345,7 +2435,12 @@ def _plan_identity_batch(session, node, touched, ports):
                  for bid, (_, _, _, key) in observations.items()}
     repeated = Counter(k for keys in addresses.values() for k in keys)
     targets = {}
-    ips = Counter(ip for _, p, _, _ in observations.values() if (ip := _port_identity(p)[2]))
+    # 多网卡板的管理地址可能在第二张网卡上，按端口去重。
+    port_ips = {}
+    for bid, (_, p, _, _) in observations.items():
+        values = {_port_identity(p)[2]} | {v["ip"] for v in nics[bid].values() if v["up"]}
+        port_ips[bid] = {ip for ip in values if netid.management_ip(ip)}
+    ips = Counter(ip for values in port_ips.values() for ip in values)
     by_ip = {}
     if ips:
         for d in session.query(Device).filter(Device.ip.in_(list(ips)), Device.status.notin_(netid.INACTIVE)):
@@ -2357,6 +2452,8 @@ def _plan_identity_batch(session, node, touched, ports):
                 p["_decision"] = _register_wired_observation(session, b, p, card, busy)
                 continue
         if p.get("identity_state") == "unknown" or not (sn or key):
+            if not nics[bid] and _provisional_port(session, node, b, p, busy):
+                continue
             p["_decision"] = "unknown"
             continue
         matched_aliases = {aliases[k] for k in addresses[bid] if k in aliases}
@@ -2365,6 +2462,20 @@ def _plan_identity_batch(session, node, touched, ports):
         if any(d.device_id in busy for d in hits) or busy.intersection(matched_aliases):
             p["_decision"] = "in_use"
             continue
+        if (not sn and key and netid.local(key) and not matched_aliases
+                and _android_wired(p) and all(netid.local(k) for k in addresses[bid])):
+            card = _wired_observation(p)
+            if hits:
+                # 即便同址也不能从别的节点认领原板。保留本口既有匹配。
+                if len(hits) != 1 or b.bound_device_id != hits[0].device_id:
+                    p["_decision"] = "network_conflict"
+                    continue
+            elif card:
+                p["_decision"] = _register_wired_observation(session, b, p, card, busy)
+                continue
+            elif _fp_identity(p).get("mac_iface") == "eth0":
+                p["_decision"] = "network_conflict"
+                continue
         # 不允许单凭另一接口的随机 MAC 认领新端口。已确认别名仍可独立命中。
         weak_only = False
         if hits and not sn and key and nics[bid] and not matched_aliases:
@@ -2393,16 +2504,28 @@ def _plan_identity_batch(session, node, touched, ports):
                 and not netid.management_ip(b.shell_ip)):
             b.shell_mac = _fp_identity(p).get("mac") or b.shell_mac
             b.shell_ip = _fp_identity(p).get("ip") or b.shell_ip
-        ip = _port_identity(p)[2]
-        same_ip = by_ip.get(ip)
-        if not hits and ips[ip] > 1 and netid.management_ip(ip):
+        same_ip = [d for ip in port_ips[bid] for d in by_ip.get(ip, ())]
+        if not hits and any(ips[ip] > 1 for ip in port_ips[bid]):
             p["_decision"] = "network_conflict"
             continue
         if not hits and same_ip:
+            if len(same_ip) == 1 and nics[bid]:
+                # 仅采用在同一接口上实测的 MAC/IP 对，不拼接两张网卡的证据。
+                pairs = [(k, v) for k, v in nics[bid].items()
+                         if v["ip"] == same_ip[0].ip and v["up"] and not v["local"]]
+                if len(pairs) != 1:
+                    p["_decision"] = "network_conflict"
+                    continue
+                netid.select_network(p, pairs[0][0])
+                _, selected_mac, selected_ip = _port_identity(p)
+                if mac_match_key(selected_mac) != pairs[0][0] or selected_ip != same_ip[0].ip:
+                    p["_decision"] = "network_conflict"
+                    continue
             d = _verified_ip_candidate(session, same_ip, p, busy)
             if (not d or _tombstoned_port(session, node.node_id, usb, b.com_name)):
                 p["_decision"] = "network_conflict"
                 continue
+            b.shell_mac, b.shell_ip = _port_identity(p)[1:]
             targets[bid] = d.device_id
             p["_target"] = (d, "adb_mac")
         elif hits:
@@ -2436,7 +2559,7 @@ def _plan_identity_batch(session, node, touched, ports):
 
     for bid, (b, p, sn, key) in observations.items():
         decision = p.get("_decision")
-        if decision in ("network_conflict", "in_use", "wired_port", "corrected"):
+        if decision in ("network_conflict", "in_use", "wired_port", "corrected", "provisional"):
             if decision == "network_conflict":
                 _audit(session, b.node_id, "comres_identity_change", result=decision,
                        detail={"com": b.com_name, "previous": b.bound_device_id,
@@ -2804,6 +2927,10 @@ def _ports_response(items: list) -> list[dict]:
             "health_state": b.health_state,
             "bound_device_id": view["bound_device_id"],
         }
+        if b.detached_by_node:
+            row["detached_by_node"] = True
+        if b.allocated_by == "auto:provisional":
+            row["provisional"] = True
         # 有值才带 reach_ok / link_state，避免污染老契约
         if b.reach_ok is not None:
             row["reach_ok"] = bool(b.reach_ok)
@@ -3012,6 +3139,10 @@ def _mark_absent_ports_offline(session: Session, node_id: str,
     if reported_slots:
         q = q.filter(~WireLogPortBinding.slot.in_(reported_slots))
     candidates = q.all()
+    protected = netid.protected_bindings(session, candidates, netid.active_ids(session)) if candidates else set()
+    if protected:
+        reported_slots.extend(b.slot for b in candidates if b.id in protected)
+        candidates = [b for b in candidates if b.id not in protected]
     offlined: list[dict] = []
     for b in candidates:
         was = b.health_state
@@ -3099,8 +3230,9 @@ def register(session: Session, token: str, payload: dict) -> dict:
         )
         from app.domain import node_res as node_res_svc
         from app.domain import serial_link as serial_link_svc
-        for item in touched:
-            if not isinstance(item, dict):
+        for item, port in zip(touched, ports_in):
+            if (not isinstance(item, dict) and port.get("_decision") != "in_use"
+                    and not _is_allocated(item) and item.com_name == port.get("com")):
                 node_res_svc.clear_tcp_com_detached(item)
         _plan_identity_batch(session, node, touched, ports_in)
         for binding, port in zip(touched, ports_in):
@@ -3125,7 +3257,12 @@ def register(session: Session, token: str, payload: dict) -> dict:
         for binding in real_bindings:
             if binding.bound_device_id and binding.reach_ok is None and binding not in probe_candidates:
                 probe_candidates.append(binding)
-        probe_snap = _reach_probe_snapshots(probe_candidates)
+        # A full re-registration can include unrelated active ports.
+        protected_ids = netid.protected_bindings(session, real_bindings, netid.active_ids(session))
+        probe_snap = _reach_probe_snapshots([
+            b for b in probe_candidates
+            if b.id not in protected_ids and not _is_allocated(b) and not b.detached_by_node
+        ])
 
         if ports_in:
             serial_link_svc.reconcile_devices(session, affected | {b.bound_device_id for b in real_bindings})
@@ -3248,6 +3385,7 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
 
     affected = _node_devices(session, node.node_id)
     removed = []
+    absent = []
     busy = netid.active_ids(session)
     for port in ports:
         # 注销必须同时符合所有已给的身份条件。旧 endpoint 失配时不能
@@ -3277,6 +3415,12 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
             continue
         if _is_allocated(binding) or busy.intersection(netid.observed_devices(session, binding)):
             continue
+        if port.get("temporary_absence") is True:
+            binding.health_state = "offline"
+            binding.reach_ok = False
+            binding.reach_error = "temporarily_absent"
+            absent.append(binding.com_name)
+            continue
         # 保留匹配条件执行 DELETE，避免在读取与删除之间端口已被重新注册。
         current = q.filter_by(id=binding.id, endpoint=binding.endpoint)
         if not current.delete(synchronize_session="fetch"):
@@ -3289,7 +3433,7 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
     from app.domain.serial_link import reconcile_devices
     reconcile_devices(session, affected)
     _audit(session, node.node_id, "comres_unregister", actor=node.ip,
-           detail={"removed": removed, "requested": len(ports)})
+           detail={"removed": removed, "requested": len(ports), "temporarily_absent": absent})
     session.commit()
     return {"ok": True, "node_id": node.node_id, "removed": removed}
 
@@ -3623,7 +3767,7 @@ def probe_reach(session: Session, node_id: str | None = None,
     return {"checked": checked, "ok": ok_n, "failed": failed}
 
 
-def list_resources(session: Session) -> dict:
+def list_resources(session: Session, *, read_only: bool = False) -> dict:
     """资源视图三态：已分配 / 已绑定未分配 / 纯池 + inactive（灰显）。
 
     F6：``auto:*`` 占位计入 bound，不计入 allocated。
@@ -3635,7 +3779,8 @@ def list_resources(session: Session) -> dict:
     """
     from app.domain import comres_apply
 
-    expire_allocations(session)
+    if not read_only:
+        expire_allocations(session)
     nodes = {n.node_id: n for n in session.query(WireLogNode).all()}
     auth_map = comres_apply.auth_status_by_node(session)
     apply_rows = comres_apply.auth_rows_by_node(session)

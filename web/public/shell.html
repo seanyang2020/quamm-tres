@@ -70,6 +70,7 @@
   <div id="debug">base=… · ws=…</div>
 
 <script src="vendor/xterm.js"></script>
+<script src="vendor/serial-review.js"></script>
 <script src="vendor/addon-fit.js"></script>
 <script type="module">
 import {
@@ -163,7 +164,7 @@ import {
     fontSize: 13,
     fontFamily: 'Consolas, Menlo, "DejaVu Sans Mono", monospace',
     lineHeight: 1.15,
-    scrollback: 5000,
+    scrollback: 20000,
     theme: {
       background: '#0c0e14', foreground: '#c9d1d9', cursor: '#58a6ff',
       black: '#484f58', red: '#ff7b72', green: '#3fb950', yellow: '#d29922',
@@ -180,6 +181,7 @@ import {
     term.loadAddon(fitAddon);
   }
   term.open(document.getElementById('term'));
+  const review = SerialReview.attach(term, document.getElementById('term'));
 
   function doFit() {
     if (!fitAddon) return;
@@ -194,7 +196,7 @@ import {
   var closingByUser = false;
 
   function writeOut(data) {
-    term.write(eolNorm.push(data));
+    review.write(eolNorm.push(data));
   }
 
   function currentPrefs() {
@@ -289,6 +291,7 @@ import {
     if (!ws || ws.readyState !== 1) return;
     if (data === '\u007f') data = '\u0008';
     else data = mapEnterKey(data, selEnter.value);
+    review.sent();
     ws.send(JSON.stringify({ type: 'data', data: data }));
   });
 
@@ -328,10 +331,10 @@ import {
         else if (m.state === 'readonly') setState('就绪（只读）', 'ro');
         else if (m.state === 'login-failed') setState('串口登录失败', 'err');
         else if (m.state === 'closed') setState('已断开', 'err');
-        if (m.message) term.write('\r\n\u001b[33m[提示] ' + m.message + '\u001b[0m\r\n');
+        if (m.message) review.write('\r\n\u001b[33m[提示] ' + m.message + '\u001b[0m\r\n', true);
       } else if (m.type === 'error') {
         setState('连接失败', 'err');
-        term.write('\r\n\u001b[31m[错误] ' + (m.message || '未知错误') + '\u001b[0m\r\n');
+        review.write('\r\n\u001b[31m[错误] ' + (m.message || '未知错误') + '\u001b[0m\r\n', true);
       }
     };
     ws.onclose = function () {
@@ -345,17 +348,17 @@ import {
   }
 
   document.getElementById('btnReconnect').onclick = function () {
-    term.write('\r\n\u001b[90m[重连] ' + new Date().toLocaleTimeString() + '\u001b[0m\r\n');
+    review.write('\r\n\u001b[90m[重连] ' + new Date().toLocaleTimeString() + '\u001b[0m\r\n', true);
     connect();
   };
-  document.getElementById('btnClear').onclick = function () { term.clear(); term.focus(); };
+  document.getElementById('btnClear').onclick = function () { review.clear(); term.clear(); term.focus(); };
   document.getElementById('btnClose').onclick = function () {
     closingByUser = true;
     canWrite = false;
     updateHint();
     if (ws) { try { ws.close(); } catch (e) { /* ignore */ } }
     setState('已断开', 'err');
-    term.write('\r\n\u001b[90m[已断开] 可点「重连」恢复\u001b[0m\r\n');
+    review.write('\r\n\u001b[90m[已断开] 可点「重连」恢复\u001b[0m\r\n', true);
   };
   document.getElementById('btnExit').onclick = function () {
     closingByUser = true;

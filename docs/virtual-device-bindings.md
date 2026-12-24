@@ -21,3 +21,12 @@ TRES 1.2.54 管理资源绑定，DeskSerialHub main 与 RSB 1.2.64 显示创建�
 ## 管理员清理其他账号的配置
 
 从 TRES 1.2.55 起，管理员可在设备中心删除其他账号的空闲虚拟设备。核对完整设备 ID、名称和通道后确认删除。接口 `POST /api/debug/device_delete` 跨账号操作必须显式传入 `confirm: true`。服务端在持锁状态下校验设备和租约，拒绝删除在租、等待认领或释放中的设备。删除只撤销指定配置的绑定，不发送断开串口或上下电指令。审计保留操作者、原所有者、名称、设备 ID、关联租约及通道清单。
+
+## MCP 统一查询（TRES 1.2.60）
+
+- `res_my_leases()` 查询当前账号的活跃租约。普通设备和虚拟设备分别返回 `device_type="physical"` 和 `"virtual"`。使用完整的 `device_id` 和 `lease_id` 调用后续工具。
+- `res_list_devices()` 默认只列出可申请的设备。可传 `device_type="all" | "physical" | "virtual"`，默认 all。普通设备在前，两类合计不超过 limit。单独查虚拟设备可用 `res_list_devices(device_type="virtual", claimable_only=false)`，包括本人在租和本人未过期的空闲配置。空闲配置能否申请以 `claimable` 为准。
+- `res_device_info(device_id=...)` 接受 dev_ 和 DBG-。私有虚拟设备对无权账号返回 NOT_FOUND。普通设备仅显示本人的租约详情。
+- 三个接口共用 `display_name`、`name`、`model_class`、`status`、`state`、`granted_at`、`expires_at`、`ttl_minutes`、`remaining_seconds`、`agent_label`、`purpose`、`origin` 和 `device_expires_at`。时间按 UTC 解释。虚拟租约时长从认领或创建算到本次到期，向上取整到分钟。配置保留期单列在 device_expires_at。没有租约时租约时间为 null。
+- 无 ADB 时 `adb_address=null`，无对应通道时 `serial_channels` 或 `power_channels` 为空数组。按 `source.node_id`、`source.slot` 定位串口，按节点、`power_dev` 和 `channel` 定位电源。保留虚拟设备的 `resource_id` 和通道备注。通道数 `channel_counts` 表示配置数量，实时可操作性仍由执行工具校验。
+- 已有 `res_debug_resources`、申请、心跳、续租和释放接口均保持原有调用方式。查询不向端侧发送控制指令，不延长或释放租约。仅需升级中心端。

@@ -27,6 +27,12 @@ export function associationMatchText(row) {
   if (!row) return '—'
   const parts = []
   if (row.reason) parts.push(String(row.reason))
+  if (row.evidence) parts.push(...row.evidence)
+  if (row.ips?.length) parts.push('IP ' + row.ips.join(' / '))
+  if (row.model) parts.push(row.model)
+  for (const nic of row.interfaces || []) {
+    if (nic.mac !== row.mac) parts.push(nic.iface + ' ' + nic.mac)
+  }
   if (row.mac) parts.push('MAC ' + row.mac)
   if (row.sn) parts.push('SN ' + row.sn)
   if (row.usb) parts.push('USB ' + row.usb)
@@ -90,6 +96,7 @@ export function associationBindBody(row, deviceId, unbind) {
   return {
     slot: row.slot,
     expected_com: row.com_name,
+    ...(row.revision ? {expected_revision: row.revision} : {}),
     device_id: associationDeviceId(deviceId),
     expected_device_id: associationDeviceId(row && row.bound_device_id),
     expected_usb: row && row.usb != null && String(row.usb).trim() !== '' ? row.usb : null,
@@ -101,6 +108,10 @@ export function associationBindBody(row, deviceId, unbind) {
 function _rank(row, deviceId) {
   const action = associationAction(row, deviceId)
   if (action === 'unbind') return 0
+  if (row.match_level === 'verified') return 1
+  if (row.match_level === 'candidate') return 2
+  if (row.match_level === 'conflict') return 5
+  if (row.match_level === 'unknown') return row.bound_device_id ? 4 : 3
   const reason = String((row && row.reason) || '')
   const target = associationDeviceId(deviceId)
   if (target && reason.includes(target)) return 1
@@ -124,7 +135,7 @@ export function filterAssociationOptions(items, keyword) {
   if (!kw) return items || []
   return (items || []).filter((row) => {
     const hay = [
-      row.node_id, row.node_name, row.slot, row.com_name, row.endpoint,
+      associationMatchText(row), row.node_id, row.node_name, row.slot, row.com_name, row.endpoint,
       row.bound_device_id, row.bound_name, row.mac, row.sn, row.reason, row.usb,
     ].map((x) => (x == null ? '' : String(x))).join('\n').toLowerCase()
     return hay.includes(kw)

@@ -88,6 +88,15 @@ def test_mcp_http_full_flow(db):
             lease_id = apply_r["lease"]["lease_id"]
             assert apply_r["lease"]["adb_address"] == dev.adb_address
 
+            mine, = _call_tool(client, token, "res_my_leases")
+            assert mine["lease_id"] == lease_id and mine["device_type"] == "physical"
+            assert mine["display_name"] == mine["name"]
+            assert mine["adb_address"] == dev.adb_address and mine["remaining_seconds"] > 0
+            assert mine["serial_channels"] == mine["power_channels"] == []
+            assert mine["device_expires_at"] is None and mine["granted_at"]
+            detail = _call_tool(client, db.token("user03@corp.com"), "res_device_info",
+                                {"device_id": device_id})
+            assert detail["device_type"] == "physical" and lease_id not in json.dumps(detail)
             renew_r = _call_tool(client, token, "res_renew", {"lease_id": lease_id, "extra_minutes": 30})
             assert renew_r["state"] == "GRANTED"
 

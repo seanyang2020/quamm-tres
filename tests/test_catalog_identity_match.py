@@ -177,3 +177,15 @@ def test_sn_only_fills_when_empty(session):
     )
     session.expire_all()
     assert session.get(Device, live.device_id).sn == "KEEP-ME"
+
+
+def test_adb_registration_does_not_claim_generic_serial(session):
+    old = _seed(session, sn="0123456789", ip="10.0.0.99")
+    for ip in ("10.0.0.101", "10.0.0.102"):
+        form_id = _put_form(dict(ip=ip, adb_port=5555, source=ProbeSource.REAL,
+                                 level=HealthLevel.L3, sn="0123456789"))
+        result = device_register(session, form_id, position_code="LAB-01", owner="tech",
+                                 actor_email="a@corp.com", agent_info="pytest/1")
+        assert result["device_id"] != old.device_id
+        assert not session.get(Device, result["device_id"]).sn
+    assert old.sn == "0123456789" and old.ip == "10.0.0.99"
