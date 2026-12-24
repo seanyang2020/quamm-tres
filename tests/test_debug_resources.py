@@ -1270,3 +1270,29 @@ def test_serial_targets_multi_resource_reuse(session, setup_debug, guest, monkey
     scoped_single = lease_serial.targets(session, scoped)["ports"]
     assert any(p["com"] == "COM3" and p["state"] == "available" and "device_id" not in p
                for p in scoped_single)
+
+
+def test_node_debug_single_power_without_serial(session, client, monkeypatch):
+    from app.domain import comres
+    from app.models import WireLogNode
+
+    node = _prov(session)
+    nid = node["node_id"]
+    comres.register(session, node["node_token"], {
+        "node_id": nid, "local_ip": "10.9.50.1", "ports": [],
+    })
+    session.get(WireLogNode, nid).caps_json = {"debug_guard": 1}
+    _seed_multi(session, nid, "power_com12", [
+        dict(ch=1, endpoint="tcp://10.9.50.1:9261", state="on", register=True),
+    ])
+    monkeypatch.setattr(lease_serial, "_control", lambda *a: ("adapter", {}))
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **kw: {"protected": True})
+    path = "/api/node-res/debug"
+    assert client.get(path, headers={"Authorization": "Bearer expired"}).status_code == 401
+    headers = {"Authorization": "Bearer " + node["node_token"]}
+    row, = client.get(path, headers=headers).json()["available_resources"]
+    assert row["key"] == "power_com12:CH1"
+    response = client.post(path, headers=headers, json={"resource_ids": [row["resource_id"]]})
+    assert response.status_code == 200
+    assert response.json()["claim_code"]
+    assert not client.get(path, headers=headers).json()["available_resources"]
