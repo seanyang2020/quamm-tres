@@ -2416,13 +2416,13 @@ async function deleteFeedback(row) {
 // ---------------- COMRes（原 WireLog tab，同 key；节点视图 + 资源池） ----------------
 const wlNodes = ref([])
 const wlDetail = ref(null)
+const diagNode = ref(null)
 const wlDetailId = ref(null)
 const wlNodesError = ref('')
 const wlDetailError = ref('')
 const wlConfigForm = ref({
   heartbeat_interval_s: 60,
   log_level: 'info',
-const diagNode = ref(null)
   keepalive_enabled: true,
   keepalive_interval_s: 60,
   consistency_interval_s: 600,
@@ -3472,6 +3472,12 @@ async function openWlDetail(nodeId) {
   try {
     wlDetail.value = await api('/api/wirelog/nodes/' + nodeId)
     wlDetailId.value = nodeId
+    diagNode.value = null
+    if (me.value?.role === 'admin' && !me.value.assist_id) {
+      api('/api/diagnostics/nodes/' + encodeURIComponent(nodeId)).then(data => {
+        if (wlDetailId.value === nodeId) diagNode.value = data
+      }).catch(() => {})
+    }
     wlConfigForm.value = { ...wlConfigForm.value, ...(wlDetail.value.config || {}) }
   } catch (e) {
     wlDetailError.value = String(e.message || e)
@@ -3507,12 +3513,6 @@ const PR_TABS = [
   { key: 'pool', label: '资源视图' },
   { key: 'settings', label: '设置' },
 ]
-    diagNode.value = null
-    if (me.value?.role === 'admin' && !me.value.assist_id) {
-      api('/api/diagnostics/nodes/' + encodeURIComponent(nodeId)).then(data => {
-        if (wlDetailId.value === nodeId) diagNode.value = data
-      }).catch(() => {})
-    }
 const prNodeId = ref('')
 const prNodes = ref([]) // overview：仅有 power 资源或绑定的节点
 const prItems = ref([])
@@ -9811,6 +9811,10 @@ const legendRole = [
 
         <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
           <h3 style="margin-top:0">串口资源</h3>
+          <NodeDiagnostics v-if="diagNode?.diag_v1" :key="wlDetail.node_id"
+            :node-id="wlDetail.node_id" :capabilities="diagNode" :request="api"
+            :ports="diagNode.ports.map(com => ({ ...(wlDetail.ports || []).find(p => (p.com_name || p.tty || p.com) === com), com }))" />
+          <div v-else-if="me?.role === 'admin'" class="comres-muted">远程诊断未就绪 · 请检查版本、HTTPS、节点配对及最近心跳</div>
           <el-alert v-if="!(wlDetail.ports && wlDetail.ports.length)"
                     type="info" :closable="false" show-icon
                     title="无串口资源" class="comres-muted" style="margin-bottom:8px" />
@@ -9854,10 +9858,6 @@ const legendRole = [
                     <el-button size="small" link type="primary"
                                @click="jumpToDevice(row.bound_device_id)">
                       {{ row.bound_device ? (row.bound_device.name || row.bound_device_id) : row.bound_device_id }}
-          <NodeDiagnostics v-if="diagNode?.diag_v1" :key="wlDetail.node_id"
-            :node-id="wlDetail.node_id" :capabilities="diagNode" :request="api"
-            :ports="diagNode.ports.map(com => ({ ...(wlDetail.ports || []).find(p => (p.com_name || p.tty || p.com) === com), com }))" />
-          <div v-else-if="me?.role === 'admin'" class="comres-muted">远程诊断未就绪 · 请检查版本、HTTPS、节点配对及最近心跳</div>
                     </el-button>
                     <el-tag v-if="row.bound_device && row.bound_device.status" size="small"
                             :type="row.bound_device.status === 'online' ? 'success' : 'info'"
