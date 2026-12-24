@@ -1429,3 +1429,20 @@ def test_device_power_idle_admin_and_owner(session, setup_debug, monkeypatch):
         debug.device_power(session, replace(admin, is_admin=False, principal=Principal(id=-2, email="x@test.com")), did, rid, "power_query")
     assert denied.value.code == "FORBIDDEN"
     debug.release(session, admin, active["lease"]["lease_id"])
+
+def test_virtual_ids_short_and_direct_apply(session, setup_debug):
+    """虚拟设备/租约编号直接按普通编号总长度生成，可用短 DBG 编号直接再次申请。"""
+    _, owner = setup_debug
+    rows = debug.catalog(session, owner)["resources"]
+    rid = next(r["resource_id"] for r in rows if r["kind"] == debug.POWER)
+    first = debug.apply(session, owner, [rid])["lease"]
+    did, lid = first["device_id"], first["lease_id"]
+    assert did.startswith("DBG-") and len(did) == 14
+    assert lid.startswith("DL-") and len(lid) == 12
+    debug.release(session, owner, lid)
+    # 不使用全量长编号，直接用生成的短 DBG 编号申请
+    again = debug.apply(session, owner, device_id=did)["lease"]
+    assert again["device_id"] == did
+    assert again["lease_id"].startswith("DL-") and len(again["lease_id"]) == 12
+    assert again["lease_id"] != lid
+    debug.release(session, owner, again["lease_id"])

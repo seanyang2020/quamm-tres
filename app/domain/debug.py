@@ -41,10 +41,20 @@ from app.models import (
     WireLogPortBinding,
 )
 from app.runtime_config import get_runtime_value
-from app.utils import utcnow
+from app.utils import new_id, utcnow
 
 SERIAL = node_res.KIND_TCP_COM
 POWER = node_res.KIND_POWERCOM
+
+
+def new_debug_device_id():
+    """DBG- + 10 位十六进制 = 14 字符，与普通设备 dev_ + 10 位等长，可直接用于申请。"""
+    return new_id("DBG-", 5)
+
+
+def new_debug_lease_id():
+    """DL- + 9 位十六进制 = 12 字符，与普通租约 L- + 10 位等长。"""
+    return new_id("DL-", 5)[:-1]
 
 
 def digest(value):
@@ -541,8 +551,8 @@ def _create(session, node, payload):
     now = utcnow()
     code = secrets.token_urlsafe(24)
     lease = DebugLease(
-        lease_id="DL-" + secrets.token_hex(10),
-        device_id="DBG-" + secrets.token_hex(10),
+        lease_id=new_debug_lease_id(),
+        device_id=new_debug_device_id(),
         principal_id=0,
         credential_id=0,
         origin="node",
@@ -1075,10 +1085,10 @@ def apply(
         if web
         else leasing._ttl_minutes(session, minutes)
     )
-    lid = "DL-" + secrets.token_hex(10)
+    lid = new_debug_lease_id()
     lease = DebugLease(
         lease_id=lid,
-        device_id=device_id or "DBG-" + secrets.token_hex(10),
+        device_id=device_id or new_debug_device_id(),
         principal_id=0 if share else auth.principal.id,
         credential_id=0 if share else auth.credential.id,
         origin="invite" if share else ("web" if web else "agent"),

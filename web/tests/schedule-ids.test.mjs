@@ -27,6 +27,19 @@ test('shortId 按显式类型固定字符宽度', () => {
   assert.equal(shortId('dev_1234567890', 'device'), 'dev_1234567890')
 })
 
+test('新虚拟编号直接与普通设备/租约等长并原样显示，可直接用于申请', () => {
+  const lease = 'DL-8898a07e0'
+  const device = 'DBG-8898a07e09'
+  assert.equal(LEASE_ID_WIDTH, 12)
+  assert.equal(DEVICE_ID_WIDTH, 14)
+  assert.equal(lease.length, 12)
+  assert.equal(device.length, 14)
+  assert.equal(shortId(lease, 'lease'), lease)
+  assert.equal(shortId(device, 'device'), device)
+  assert.equal(scheduleId(lease), lease)
+  assert.equal(scheduleId(device), device)
+})
+
 test('未命名设备回退文案不暴露完整编号', () => {
   assert.equal(displayDeviceName('', 'DBG-0123456789abcdef0123', true), '未命名虚拟设备')
   assert.equal(displayDeviceName('DBG-0123456789abcdef0123', 'DBG-0123456789abcdef0123', true), '未命名虚拟设备')
