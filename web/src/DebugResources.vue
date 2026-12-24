@@ -8,6 +8,7 @@ import {
 } from './debug-resources.mjs'
 import EntityId from './EntityId.vue'
 import EntityName from './EntityName.vue'
+import DebugCapability from './DebugCapability.vue'
 import { displayDeviceName } from './scheduleIds.js'
 
 const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
@@ -44,11 +45,93 @@ function capMeta(r) {
   const parts = []
   if (r.baud) parts.push(String(r.baud) + ' baud')
   if (r.access === 'read_only' || r.role === 'board_id') parts.push('只读 / 板号')
+  if (r.endpoint) parts.push(r.endpoint)
   const label = r.note || (r.label && r.label !== r.key ? r.label : '')
   if (label) parts.push(label)
   const proto = r.capabilities?.modem?.protocols?.join(' / ')
   if (proto) parts.push(proto)
   return parts.join(' · ')
+}
+const powerStates = ref({})
+const powerBusy = ref({})
+const capKey = (c, r) => String(c?.lease_id || c?.device_id || '') + '|' + String(r?.resource_id || '')
+const canQueryPower = c => !!(c && c.lease_id && c.owned && c.state === 'GRANTED' && !c.masked)
+const writablePower = r => !!(r && r.kind === 'powercom' && r.access !== 'read_only' && r.role !== 'board_id')
+const canOperatePower = (c, r) => canQueryPower(c) && writablePower(r)
+function powerHint(c, r) {
+  if (!c || c.masked) return ''
+  if (c.state !== 'GRANTED') return '占用后可操作'
+  if (!canQueryPower(c)) return '仅租约持有人可操作'
+  if (!writablePower(r)) return '只读通道'
+  return ''
+}
+async function queryPower(c, r, { silent = false } = {}) {
+  if (!canQueryPower(c) || !r || r.kind !== 'powercom') return
+  const k = capKey(c, r)
+  const cur = powerStates.value[k] || {}
+  if (cur.loading) return
+  powerStates.value = { ...powerStates.value, [k]: { ...cur, loading: true } }
+  try {
+    const out = await post('power', { lease_id: c.lease_id, resource_id: r.resource_id, action: 'power_query' })
+    if (out && out.ok === false) throw new Error(out.message || out.code || '查询失败')
+    powerStates.value = { ...powerStates.value, [k]: { loading: false, state: out?.state || cur.state || '', error: '', at: Date.now() } }
+  } catch (e) {
+    powerStates.value = { ...powerStates.value, [k]: { loading: false, state: cur.state || '', error: String(e.message || e) } }
+    if (!silent) ElMessage.error('电源状态查询失败：' + String(e.message || e))
+  }
+}
+function ensurePowerQueries() {
+  for (const c of cards.value) {
+    if (!canQueryPower(c)) continue
+    for (const r of c.power_channels || []) {
+      const k = capKey(c, r)
+      if (powerStates.value[k]) continue
+      queryPower(c, r, { silent: true })
+    }
+  }
+}
+async function operatePower(c, r, action) {
+  if (!canOperatePower(c, r)) { ElMessage.warning(powerHint(c, r) || '当前不可操作电源'); return }
+  const k = capKey(c, r)
+  if (powerBusy.value[k]) return
+  const label = resourceLabel(r)
+  if (action === 'power_cycle' || action === 'power_off') {
+    try {
+      await ElMessageBox.confirm(
+        action === 'power_cycle' ? `确定对 ${label} 执行重启？` : `确定关闭 ${label} 电源？`,
+        action === 'power_cycle' ? '重启确认' : '关机确认',
+        { type: 'warning', confirmButtonText: action === 'power_cycle' ? '重启' : '关闭', cancelButtonText: '取消' },
+      )
+    } catch { return }
+  }
+  powerBusy.value = { ...powerBusy.value, [k]: true }
+  try {
+    const out = await post('power', { lease_id: c.lease_id, resource_id: r.resource_id, action, confirm: true })
+    if (out && out.ok === false) throw new Error(out.message || out.code || '操作失败')
+    const cur = powerStates.value[k] || {}
+    powerStates.value = { ...powerStates.value, [k]: { ...cur, loading: false, state: out?.state || cur.state || '', error: '', at: Date.now() } }
+    ElMessage.success(action === 'power_on' ? '已开' : action === 'power_off' ? '已关' : '已重启')
+    if (!out?.state) queryPower(c, r, { silent: true })
+  } catch (e) {
+    ElMessage.error('电源操作失败：' + String(e.message || e))
+  } finally {
+    powerBusy.value = { ...powerBusy.value, [k]: false }
+  }
+}
+async function openSerialConsole(c, r) {
+  if (!r || r.kind !== 'tcp-com' || !r.node_id) { ElMessage.warning('该串口缺少节点信息'); return }
+  const win = window.open('about:blank', '_blank')
+  try {
+    const q = new URLSearchParams({ node_id: r.node_id })
+    if (r.slot != null) q.set('slot', r.slot)
+    const res = await props.api('/api/comres/console-url?' + q.toString())
+    if (!res || !res.url) throw new Error('节点未返回控制台地址')
+    if (win) win.location.href = res.url
+    else window.open(res.url, '_blank')
+  } catch (e) {
+    if (win) win.close()
+    ElMessage.error('打开浏览器串口失败：' + String(e.message || e))
+  }
 }
 async function copyLeaseId(id) {
   try {
@@ -101,6 +184,7 @@ async function refresh() {
     nodes.value = nodes.value.filter(id => options.value.some(o => o.id === id))
     if (!nodes.value.length && options.value.length === 1) nodes.value = [options.value[0].id]
     cards.value = (data.cards || []).map(c => ({ ...c, until: Date.now() + c.remaining_seconds * 1000 }))
+    ensurePowerQueries()
     if (detailCard.value) {
       const fresh = cards.value.find(c => c.device_id === detailCard.value.device_id)
       detailCard.value = fresh && !fresh.masked ? fresh : null
@@ -507,14 +591,10 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
               <p class="card-source">{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
               <div class="card-caps-head"><span>能力</span><span>{{ channels(c).length }} 项</span></div>
               <div v-if="channels(c).length" class="card-caps">
-                <div v-for="r in channels(c)" :key="r.resource_id" class="card-cap"
-                     :title="[resourceLabel(r), capMeta(r)].filter(Boolean).join(' · ')">
-                  <div class="card-cap-head">
-                    <el-tag size="small" :type="r.kind === 'powercom' ? 'warning' : 'info'" effect="plain">{{ capKind(r) }}</el-tag>
-                    <span class="card-cap-name">{{ resourceLabel(r) }}</span>
-                  </div>
-                  <div v-if="capMeta(r)" class="card-cap-meta">{{ capMeta(r) }}</div>
-                </div>
+                <DebugCapability v-for="r in channels(c)" :key="r.resource_id" :channel="r" :card="c"
+                  :state="powerStates[capKey(c, r)]" :busy="!!powerBusy[capKey(c, r)]"
+                  :can-query="canQueryPower(c)" :operable="canOperatePower(c, r)" :hint="powerHint(c, r)"
+                  @power="operatePower(c, r, $event)" @query="queryPower(c, r)" @open="openSerialConsole(c, r)" />
               </div>
               <p v-else class="vdev-empty">未绑定串口 / 电源资源</p>
             </template>
@@ -597,13 +677,10 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
         </el-descriptions>
         <h4>能力（{{ channels(detailCard).length }} 项资源）</h4>
         <div v-if="channels(detailCard).length" class="vdev-caps">
-          <div v-for="r in channels(detailCard)" :key="r.resource_id" class="vdev-cap">
-            <el-tag size="small" :type="r.kind === 'powercom' ? 'warning' : 'primary'" effect="plain">{{ r.kind === 'powercom' ? '电源' : '串口' }}</el-tag>
-            <span class="vdev-cap-name">{{ resourceLabel(r) }}</span>
-            <span v-if="r.baud" class="vdev-cap-meta">{{ r.baud }}</span>
-            <span v-if="r.access === 'read_only' || r.role === 'board_id'" class="vdev-cap-meta">只读 / 板号</span>
-            <span v-if="r.note || (r.label && r.label !== r.key)" class="vdev-cap-meta">{{ r.note || r.label }}</span>
-          </div>
+          <DebugCapability v-for="r in channels(detailCard)" :key="r.resource_id" :channel="r" :card="detailCard"
+            :state="powerStates[capKey(detailCard, r)]" :busy="!!powerBusy[capKey(detailCard, r)]"
+            :can-query="canQueryPower(detailCard)" :operable="canOperatePower(detailCard, r)" :hint="powerHint(detailCard, r)"
+            @power="operatePower(detailCard, r, $event)" @query="queryPower(detailCard, r)" @open="openSerialConsole(detailCard, r)" />
         </div>
         <p v-else class="vdev-empty">暂无已绑定资源</p>
         <template v-if="detailCard.instructions">
@@ -712,11 +789,16 @@ article { display:flex; flex-direction:column; min-width:0; height:100%; backgro
 .card-actions { margin-top:auto; padding-top:8px; align-items:center }
 .card-source { margin:4px 0 6px }
 .card-caps-head { display:flex; align-items:center; justify-content:space-between; color:var(--el-text-color-secondary); font-size:12px; margin:8px 0 4px }
-.card-caps { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; max-height:132px; overflow:auto; align-content:start }
-.card-cap { min-width:0; padding:6px 8px; border:1px solid var(--el-border-color-lighter); border-radius:6px; background:var(--el-fill-color-blank) }
-.card-cap-head { display:flex; align-items:center; gap:6px; min-width:0 }
-.card-cap-name { flex:1 1 auto; min-width:0; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.card-caps, .vdev-caps { display:flex; flex-direction:column; gap:6px }
+.card-caps { max-height:300px; overflow:auto }
+.card-cap { min-width:0; padding:7px 9px; border:1px solid var(--el-border-color-lighter); border-radius:6px; background:var(--el-fill-color-blank) }
+.card-cap--power { border-color:var(--el-color-warning-light-5) }
+.card-cap-head { display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap }
+.card-cap-name { flex:1 1 auto; min-width:0; font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.card-cap-state { flex:0 0 auto }
 .card-cap-meta { margin-top:4px; font-size:12px; color:var(--el-text-color-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.card-cap-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:6px }
+.card-cap-hint { color:var(--el-text-color-secondary); font-size:12px }
 .vdev-detail h4 { margin:14px 0 6px; font-weight:600; font-size:14px }
 .vdev-detail-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px }
 .vdev-detail-head :deep(.entity-name) { font-weight:700; font-size:15px; max-width:100% !important }

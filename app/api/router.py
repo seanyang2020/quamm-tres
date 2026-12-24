@@ -1336,6 +1336,9 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
                                confirm=payload.get("confirm", False))
         if not isinstance(lid, str) or not lid.startswith("DL-"):
             raise HTTPException(400, "缺少调试租约 ID")
+        if operation == "power":
+            return debug.power(session, auth, lid, payload.get("resource_id"), payload.get("action"),
+                               payload.get("confirm") is True, payload.get("hold_ms"))
         if operation == "heartbeat":
             return debug.web_heartbeat(session, auth, lid)
         if operation == "rename":

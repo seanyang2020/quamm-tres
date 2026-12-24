@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
 
-// 浏览器布局回归：虚拟设备卡片等高对齐、编号/名称统一宽度、详情卡片可达。
+// 浏览器回归：虚拟设备卡片等高对齐、编号统一、能力卡片内嵌且可直接操作（PowerCom 状态/开关、TCP COM 浏览器打开）。
 // 运行：NODE_PATH=<含 playwright-core 的 node_modules> CHROME=/bin/google-chrome node web/tests/debug-cards.browser.cjs
 const dist = path.resolve(__dirname, '../dist')
 const FULL_DEVICE = 'DBG-0123456789abcdef0123'
@@ -12,11 +12,11 @@ const cards = [
   {
     device_id: FULL_DEVICE, lease_id: FULL_LEASE,
     name: 'QUAMING-53 · COM12 · 1 路电源 · 55d10 很长的虚拟设备名称用于验证截断',
-    owned: true, owns_device: true, state: 'IDLE', source: 'tres', product: 'QM102V',
+    owned: true, owns_device: true, state: 'GRANTED', origin: 'web', source: 'tres', product: 'QM102V',
     purpose: '很长的用途说明用于验证单行截断与悬浮提示', device_expires_at: '2027-01-01T00:00:00Z',
     remaining_seconds: 1800,
-    serial_channels: [{ resource_id: 'r1', kind: 'tcp-com', node_id: 'n1', node_name: 'QUAMING-53', key: 'COM12', baud: 115200, role: 'main', access: 'control' }],
-    power_channels: [{ resource_id: 'r2', kind: 'powercom', node_id: 'n1', node_name: 'QUAMING-53', key: 'relay:CH1', power_dev: 'relay', channel: 1 }],
+    serial_channels: [{ resource_id: 'r1', kind: 'tcp-com', node_id: 'n1', node_name: 'QUAMING-53', key: 'COM12', com: 'COM12', slot: 1, endpoint: 'tcp://172.16.10.53:7001', baud: 115200, role: 'main', access: 'control' }],
+    power_channels: [{ resource_id: 'r2', kind: 'powercom', node_id: 'n1', node_name: 'QUAMING-53', key: 'relay:CH1', power_dev: 'relay', channel: 1, access: 'control' }],
   },
   {
     device_id: 'DBG-aaaaaaaaaaaaaaaaaaaa', lease_id: 'DL-bbbbbbbbbbbbbbbbbbbb',
@@ -58,12 +58,33 @@ const api = (pathname) => {
 ;(async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME })
   try {
-    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } })
+    const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } })
+    const page = await context.newPage()
     const errors = []
     page.on('pageerror', (e) => errors.push(e.message))
+    const powerCalls = []
+    const consoleQueries = []
+    let powerState = 'off'
     const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' }
-    await page.route('**/*', async (route) => {
-      const url = new URL(route.request().url())
+    await context.route('**/*', async (route) => {
+      const req = route.request()
+      const url = new URL(req.url())
+      if (url.hostname === 'hub.test') {
+        return route.fulfill({ contentType: 'text/html', body: '<html><body>hub console</body></html>' })
+      }
+      if (url.pathname === '/api/debug/power' && req.method() === 'POST') {
+        const body = JSON.parse(req.postData() || '{}')
+        powerCalls.push(body)
+        if (body.action === 'power_query') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, state: powerState }) })
+        if (body.action === 'power_on') { powerState = 'on'; return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, state: 'on' }) }) }
+        if (body.action === 'power_off') { powerState = 'off'; return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, state: 'off' }) }) }
+        powerState = 'on'
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, state: 'on' }) })
+      }
+      if (url.pathname === '/api/comres/console-url') {
+        consoleQueries.push(url.search)
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ node_id: 'n1', slot: 1, url: 'http://hub.test:8787/#t=test' }) })
+      }
       if (url.pathname.startsWith('/api/')) {
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify(api(url.pathname)) })
       }
@@ -107,12 +128,32 @@ const api = (pathname) => {
     assert.ok(compact[1].text.includes('未命名虚拟设备'), '未命名虚拟设备应回退为统一文案')
     assert.ok(!compact[1].text.includes('DBG-aaaaaaaaaaaaaaaaaaaa'), '未命名卡片不应回退显示完整 DBG 编号')
 
-    // 2b) 卡片直接展示已申请的串口 / 电源能力卡片
-    const caps = await page.locator('.devices article').first().locator('.card-cap').allInnerTexts()
+    // 2b) 卡片内嵌能力卡片：串口 / 电源均显示，不再只是计数
+    const firstCard = page.locator('.devices article').first()
+    const caps = await firstCard.locator('.card-cap').allInnerTexts()
     assert.equal(caps.length, 2, '卡片应展示 2 项能力: ' + JSON.stringify(caps))
-    assert.ok(caps.some((t) => t.includes('串口') && t.includes('COM12') && t.includes('115200')), '串口能力卡: ' + JSON.stringify(caps))
-    assert.ok(caps.some((t) => t.includes('电源') && t.includes('CH1')), '电源能力卡: ' + JSON.stringify(caps))
+    assert.ok(caps.some((t) => t.includes('串口') && t.includes('COM12') && t.includes('115200') && t.includes('浏览器打开')), '串口能力卡: ' + JSON.stringify(caps))
+    assert.ok(caps.some((t) => t.includes('电源') && t.includes('CH1') && t.includes('开') && t.includes('关') && t.includes('重启')), '电源能力卡: ' + JSON.stringify(caps))
     assert.ok(compact[1].text.includes('未绑定串口 / 电源资源'), '无资源卡片应展示占位文案')
+
+    // 2c) PowerCom 自动查询状态（off -> 关），并可实际操作（开 -> 开）
+    await firstCard.locator('.card-cap--power').locator('.card-cap-state', { hasText: '关' }).waitFor({ timeout: 5000 })
+    assert.ok(powerCalls.some((c) => c.action === 'power_query' && c.lease_id === FULL_LEASE && c.resource_id === 'r2'), '应通过租约查询电源状态: ' + JSON.stringify(powerCalls))
+    await firstCard.locator('.card-cap--power button', { hasText: '开' }).click()
+    await firstCard.locator('.card-cap--power .card-cap-state', { hasText: '开' }).waitFor({ timeout: 5000 })
+    const onCall = powerCalls.find((c) => c.action === 'power_on')
+    assert.ok(onCall, '应调用 power_on: ' + JSON.stringify(powerCalls))
+    assert.equal(onCall.confirm, true)
+    assert.equal(onCall.lease_id, FULL_LEASE)
+    assert.equal(onCall.resource_id, 'r2')
+
+    // 2d) TCP COM 浏览器打开：复用 COMRes console-url，带 node_id 和 slot
+    const popupPromise = context.waitForEvent('page')
+    await firstCard.locator('.card-cap:not(.card-cap--power) button', { hasText: '浏览器打开' }).click()
+    const popup = await popupPromise
+    await popup.waitForURL('http://hub.test:8787/#t=test', { timeout: 5000 })
+    assert.ok(consoleQueries.some((q) => q.includes('node_id=n1') && q.includes('slot=1')), '浏览器打开应请求节点控制台: ' + JSON.stringify(consoleQueries))
+    await popup.close()
 
     // 3) 悬浮显示完整编号 + 复制入口
     await page.locator('.devices article .card-id-row .entity-id').first().hover()
@@ -121,11 +162,11 @@ const api = (pathname) => {
     assert.ok(tipText.includes(FULL_DEVICE), '悬浮应显示完整设备编号')
     assert.ok(tipText.includes('复制'), '悬浮应保留复制入口')
 
-    // 4) 点击设备 ID 打开设备卡片（详情）并对齐正常设备关键区块
+    // 4) 点击设备 ID 打开设备卡片（详情）并对齐正常设备关键区块，能力卡同样可操作
     await page.locator('.devices article .card-id-row .entity-id').first().click()
     await page.waitForSelector('.vdev-detail-dialog', { state: 'visible' })
     const detailText = await page.locator('.vdev-detail-dialog').innerText()
-    for (const label of ['指纹', '健康摘要', '能力', FULL_DEVICE, 'COM12', '复制 ID']) {
+    for (const label of ['指纹', '健康摘要', '能力', FULL_DEVICE, 'COM12', '浏览器打开', '复制 ID']) {
       assert.ok(detailText.includes(label), '虚拟设备卡片应包含: ' + label)
     }
     await page.locator('.vdev-detail-dialog .el-dialog__footer button', { hasText: '关闭' }).click()
