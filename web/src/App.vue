@@ -3680,6 +3680,36 @@ const prSelectedChannels = computed(() => {
   return (d && d.channel_rows) || []
 })
 
+const removingPower = ref(false)
+async function removeAbsentPower(d) {
+  if (!d || d.status !== 'absent' || removingPower.value || me.value?.role !== 'admin') return
+  const channels = d.channel_rows.map(r => ({
+    channel: r.channel, endpoint: r.endpoint ?? null, com: r.com ?? null,
+    device_id: prBoundDeviceId(r) || null,
+  })).sort((a, b) => a.channel - b.channel)
+  const affected = channels.filter(c => c.device_id).map(c => 'CH' + c.channel + ' → ' + c.device_id)
+  const impact = affected.length ? '将解除电源绑定 ' + affected.join('，') + '。' : ''
+  removingPower.value = true
+  try {
+    await ElMessageBox.confirm(
+      `确定删除 ${prNodeDisplayName(d.node_id)}（${d.node_id}）上的 ${d.power_dev}（${d.com}）共 ${channels.length} 路？` +
+      impact + '保留被测设备和历史记录，不会操作硬件。重新接入后可重新登记，原绑定不会自动恢复。',
+      '删除失效插线板', { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' })
+    const result = await api('/api/powerres/remove-absent', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ node_id: d.node_id, power_dev: d.power_dev, channels, confirm: true }),
+    })
+    ElMessage.success(`已删除 ${result.deleted} 路，解除 ${result.unbound} 条绑定`)
+    if (prSelectedKey.value === prDeviceKey(d)) selectPrDevice(null)
+    await loadPowerResOverview()
+    await loadDevices()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(e.apiMessage || e.message || String(e))
+    await loadPowerResOverview()
+  } finally { removingPower.value = false }
+}
+
 function prDeviceKey(row) {
   if (!row) return ''
   return String(row.node_id || '') + '\0' + String(row.power_dev || '')
@@ -6890,7 +6920,7 @@ function wlStatusType(s) {
 async function wlRetire(node) {
   try {
     await ElMessageBox.confirm(
-      `确定退役日志机「${node.display_name}」？退役后该节点心跳将被拒绝（可恢复需重新发放）。`,
+      `确定退役节点「${node.display_name}」(${node.node_id} · ${node.ip || "未知 IP"})？退役后该节点心跳将被拒绝（可恢复需重新发放）。`,
       '退役确认', { type: 'warning' })
     await api('/api/wirelog/nodes/' + node.node_id + '/retire', { method: 'POST' })
     ElMessage.success('已退役')
@@ -6909,7 +6939,7 @@ async function wlPurge(node) {
   }
   try {
     await ElMessageBox.confirm(
-      `确定退役并删除日志机「${node.display_name}」？将级联清理绑定/审计/申请引用，不可恢复。`,
+      `确定退役并删除节点「${node.display_name}」(${node.node_id} · ${node.ip || "未知 IP"})？将级联清理绑定/审计/申请引用，不可恢复。`,
       '退役并删除确认', { type: 'warning', confirmButtonText: '退役并删除' })
     await api('/api/wirelog/nodes/' + node.node_id + '/purge', { method: 'POST' })
     ElMessage.success('已退役并删除')
@@ -6928,7 +6958,7 @@ async function wlDelete(node) {
   }
   try {
     await ElMessageBox.confirm(
-      `确定硬删除日志机「${node.display_name}」？仅 retired 节点可删，将级联清理绑定/审计/申请引用，不可恢复。`,
+      `确定硬删除节点「${node.display_name}」(${node.node_id} · ${node.ip || "未知 IP"})？仅可删除已退役节点。将清理该节点的串口、电源绑定、同步状态、节点审计和授权引用，不可恢复。`,
       '删除确认', { type: 'error', confirmButtonText: '删除' })
     await api('/api/wirelog/nodes/' + node.node_id, { method: 'DELETE' })
     ElMessage.success('已删除')
@@ -10428,6 +10458,12 @@ const legendRole = [
                 <el-table-column label="所属节点" min-width="140" show-overflow-tooltip>
                   <template #default="{ row }">{{ prNodeDisplayName(row.node_id) }}</template>
                 </el-table-column>
+                <el-table-column v-if="me.role === 'admin'" label="操作" width="86" fixed="right">
+                  <template #default="{ row }">
+                    <el-button v-if="row.status === 'absent'" link type="danger" size="small"
+                      :disabled="removingPower" @click.stop="removeAbsentPower(row)">删除</el-button>
+                  </template>
+                </el-table-column>
               </el-table>
               <el-empty
                 v-if="!prLoading && !(prFilteredDevices || []).length"
@@ -10441,7 +10477,12 @@ const legendRole = [
                   <span>插线板详情：{{ prSelectedDevice.power_dev }}
                     <span v-if="prSelectedDevice.name" class="comres-muted">（{{ prSelectedDevice.name }}）</span>
                   </span>
-                  <el-button size="small" link @click="selectPrDevice(null)">清除选中</el-button>
+                  <span>
+                    <el-button v-if="me.role === 'admin' && prSelectedDevice.status === 'absent'"
+                      size="small" type="danger" plain :disabled="removingPower"
+                      @click="removeAbsentPower(prSelectedDevice)">删除失效插线板</el-button>
+                    <el-button size="small" link @click="selectPrDevice(null)">清除选中</el-button>
+                  </span>
                 </div>
               </template>
               <el-descriptions :column="2" border size="small" style="margin-bottom:12px">

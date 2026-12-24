@@ -24,6 +24,7 @@ from app.models import (
     PowerResChangeLog,
     PowerResInventory,
     PowerResNodeCap,
+    RemovedPowerDevice,
     SerialAction,
     WireLogNode,
 )
@@ -1270,6 +1271,11 @@ def sync_inventory(
             if device_has_state
             else None
         )
+        removed_device = session.get(RemovedPowerDevice, (node_id, power_dev))
+        if removed_device:
+            if device_state_s != "ok":
+                continue
+            session.delete(removed_device)
         # 老 hub 不带 device_state 键 → 不覆盖已有列；带键则写入（含归一 unknown）
         error_code_s = (
             _clean_error_code(raw.get("error_code"))

@@ -4,7 +4,7 @@ TRES 1.2.28 和 DeskSerialHub 1.2.44 提供这套工具。标准版和 RSB 版�
 
 ## Agent 调用示例
 
-1. 调用 `res_apply`，取得 `lease.lease_id`。从 `serial_channels` 选择 `capabilities.provider == "deskserialhub"` 的通道，检查 `capabilities.tools` 和 `capabilities.modem.protocols`。排队时等 `res_ticket` 返回已授予的租约。也可以通过设备详情刷新串口列表。
+1. 调用 `res_apply`，取得 `lease.lease_id`。从 `serial_channels` 选择 `capabilities.provider == "deskserialhub"` 的通道，检查 `capabilities.tools` 和 `capabilities.modem.protocols`。排队时等 `res_ticket` 返回已授予的租约。也可以通过设备详情刷新串口列表。下载前可先调 `res_serial_targets`。本人空闲的多资源调试设备会在对应串口行给出 `device_id` 与 `recommended_action.tool=res_apply`，按该设备 ID 整组申请，不要只申请其中一路串口。
 2. 所有新工具都带相同的三个定位参数，分别取租约 ID、通道的 `source.node_id`、`source.slot`。同一设备在不同节点可能有相同槽号，未传节点且结果不唯一时拒绝操作。
 3. 调用 `res_serial_status` 检查实时状态。若其他程序正占用该口，先协调释放。打开和传输均会占用此口，切回透明 TCP 前先关闭。
 4. 如需高速传输，由 Agent 通过 ADB Shell、板卡命令或已有工具设置设备侧速率，再调用 `res_serial_set_params`。设备已就绪时可以直接传输，不要求协商或改速。

@@ -1207,3 +1207,11 @@ class DebugResourceBinding(Base):
     conflicts: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime())
     updated_at: Mapped[datetime] = mapped_column(DateTime())
+
+
+class RemovedPowerDevice(Base):
+    """管理员清理失效插线板后，忽略旧配置的重复缺失上报。"""
+    __tablename__ = "removed_power_device"
+    node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    power_dev: Mapped[str] = mapped_column(String(64), primary_key=True)
+    removed_at: Mapped[datetime] = mapped_column(DateTime())

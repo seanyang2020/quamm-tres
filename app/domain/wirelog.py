@@ -195,6 +195,8 @@ def delete_node(session, node_id, actor=None):
         raise DomainError("WL_NODE_NOT_FOUND", "日志机不存在")
     if node.status != "retired":
         raise DomainError("WL_NOT_RETIRED", "仅 retired 节点可硬删，请先退役")
+    from app.domain.resource_removal import clean_node
+    extra = clean_node(session, node_id, actor)
     # 先清所有引用，再删节点
     applies_n = (
         session.query(WireLogClientApply)
@@ -224,11 +226,13 @@ def delete_node(session, node_id, actor=None):
     }
     # 防漏网：真正删除前用动态发现再算一次仍有引用的表，
     # 有非空直接报冲突并列出真实表名，不等 IntegrityError 再猜。
+    counts.update(extra)
     remaining = _node_fk_ref_tables(session, node_id)
     if remaining:
+        session.rollback()
         raise DomainError(
             "WL_DELETE_CONFLICT",
-            "删除冲突：仍有外键引用，无法硬删节点",
+            "删除冲突，仍有引用 " + "、".join(remaining),
             {"tables": remaining},
         )
     try:
@@ -239,7 +243,7 @@ def delete_node(session, node_id, actor=None):
         remaining = _node_fk_ref_tables(session, node_id)
         raise DomainError(
             "WL_DELETE_CONFLICT",
-            "删除冲突：仍有外键引用，无法硬删节点",
+            "删除冲突，仍有引用 " + "、".join(remaining),
             {"tables": remaining},
         )
     return {"node_id": node_id, "deleted": True, "cascade": counts}

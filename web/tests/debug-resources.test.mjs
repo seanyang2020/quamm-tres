@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
   creationPayload, deviceEditPayload, editPool, idsChanged, idleTcpTarget, labelsFor,
-  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLocked,
+  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLabel, resourceLocked,
   rolesFor, sections,
 } from '../src/debug-resources.mjs'
 
@@ -136,4 +136,15 @@ test('edit locks extra power after three channels and conflict names the bound d
   })
   assert.equal(meta.confirm, undefined)
   assert.equal(meta.changes.resource_ids, undefined)
+})
+
+test('PowerCom channels identify the controller even on the same node and channel', () => {
+  const base = { node_name: 'QUAMING-54', kind: 'powercom', channel: 2 }
+  const a = { ...base, com: 'COM17', key: 'quam54-cmd-com17:CH2', power_dev: 'quam54-cmd-com17' }
+  const b = { ...base, com: 'COM18', key: 'power_com18:CH2', power_dev: 'power_com18' }
+  assert.equal(resourceLabel(a), 'QUAMING-54 · COM17 · quam54-cmd-com17:CH2')
+  assert.equal(resourceLabel(b), 'QUAMING-54 · COM18 · power_com18:CH2')
+  assert.equal(resourceLabel({ ...b, key: undefined }), resourceLabel(b))
+  assert.equal(resourceLabel({ ...base, key: a.key }), 'QUAMING-54 · quam54-cmd-com17:CH2')
+  assert.equal(resourceLabel(rows[0]), 'desk · COM3')
 })

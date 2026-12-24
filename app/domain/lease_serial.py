@@ -241,14 +241,17 @@ def targets(session, auth, include_catalog=False):
     rows = []
     authorized = comres_apply.auth_status_by_node(session)
 
-    def add(item, state):
+    def add(item, state, extra=None):
         if item["kind"] != debug.SERIAL or not (item.get("endpoint") or "").startswith("tcp://"):
             return
         if "res_serial_stream" not in item.get("capabilities", {}).get("tools", []):
             return
-        rows.append({key: item.get(key) for key in (
+        row = {key: item.get(key) for key in (
             "node_id", "node_name", "com", "endpoint", "resource_id", "baud"
-        )} | {"state": state})
+        )} | {"state": state}
+        if extra:
+            row.update(extra)
+        rows.append(row)
 
     for lease in session.query(Lease).filter_by(principal_id=auth.principal.id, state=LeaseState.GRANTED):
         if _ttl(lease) <= 0 or lease.credential_id not in (None, auth.credential.id):
@@ -273,11 +276,22 @@ def targets(session, auth, include_catalog=False):
     pool = debug.debug_binding.snapshot(session, debug._inventory(session), auth)
     for item in pool["available_resources"]:
         add(item, "available")
-    # A scoped QMFlash grant may only reuse a single UART, never acquire extra channels.
+    # Single-UART saved devices stay selectable. Multi-resource reuse needs a full credential.
     sizes = Counter(r.get("device_id") for r in pool["bound_resources"])
+    scoped = bool(getattr(auth, "qmflash_scope", False))
     for item in pool["bound_resources"]:
-        if item["can_apply"] and sizes[item["device_id"]] == 1:
+        did = item.get("device_id")
+        if not (item.get("can_apply") and did):
+            continue
+        size = sizes[did]
+        if size == 1:
             add(item, "available")
+        elif size > 1 and not scoped:
+            extra = dict(device_id=did, recommended_action=dict(tool="res_apply", device_id=did))
+            powers = _saved_power_channels(session, did)
+            if powers:
+                extra["power_channels"] = powers
+            add(item, "available", extra)
     counts = Counter(r["endpoint"] for r in rows)
     result = {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
                             key=lambda r: (r["node_name"] or "", r["node_id"], r["com"]))}
@@ -332,10 +346,39 @@ def _stations(session, auth, authorized, ports, counts):
         elif "res_serial_stream" not in capabilities(session.get(WireLogNode, b.node_id),
                                                       b.com_name, b.endpoint).get("tools", []):
             reason = "端侧未提供高速直连"
+        elif debug.debug_binding.serial_bound(session, b):
+            reason = _virtual_bound_reason(session, auth, b)
         else:
             reason = "当前不可申请，请核对共享和租约"
         station["blocked"].append({"com": b.com_name, "reason": reason})
     return list(stations.values())
+
+
+def _saved_power_channels(session, device_id):
+    """Safe PowerCom fields from the saved profile. Purpose comes from stored role/label."""
+    from app.domain import debug
+    from app.models import DebugDevice
+
+    profile = session.get(DebugDevice, device_id)
+    if not profile:
+        return []
+    fields = ("resource_id", "node_id", "power_dev", "channel", "role", "label")
+    return [{key: row.get(key) for key in fields}
+            for row in profile.resources if row.get("kind") == debug.POWER]
+
+
+def _virtual_bound_reason(session, auth, binding):
+    """Non-leaking catalog reason for a UART saved on a virtual device."""
+    from app.domain import debug, debug_binding
+    from app.models import DebugDevice, DebugResourceBinding
+
+    row = session.get(DebugResourceBinding, debug_binding.key(dict(
+        node_id=binding.node_id, kind=debug.SERIAL, key=binding.com_name)))
+    profile = session.get(DebugDevice, row.device_id) if row else None
+    if (profile and profile.principal_id == auth.principal.id and len(profile.resources) > 1
+            and getattr(auth, "qmflash_scope", False)):
+        return "多资源设备需完整凭据整组申请"
+    return "已绑定，请先申请对应设备"
 
 
 def stream(session, auth, endpoint, resource_id=None):

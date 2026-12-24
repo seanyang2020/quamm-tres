@@ -519,3 +519,52 @@ def test_aggregate_and_inventory_expose_fields(session):
     assert d["error_code"] == "COM_NOT_FOUND"
     assert d["probe_at"] == 1_700_000_000_000
     assert d["error"]
+
+
+def test_admin_remove_absent_keeps_device_blocks_replay_and_allows_return(session):
+    from app.domain.resource_removal import remove_absent
+    from app.models import DeviceSerialPort, PowerResBinding
+    n = wirelog.provision_host(session, display_name="gone", operator="t")["node_id"]
+    dev = _add_device(session)
+    endpoint = "tcp://127.0.0.1:9904"
+    raw = [{"id": "relay1", "device_state": "ok",
+            "channels": [{"ch": 4, "endpoint": endpoint, "state": "on"}]}]
+    powerres.sync_inventory(session, n, raw)
+    powerres.bind(session, n, "relay1", 4, endpoint, device_id=dev.device_id)
+    expected = [dict(channel=4, endpoint=endpoint, com=None, device_id=dev.device_id)]
+    with pytest.raises(DomainError):
+        remove_absent(session, n, "relay1", expected, "admin")
+    _sync_absent(session, n)
+    with pytest.raises(DomainError):
+        remove_absent(session, n, "relay1", [], "admin")
+    assert remove_absent(session, n, "relay1", expected, "admin") == {"deleted": 1, "unbound": 1}
+    assert session.get(Device, dev.device_id)
+    assert not session.query(DeviceSerialPort).filter_by(device_id=dev.device_id).one().enabled
+    assert not session.query(PowerResBinding).filter_by(node_id=n).count()
+    _sync_absent(session, n)
+    assert not powerres.list_inventory(session, n)
+    powerres.sync_inventory(session, n, raw)
+    assert not powerres.list_inventory(session, n)[0]["bound"]
+
+
+def test_remove_absent_protects_lease_and_retired_node(session):
+    from app.domain.resource_removal import remove_absent
+    from app.models import PowerResNodeCap, WireLogNode, PowerResLease
+    n = wirelog.provision_host(session, display_name="same", operator="t")["node_id"]
+    other = wirelog.provision_host(session, display_name="same", operator="t")["node_id"]
+    _sync_absent(session, n)
+    powerres.sync_inventory(session, n, [], mode="delta", incremental_declared=True)
+    assert session.get(PowerResNodeCap, n)
+    session.add(PowerResLease(node_id=n, lease_id="pr-test", power_dev="relay1", channel=4,
+        holder="a", expire_at=utcnow()+timedelta(minutes=1), created_at=utcnow(), updated_at=utcnow(), ttl_sec=60))
+    session.get(WireLogNode, n).status = "retired"
+    session.commit()
+    with pytest.raises(DomainError, match="电源租约"):
+        remove_absent(session, n, "relay1", [], "admin")
+    with pytest.raises(DomainError, match="电源租约"):
+        wirelog.delete_node(session, n)
+    session.get(PowerResLease, "pr-test").state = "released"
+    session.commit()
+    assert wirelog.delete_node(session, n)["deleted"]
+    assert not session.get(WireLogNode, n)
+    assert session.get(WireLogNode, other)

@@ -7,6 +7,7 @@ TRES 1.2.54 管理资源绑定，DeskSerialHub main 与 RSB 1.2.64 显示创建�
 1. 先调用 `res_debug_resources`。在 `devices` 中选中自己的空闲设备，检查 `can_apply`、串口和电源接线，再调用 `res_apply(device_id="DBG-…")`。私有设备请向所有者获取一次性认领码，调用 `res_debug_claim`。仅凭设备 ID 不能跨账号申请。
 2. 只有 `available_resources` 可以组合创建。旧字段 `resources` 返回同一候选列表。`bound_resources` 列出已绑定通道、状态、接线变化和可用操作。只向有权限的用户展示对应设备信息。
 3. `res_debug_apply` 收到本人完整匹配的空闲组合会复用原 ID、名称及通道角色，新的用途记在本次租约。部分重叠、涉及多台设备或跨账号时会返回 `RESOURCE_ALREADY_BOUND`。请重新查目录，不要拆分请求或强制关闭串口。QMFlash 的短期授权只能直接申请单串口组合。
+   完整凭据调用 `res_serial_targets`（`include_catalog` 为 true 或 false）时，本人空闲且可申请的多资源已绑定串口出现在 `ports`：`state=available`，`device_id` 为 `DBG-…`，`recommended_action` 为 `{"tool":"res_apply","device_id":"DBG-…"}`。同组 PowerCom 以 `power_channels` 列出 `resource_id`、`node_id`、`power_dev`、`channel`、`role`、`label`，用途取自保存配置，没有电源通道时省略该数组。随后只用 `res_apply(device_id, agent_info)` 整组复用，取得租约后再 `res_serial_stream`。单串口已绑定设备、已持有租约和未绑定独立口保持原字段。扫码 `qmf_` 授权不列出多资源设备，也不得据此申请整组。
 4. 接线变化时由所有者或管理员在空闲状态下编辑，核对通道用途后提交完整的 `resource_ids` 和 `confirm=true`。可按资源 ID 提交 `roles` 和 `labels`。最多两个节点、三路 PowerCom。端侧创建设备的资源必须属于原节点。移除通道不会删除原租约历史。
 5. `res_release` 释放租约。等待认领、已认领、空闲和释放中均保留绑定。新建未认领默认 30 分钟到期，成功认领后默认保留 72 小时。设备续期每次最多 7 天。租约与设备分别续期，在租时设备到期也不会中断当前租约。空闲删除或过期清理完成后才可重新组合。
 

@@ -107,6 +107,16 @@ def inventory_upsert(
     )
 
 
+@router.post("/remove-absent")
+def remove_absent(payload: dict = Body(...), session: Session = Depends(get_session),
+                  identity=Depends(web_auth.require_admin)):
+    from app.domain.resource_removal import remove_absent
+    if payload.get("confirm") is not True or not payload.get("node_id") or not payload.get("power_dev"):
+        raise HTTPException(400, "请核实节点、插线板和受影响的设备后确认")
+    return _domain_http(remove_absent, session, payload["node_id"], payload["power_dev"],
+                        payload.get("channels"), identity.email)
+
+
 @router.delete("/inventory")
 def inventory_delete(
     node_id: str = Query(...),

@@ -1637,7 +1637,7 @@ def res_serial_status(lease_id: str, slot: int, node_id: str | None = None) -> d
 
 @mcp.tool()
 def res_serial_targets(include_catalog: bool = False) -> dict:
-    """按当前凭据列出可选直连工位与串口。owned 已持有，available 需先 res_debug_apply。include_catalog 增加工位和不可用原因。"""
+    """按当前凭据列出可选直连工位与串口。owned 已持有。未绑定的 available 可先 res_debug_apply。本人空闲的多资源已绑定串口为 available，并带 device_id、recommended_action=res_apply 与同组 power_channels；须 res_apply(device_id, agent_info) 整组复用，禁止拆分。include_catalog 增加工位和不可用原因。扫码授权不列出多资源设备。"""
     return _guard(lease_serial.targets, include_catalog=include_catalog)
 
 

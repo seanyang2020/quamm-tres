@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   STATE_TEXT, bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
   creationPayload, deviceEditPayload, editPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
-  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLocked, rolesFor, sections,
+  locateBoundCard, lookupPool, nodeOptions, parseCatalog, powerCount, resourceLabel, resourceLocked, rolesFor, sections,
 } from './debug-resources.mjs'
 
 const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
@@ -51,7 +51,7 @@ function toggle(r, checked) {
 }
 function selectNodes(next) {
   const removed = picked.value.filter(r => !next.includes(r.node_id))
-  if (removed.length && !window.confirm('将取消选择 ' + removed.map(r => r.key).join('、') + '，继续吗？')) return
+  if (removed.length && !window.confirm('将取消选择 ' + removed.map(resourceLabel).join('、') + '，继续吗？')) return
   nodes.value = next.slice(0, 2)
   ids.value = picked.value.filter(r => nodes.value.includes(r.node_id)).map(r => r.resource_id)
   search.value = ''
@@ -71,7 +71,7 @@ async function refresh() {
     const lost = picked.value.filter(r => !available.has(r.resource_id))
     resources.value = catalog.available
     if (lost.length) {
-      error.value = '资源已变化，请重新选择 ' + lost.map(r => r.key).join('、')
+      error.value = '资源已变化，请重新选择 ' + lost.map(resourceLabel).join('、')
       ids.value = ids.value.filter(id => available.has(id))
     }
     nodes.value = nodes.value.filter(id => options.value.some(o => o.id === id))
@@ -175,8 +175,8 @@ async function save() {
     return
   }
   if (changed) {
-    const added = selected.filter(r => !current.original.includes(r.resource_id)).map(r => r.key)
-    const removed = current.card && channels(current.card).filter(r => !current.ids.includes(r.resource_id)).map(r => r.key)
+    const added = selected.filter(r => !current.original.includes(r.resource_id)).map(resourceLabel)
+    const removed = current.card && channels(current.card).filter(r => !current.ids.includes(r.resource_id)).map(resourceLabel)
     try {
       await ElMessageBox.confirm(
         ['将更新该设备绑定的资源。',
@@ -415,7 +415,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
         <details v-if="bound.length" class="bound">
           <summary>已绑定资源 {{ bound.length }}</summary>
           <div v-for="r in bound" :key="r.resource_id" class="resource">
-            <span>{{ r.node_name || r.node_id }} · {{ r.kind === 'powercom' ? 'CH' + r.channel : r.key }}</span>
+            <span>{{ resourceLabel(r) }}</span>
             <small>{{ bindingHint(r, cards) }}{{ r.state ? ' · ' + (state[r.state] || r.state) : '' }}</small>
             <el-button v-if="locateBoundCard(cards, r)" link type="primary" :disabled="busy" @click="reuseBound(r)">
               {{ r.can_apply ? '查看并复用' : '查看设备' }}
@@ -459,7 +459,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
           <details v-if="!c.masked"><summary>资源详情</summary>
             <p v-if="c.instructions" style="white-space:pre-wrap">{{ c.instructions }}</p>
-            <p v-for="r in channels(c)" :key="r.resource_id">{{ r.node_name || r.node_id }} · {{ r.key }} {{ r.baud }}
+            <p v-for="r in channels(c)" :key="r.resource_id">{{ resourceLabel(r) }} {{ r.baud }}
               {{ r.note || (r.label !== r.key ? r.label : '') }} {{ r.access === 'read_only' ? '只读' : '' }}
               {{ r.capabilities?.modem?.protocols?.join(' / ') }}</p>
           </details>
@@ -515,7 +515,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <div v-for="r in editor.pool" :key="r.resource_id" class="resource">
               <el-checkbox :model-value="editor.ids.includes(r.resource_id)" :disabled="busy || editorLocked(r)"
                 @change="checked => toggleEdit(r, checked)">
-                {{ r.node_name || r.node_id }} · {{ r.kind === 'powercom' ? 'CH' + r.channel : r.key }}
+                {{ resourceLabel(r) }}
               </el-checkbox>
               <small v-if="r.identity_changed">新接线，需核实</small>
               <template v-if="editor.ids.includes(r.resource_id)">
@@ -527,7 +527,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           <p>已选 {{ editor.ids.length - powerCount(editorRows()) }} 路串口 · {{ powerCount(editorRows()) }} / 3 路电源</p>
         </template>
         <template v-else>
-          <el-form-item v-for="r in editor.pool" :key="r.resource_id" :label="(r.node_name || r.node_id) + ' · ' + r.key">
+          <el-form-item v-for="r in editor.pool" :key="r.resource_id" :label="resourceLabel(r)">
             <el-input v-model="editor.changes.labels[r.resource_id]" placeholder="通道备注" maxlength="80"/>
           </el-form-item>
         </template>
@@ -557,6 +557,8 @@ h4 { margin:14px 0 6px; font-weight:600 }
 .resource .el-input { width:min(240px,100%) }
 .list { max-height:52vh; overflow:auto; margin-top:10px; overflow-wrap:anywhere }
 .editor-list { max-height:32vh }
+.editor-list .resource .el-checkbox:first-child { flex-basis:300px; height:auto; min-height:32px; min-width:0 }
+.editor-list :deep(.el-checkbox__label) { white-space:normal; overflow-wrap:anywhere }
 .bound { margin-top:12px }
 .bottom { border-top:1px solid var(--el-border-color); padding-top:12px }
 .bottom .el-button + .el-button { margin-left:8px }

@@ -543,6 +543,7 @@ def _ensure_powerres_tables(session: Session) -> None:
         "power_res_lease",
         "power_res_change_log",
         "power_res_node_cap",
+        "removed_power_device",
     ):
         if table not in names and table in Base.metadata.tables:
             Base.metadata.tables[table].create(bind=engine, checkfirst=True)

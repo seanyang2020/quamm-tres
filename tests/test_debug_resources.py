@@ -1181,3 +1181,92 @@ def test_renumbered_adapter_requires_explicit_rewire(session, setup_debug, monke
     session.rollback()
     debug_device.manage(session, auth, did, "edit", resource_ids=[changed["resource_id"]], confirm=True)
     assert debug.apply(session, auth, device_id=did)["serial_channels"][0]["key"] == "COM22"
+
+
+def test_serial_targets_multi_resource_reuse(session, setup_debug, guest, monkeypatch):
+    from dataclasses import replace
+    from app.domain import comres, debug_device
+    from app.models import DebugDevice
+
+    node, owner = setup_debug
+    monkeypatch.setattr(
+        lease_serial, "_control",
+        lambda *a: ("adapter", {"protocols": ["ymodem"], "stream": "qms2"}),
+    )
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: {"ok": True, "protected": True, "protocol": "qms2"})
+    comres.register(session, node["node_token"], {
+        "node_id": node["node_id"], "local_ip": "10.9.50.1",
+        "ports": [
+            {"com": "COM3", "endpoint": "tcp://10.9.50.1:20001", "health_state": "online"},
+            {"com": "COM4", "endpoint": "tcp://10.9.50.1:20002", "health_state": "online"},
+        ],
+    })
+    catalog = debug.catalog(session, owner)["available_resources"]
+    serial = next(r for r in catalog if r["kind"] == debug.SERIAL and r["com"] == "COM3")
+    independent = next(r for r in catalog if r["kind"] == debug.SERIAL and r["com"] == "COM4")
+    power = next(r for r in catalog if r["kind"] == debug.POWER)
+    grant = debug.apply(
+        session, owner, [serial["resource_id"], power["resource_id"]],
+        labels={power["resource_id"]: "主板供电"},
+        roles={power["resource_id"]: "main_power"},
+    )
+    did = grant["lease"]["device_id"]
+    debug.release(session, owner, grant["lease"]["lease_id"])
+    session.expire_all()
+    saved = session.get(DebugDevice, did)
+    saved_power = next(r for r in saved.resources if r["kind"] == debug.POWER)
+
+    ports = lease_serial.targets(session, owner)["ports"]
+    listed, = [p for p in ports if p["com"] == "COM3"]
+    assert listed["state"] == "available"
+    assert listed["device_id"] == did
+    assert listed["recommended_action"] == {"tool": "res_apply", "device_id": did}
+    assert listed["power_channels"] == [{
+        "resource_id": saved_power["resource_id"],
+        "node_id": saved_power["node_id"],
+        "power_dev": saved_power["power_dev"],
+        "channel": saved_power["channel"],
+        "role": "main_power",
+        "label": "主板供电",
+    }]
+    free, = [p for p in ports if p["com"] == "COM4"]
+    assert free["state"] == "available" and free["resource_id"] == independent["resource_id"]
+    assert set(free) == {"node_id", "node_name", "com", "endpoint", "resource_id", "baud", "state"}
+    catalog_ports = lease_serial.targets(session, owner, include_catalog=True)
+    assert catalog_ports["ports"] == ports
+    assert not any(p["com"] == "COM3" for s in catalog_ports["stations"] for p in s["blocked"])
+
+    guest_view = lease_serial.targets(session, guest, include_catalog=True)
+    assert not any(p["com"] == "COM3" for p in guest_view["ports"])
+    blocked = next(p for s in guest_view["stations"] for p in s["blocked"] if p["com"] == "COM3")
+    assert blocked == {"com": "COM3", "reason": "已绑定，请先申请对应设备"}
+    assert did not in str(guest_view) and serial["endpoint"] not in str(guest_view)
+    assert "主板供电" not in str(guest_view)
+
+    scoped = replace(owner, qmflash_scope=True)
+    scoped_view = lease_serial.targets(session, scoped, include_catalog=True)
+    assert not any(p.get("device_id") == did or p["com"] == "COM3" for p in scoped_view["ports"])
+    assert any(p["com"] == "COM4" and p["state"] == "available" for p in scoped_view["ports"])
+    scoped_blocked = next(p for s in scoped_view["stations"] for p in s["blocked"] if p["com"] == "COM3")
+    assert scoped_blocked["reason"] == "多资源设备需完整凭据整组申请"
+    with pytest.raises(DomainError) as denied:
+        debug.apply(session, owner, [serial["resource_id"]])
+    assert denied.value.code == "RESOURCE_ALREADY_BOUND"
+
+    reused = debug.apply(session, owner, device_id=did)
+    assert reused["state"] == "GRANTED" and reused["lease"]["device_id"] == did
+    owned, = [p for p in lease_serial.targets(session, owner)["ports"] if p["com"] == "COM3"]
+    assert owned["state"] == "owned"
+    assert "device_id" not in owned and "recommended_action" not in owned
+    assert lease_serial.stream(session, owner, owned["endpoint"], owned["resource_id"])["ok"]
+    debug.release(session, owner, reused["lease"]["lease_id"])
+
+    debug_device.manage(session, owner, did, "delete")
+    uart_only = debug.apply(session, owner, [serial["resource_id"]])
+    debug.release(session, owner, uart_only["lease"]["lease_id"])
+    only, = [p for p in lease_serial.targets(session, owner)["ports"] if p["com"] == "COM3"]
+    assert only["state"] == "available"
+    assert set(only) == {"node_id", "node_name", "com", "endpoint", "resource_id", "baud", "state"}
+    scoped_single = lease_serial.targets(session, scoped)["ports"]
+    assert any(p["com"] == "COM3" and p["state"] == "available" and "device_id" not in p
+               for p in scoped_single)

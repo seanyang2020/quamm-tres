@@ -10,6 +10,15 @@ export function nodeOptions(resources) {
   return [...nodes.values()]
 }
 
+export function resourceLabel(r) {
+  const node = r.node_name || r.node_id
+  if (r.kind !== 'powercom') return [node, r.key].filter(Boolean).join(' · ')
+  // Older saved channels may only have the canonical controller:CHn key.
+  const key = r.key || (r.power_dev && r.channel != null
+    ? r.power_dev + ':CH' + r.channel : r.power_dev || r.resource_id)
+  return [node, r.com, key].filter(Boolean).join(' · ')
+}
+
 export function sections(resources, nodes, search) {
   const groups = new Map()
   for (const id of nodes) {

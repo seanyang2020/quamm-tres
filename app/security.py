@@ -23,6 +23,7 @@ class AuthContext:
     credential: Credential
     email: str
     is_admin: bool
+    qmflash_scope: bool = False
 
 
 # 当前请求的已认证身份（MCP 中间件 / FastAPI 依赖写入，工具内读取）

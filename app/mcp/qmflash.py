@@ -43,7 +43,7 @@ def authorize(db, token, rpc):
         raise AuthError("QMFlash credential expired")
     person = db.get(Principal, cred.principal_id)
     require(person and person.status == "active")
-    auth = AuthContext(person, cred, person.email, False)
+    auth = AuthContext(person, cred, person.email, False, qmflash_scope=True)
     name = rpc["params"].get("name")
     args = rpc["params"]["arguments"]
     purpose = "QMFlash " + grant.id
