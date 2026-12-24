@@ -6,6 +6,9 @@ import {
   creationPayload, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
   locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked, rolesFor, sections,
 } from './debug-resources.mjs'
+import EntityId from './EntityId.vue'
+import EntityName from './EntityName.vue'
+import { displayDeviceName } from './scheduleIds.js'
 
 const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
 const emit = defineEmits(['open', 'back'])
@@ -25,6 +28,7 @@ const left = c => Math.max(0, Math.ceil((c.until - now.value) / 60000))
 const locked = r => resourceLocked(r, picked.value, ids.value)
 const pool = computed(() => lookupPool(resources.value, bound.value))
 const cardFocus = ref('')
+const detailCard = ref(null)
 const retry = ref(null)
 const failed = r => conflict.value?.node_id === r.node_id && conflict.value.key === r.key
 let heartbeatSeconds = 0
@@ -32,6 +36,15 @@ let timer, refreshing = false, version = 0, lastBeat = 0, lastRefresh = 0
 const post = (op, data) => props.api('/api/debug/' + op, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
 })
+
+function openDetail(c) { detailCard.value = c }
+function cardName(c) { return displayDeviceName(c?.name, c?.device_id, true) }
+async function copyLeaseId(id) {
+  try {
+    await navigator.clipboard.writeText(id)
+    ElMessage.success('已复制完整租约编号')
+  } catch { ElMessage.warning('请手动复制租约编号') }
+}
 
 function reset() {
   advanced.value = false
@@ -77,6 +90,10 @@ async function refresh() {
     nodes.value = nodes.value.filter(id => options.value.some(o => o.id === id))
     if (!nodes.value.length && options.value.length === 1) nodes.value = [options.value[0].id]
     cards.value = (data.cards || []).map(c => ({ ...c, until: Date.now() + c.remaining_seconds * 1000 }))
+    if (detailCard.value) {
+      const fresh = cards.value.find(c => c.device_id === detailCard.value.device_id)
+      detailCard.value = fresh && !fresh.masked ? fresh : null
+    }
     if (instruction.value && !cards.value.some(matchesInstruction)) instruction.value = null
     if (retry.value && !cards.value.some(c => c.device_id === retry.value.id && c.state === 'IDLE')) {
       retry.value = null
@@ -454,28 +471,36 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
     <el-empty v-if="!visible.length" description="暂无匹配的虚拟设备" :image-size="70" />
     <div class="devices">
       <article v-for="c in visible" :key="c.device_id" :class="{ focus: (!!focus && c.lease_id === focus) || (!!cardFocus && c.device_id === cardFocus) }">
-          <div class="spread"><strong>{{ c.name }}</strong>
+          <div class="card-head">
+            <EntityName class="card-name" :name="c.name" :device-id="c.device_id" virtual link @open="openDetail(c)" />
             <el-tag size="small" :type="c.state === 'GRANTED' ? 'warning' : c.state === 'IDLE' ? 'success' : 'info'">{{ state[c.state] }}</el-tag>
           </div>
-          <div v-if="!c.masked" class="row">
-            <code class="did">{{ c.device_id }}</code>
+          <div v-if="!c.masked" class="card-id-row">
+            <EntityId :id="c.device_id" kind="device" link @open="openDetail(c)" />
             <el-button type="primary" link size="small" @click="copyId(c)">复制 ID</el-button>
           </div>
-          <p v-if="c.product || c.purpose && c.purpose !== c.name">{{ [c.product, c.purpose !== c.name ? c.purpose : ''].filter(Boolean).join(' · ') }}</p>
-          <div v-if="c.device_expires_at" class="time">{{ Date.parse(c.device_expires_at) > now ? '设备保留至 ' + dateText(c.device_expires_at) : '配置已到期，当前租约仍有效' }}</div>
-          <div v-if="c.state === 'GRANTED'" class="time">租约到期于 {{ dateText(c.until) }}</div>
-          <div v-if="c.state === 'RESERVED'" class="time">剩余认领时间 {{ left(c) }} 分钟</div>
-          <p v-if="c.shared && c.state === 'GRANTED'">{{ c.owns_device ? '已借出，释放后可再次使用' : '借用中，设备配置归原所有者' }}</p>
-          <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
-          <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
-          <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
-          <details v-if="!c.masked"><summary>资源详情</summary>
-            <p v-if="c.instructions" style="white-space:pre-wrap">{{ c.instructions }}</p>
-            <p v-for="r in channels(c)" :key="r.resource_id">{{ resourceLabel(r) }} {{ r.baud }}
-              {{ r.note || (r.label !== r.key ? r.label : '') }} {{ r.access === 'read_only' ? '只读' : '' }}
-              {{ r.capabilities?.modem?.protocols?.join(' / ') }}</p>
-          </details>
-          <div v-if="!c.masked" class="row tags">
+          <div v-if="c.lease_id && !c.masked" class="card-lease-row">
+            <span class="card-lease-label">租约</span>
+            <EntityId :id="c.lease_id" kind="lease" />
+          </div>
+          <div class="card-body">
+            <p v-if="c.product || c.purpose && c.purpose !== c.name" class="card-purpose"
+               :title="[c.product, c.purpose !== c.name ? c.purpose : ''].filter(Boolean).join(' · ')">{{ [c.product, c.purpose !== c.name ? c.purpose : ''].filter(Boolean).join(' · ') }}</p>
+            <div v-if="c.device_expires_at" class="time">{{ Date.parse(c.device_expires_at) > now ? '设备保留至 ' + dateText(c.device_expires_at) : '配置已到期，当前租约仍有效' }}</div>
+            <div v-if="c.state === 'GRANTED'" class="time">租约到期于 {{ dateText(c.until) }}</div>
+            <div v-if="c.state === 'RESERVED'" class="time">剩余认领时间 {{ left(c) }} 分钟</div>
+            <p v-if="c.shared && c.state === 'GRANTED'">{{ c.owns_device ? '已借出，释放后可再次使用' : '借用中，设备配置归原所有者' }}</p>
+            <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
+            <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
+            <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
+            <details v-if="!c.masked"><summary>资源详情</summary>
+              <p v-if="c.instructions" style="white-space:pre-wrap">{{ c.instructions }}</p>
+              <p v-for="r in channels(c)" :key="r.resource_id">{{ resourceLabel(r) }} {{ r.baud }}
+                {{ r.note || (r.label !== r.key ? r.label : '') }} {{ r.access === 'read_only' ? '只读' : '' }}
+                {{ r.capabilities?.modem?.protocols?.join(' / ') }}</p>
+            </details>
+          </div>
+          <div v-if="!c.masked" class="row tags card-actions">
             <el-button v-if="c.can_copy_invitation" type="primary" :disabled="busy || !left(c)" @click="copy(c)">复制给 Agent</el-button>
             <el-button v-if="c.can_cancel_invitation" :disabled="busy" @click="operate('cancel_invitation',{device_id:c.device_id,lease_id:c.lease_id},'已取消邀请')">取消邀请</el-button>
             <template v-if="c.owned && c.state === 'IDLE'">
@@ -513,6 +538,70 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             :model-value="instruction.text" @focus="e => e.target.select()" />
       </article>
     </div>
+    <el-dialog :model-value="!!detailCard" :title="detailCard ? '虚拟设备 · ' + cardName(detailCard) : '虚拟设备'"
+      width="min(960px,95vw)" append-to-body @close="detailCard = null" class="vdev-detail-dialog">
+      <div v-if="detailCard" class="vdev-detail">
+        <div class="vdev-detail-head">
+          <EntityName :name="detailCard.name" :device-id="detailCard.device_id" virtual />
+          <el-tag size="small" :type="detailCard.state === 'GRANTED' ? 'warning' : detailCard.state === 'IDLE' ? 'success' : 'info'">{{ state[detailCard.state] || detailCard.state }}</el-tag>
+          <el-tag size="small" type="info" effect="plain">{{ detailCard.source === 'node' ? 'DeskSerialHub' : 'TRES' }}</el-tag>
+          <span class="vdev-detail-id">
+            <EntityId :id="detailCard.device_id" kind="device" />
+            <el-button type="primary" link size="small" @click="copyId(detailCard)">复制 ID</el-button>
+          </span>
+        </div>
+        <h4>指纹</h4>
+        <el-descriptions :column="2" border size="small" class="vdev-desc">
+          <el-descriptions-item label="设备 ID"><span class="kv-mono">{{ detailCard.device_id }}</span></el-descriptions-item>
+          <el-descriptions-item label="名称">{{ cardName(detailCard) }}</el-descriptions-item>
+          <el-descriptions-item label="来源">{{ detailCard.source === 'node' ? 'DeskSerialHub' : 'TRES' }}</el-descriptions-item>
+          <el-descriptions-item label="产品">{{ detailCard.product || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="用途" :span="2">{{ detailCard.purpose || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="租约 ID">
+            <EntityId v-if="detailCard.lease_id" :id="detailCard.lease_id" kind="lease" />
+            <span v-else>—</span>
+            <el-button v-if="detailCard.lease_id" type="primary" link size="small" @click="copyLeaseId(detailCard.lease_id)">复制</el-button>
+          </el-descriptions-item>
+          <el-descriptions-item label="租约到期">{{ detailCard.until ? dateText(new Date(detailCard.until).toISOString()) : '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <h4>健康摘要</h4>
+        <el-descriptions :column="3" border size="small" class="vdev-desc">
+          <el-descriptions-item label="状态">{{ state[detailCard.state] || detailCard.state }}</el-descriptions-item>
+          <el-descriptions-item label="串口">{{ detailCard.serial_channels?.length || 0 }} 路</el-descriptions-item>
+          <el-descriptions-item label="电源">{{ detailCard.power_channels?.length || 0 }} 路</el-descriptions-item>
+          <el-descriptions-item label="设备保留至">{{ detailCard.device_expires_at ? (Date.parse(detailCard.device_expires_at) > now ? dateText(detailCard.device_expires_at) : '配置已到期') : '—' }}</el-descriptions-item>
+          <el-descriptions-item v-if="detailCard.state === 'RESERVED'" label="剩余认领">{{ left(detailCard) }} 分钟</el-descriptions-item>
+          <el-descriptions-item label="绑定冲突">{{ detailCard.binding_conflict ? '存在历史重复绑定' : '无' }}</el-descriptions-item>
+        </el-descriptions>
+        <h4>能力（{{ channels(detailCard).length }} 项资源）</h4>
+        <div v-if="channels(detailCard).length" class="vdev-caps">
+          <div v-for="r in channels(detailCard)" :key="r.resource_id" class="vdev-cap">
+            <el-tag size="small" :type="r.kind === 'powercom' ? 'warning' : 'primary'" effect="plain">{{ r.kind === 'powercom' ? '电源' : '串口' }}</el-tag>
+            <span class="vdev-cap-name">{{ resourceLabel(r) }}</span>
+            <span v-if="r.baud" class="vdev-cap-meta">{{ r.baud }}</span>
+            <span v-if="r.access === 'read_only' || r.role === 'board_id'" class="vdev-cap-meta">只读 / 板号</span>
+            <span v-if="r.note || (r.label && r.label !== r.key)" class="vdev-cap-meta">{{ r.note || r.label }}</span>
+          </div>
+        </div>
+        <p v-else class="vdev-empty">暂无已绑定资源</p>
+        <template v-if="detailCard.instructions">
+          <h4>接线与使用说明</h4>
+          <p class="vdev-instructions">{{ detailCard.instructions }}</p>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="detailCard = null">关闭</el-button>
+        <template v-if="detailCard && !detailCard.masked">
+          <el-button v-if="detailCard.can_copy_invitation" type="primary" :disabled="busy || !left(detailCard)" @click="copy(detailCard)">复制给 Agent</el-button>
+          <el-button v-if="detailCard.owned && detailCard.state === 'IDLE'" type="primary" :disabled="busy || !canReuse(detailCard)" @click="acquire(detailCard,'invite')">复制给 Agent</el-button>
+          <el-button v-if="detailCard.owned && detailCard.state === 'IDLE'" :disabled="busy || !canReuse(detailCard)" @click="acquire(detailCard,'apply')">自己申请</el-button>
+          <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" type="primary" :disabled="busy" @click="copy(detailCard)">交给同账号 Agent</el-button>
+          <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" :disabled="busy" @click="manage('renew', detailCard)">续租 30 分钟</el-button>
+          <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" :disabled="busy" @click="manage('release', detailCard)">释放租约</el-button>
+          <el-button v-if="canEditBinding(detailCard, admin)" :disabled="busy" @click="edit(detailCard)">编辑</el-button>
+        </template>
+      </template>
+    </el-dialog>
     <el-dialog :model-value="!!editor" title="编辑虚拟设备" :width="editor?.bind ? 'min(720px,95vw)' : 'min(540px,95vw)'" append-to-body
       @close="editor = null" :close-on-click-modal="false">
       <el-form v-if="editor" label-position="top" @submit.prevent="save">
@@ -588,10 +677,28 @@ h4 { margin:14px 0 6px; font-weight:600 }
 .bound { margin-top:12px }
 .bottom { border-top:1px solid var(--el-border-color); padding-top:12px }
 .bottom .el-button + .el-button { margin-left:8px }
-.devices { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr)); gap:16px; align-items:start }
+.devices { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr)); gap:16px; align-items:stretch; grid-auto-rows:1fr }
 .did { user-select:all; color:var(--el-text-color-regular); font-size:13px }
 .time { font-size:13px; margin:6px 0; color:var(--el-text-color-regular) }
-article { background:var(--el-bg-color); overflow-wrap:anywhere; border:1px solid var(--el-border-color); border-radius:10px; padding:4px 16px 14px; margin:0 }
+article { display:flex; flex-direction:column; min-width:0; height:100%; background:var(--el-bg-color); overflow-wrap:anywhere; border:1px solid var(--el-border-color); border-radius:10px; padding:12px 16px 14px; margin:0 }
+.card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; margin-bottom:6px }
+.card-head .card-name { flex:1 1 auto; min-width:0; max-width:160px; font-weight:600 }
+.card-id-row, .card-lease-row { display:flex; align-items:center; gap:8px; min-height:24px; flex-wrap:nowrap }
+.card-lease-label { color:var(--el-text-color-secondary); font-size:12px; flex:0 0 auto }
+.card-body { flex:1 1 auto; min-width:0 }
+.card-purpose { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.card-actions { margin-top:auto; padding-top:8px; align-items:center }
+.vdev-detail h4 { margin:14px 0 6px; font-weight:600; font-size:14px }
+.vdev-detail-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px }
+.vdev-detail-head :deep(.entity-name) { font-weight:700; font-size:15px; max-width:100% !important }
+.vdev-detail-id { display:inline-flex; align-items:center; gap:6px; margin-left:auto }
+.vdev-desc { margin-bottom:4px }
+.vdev-caps { display:flex; flex-direction:column; gap:6px }
+.vdev-cap { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:6px 8px; border:1px solid var(--el-border-color-lighter); border-radius:6px }
+.vdev-cap-name { font-size:13px }
+.vdev-cap-meta { color:var(--el-text-color-secondary); font-size:12px }
+.vdev-empty { color:var(--el-text-color-secondary); font-size:13px }
+.vdev-instructions { white-space:pre-wrap; font-size:13px; color:var(--el-text-color-regular); margin:0 }
 .focus { border-color:var(--el-color-primary) }
 .conflict { background:var(--el-color-danger-light-9) }
 h4,small,p,summary { color:var(--el-text-color-secondary) }

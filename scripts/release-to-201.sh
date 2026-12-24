@@ -14,8 +14,9 @@
 #
 # 约束：只同步代码与 web/dist；DB、日志、venv、/etc 环境文件一律不动。
 #
-# 发版布局守卫：打包后 scripts/check_release_layout.py 校验 VERSION / app/_version.py /
-# web/dist/index.html 是否齐备。历史上半截发布让 /api/version 500、前端只剩一个「v」，
+# 发版回归守卫：构建后先跑 scripts/check_web_regression.sh（node --test 单测 +
+# 虚拟设备卡片浏览器布局回归），再跑布局守卫 scripts/check_release_layout.py 校验
+# VERSION / app/_version.py / web/dist/index.html 是否齐备。历史上半截发布让 /api/version 500、前端只剩一个「v」，
 # 故 sync/activate 路径必须先过这道本地检查，绝不上传半成品。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,6 +43,8 @@ if [ "$MODE" != dry ]; then
   if [ ! -d web/node_modules ]; then echo "ERROR: web/node_modules 缺失，先在 web/ 跑 npm ci" >&2; exit 1; fi
   ( cd web && ./node_modules/.bin/vite build >/tmp/tres-vite.log 2>&1 ) || { tail -20 /tmp/tres-vite.log; exit 1; }
   echo "built:" web/dist/assets/index-*.js
+  echo "== Web 回归（单测 + 虚拟设备卡片浏览器布局）"
+  bash scripts/check_web_regression.sh || { echo "ERROR: Web 回归失败，终止发版" >&2; exit 1; }
 fi
 [ "$MODE" = build ] && exit 0
 

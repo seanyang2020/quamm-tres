@@ -27,7 +27,7 @@ def remember(session, lease):
 def describe(profile):
     from app.domain.debug import SERIAL, POWER
     rows = profile.resources
-    return dict(device_id=profile.device_id, name=rows[0]["device_name"],
+    return dict(device_id=profile.device_id, name=rows[0].get("device_name") or "未命名虚拟设备",
                 purpose=profile.purpose, product=rows[0].get("product", ""),
                 instructions=rows[0].get("instructions", ""),
                 source="node" if profile.node_id else "tres",

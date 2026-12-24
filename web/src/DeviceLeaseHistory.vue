@@ -1,5 +1,7 @@
 <script setup>
 import { ref, watch } from 'vue'
+import EntityId from './EntityId.vue'
+import EntityName from './EntityName.vue'
 
 const props = defineProps({
   device: { type: Object, required: true },
@@ -92,7 +94,7 @@ watch(() => props.device, () => {
   <el-dialog :model-value="!!selected" title="租赁详情" width="min(480px, 94vw)"
     append-to-body @close="selected = null">
     <el-descriptions v-if="selected" :column="1" border size="small" class="details">
-      <el-descriptions-item label="设备">{{ device.display_name || device.device_id }}</el-descriptions-item>
+      <el-descriptions-item label="设备"><EntityName :name="device.display_name" :device-id="device.device_id" /></el-descriptions-item>
       <el-descriptions-item label="租用人">{{ selected.name }} {{ selected.email }}</el-descriptions-item>
       <el-descriptions-item label="状态">{{ states[selected.state] || selected.state }}</el-descriptions-item>
       <el-descriptions-item label="用途">{{ selected.purpose || '—' }}</el-descriptions-item>
@@ -102,7 +104,7 @@ watch(() => props.device, () => {
       <el-descriptions-item label="结束时间">{{ selected.released_at ? formatLocal(selected.released_at) : '尚未结束' }}</el-descriptions-item>
       <el-descriptions-item label="占用时长">{{ duration(selected.duration_seconds) }}</el-descriptions-item>
       <el-descriptions-item v-if="selected.end_reason" label="结束原因">{{ reasons[selected.end_reason] || selected.end_reason }}</el-descriptions-item>
-      <el-descriptions-item label="租约 ID">{{ selected.lease_id }}</el-descriptions-item>
+      <el-descriptions-item label="租约 ID"><EntityId :id="selected.lease_id" kind="lease" /></el-descriptions-item>
     </el-descriptions>
   </el-dialog>
 </template>

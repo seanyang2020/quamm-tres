@@ -805,7 +805,7 @@ def view(lease):
         model_class="debug",
         owns_device=bool(profile and profile.principal_id == lease.principal_id),
         device_expires_at=profile.expires_at.isoformat() + "Z" if profile else None,
-        name=rows[0].get("device_name", lease.device_id),
+        name=rows[0].get("device_name") or "未命名虚拟设备",
         instructions=rows[0].get("instructions", ""),
         product=rows[0].get("product", ""),
         adb_address=None,

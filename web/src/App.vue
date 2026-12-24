@@ -1,7 +1,8 @@
 <script setup>
 import NodeDiagnostics from './NodeDiagnostics.vue'
 import NodeUpdateCheck from './NodeUpdateCheck.vue'
-import { scheduleId } from './scheduleIds.js'
+import EntityId from './EntityId.vue'
+import EntityName from './EntityName.vue'
 import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
 import { virtualSerialTargets, serialPoolCounts } from './virtualSerial.mjs'
 import DebugResources from './DebugResources.vue'
@@ -8247,12 +8248,12 @@ const legendRole = [
             </el-table-column>
             <el-table-column prop="device_id" label="ID" width="115" show-overflow-tooltip>
               <template #default="{ row }">
-                <a class="dev-link" href="javascript:;" @click.prevent="openDevicePageFromList(row)">{{ row.device_id }}</a>
+                <EntityId :id="row.device_id" kind="device" link @open="openDevicePageFromList(row)" />
               </template>
             </el-table-column>
             <el-table-column prop="display_name" label="名称" width="160" show-overflow-tooltip>
               <template #default="{ row }">
-                <a class="dev-link" href="javascript:;" @click.prevent="openDevicePageFromList(row)">{{ row.display_name || row.device_id }}</a>
+                <EntityName :name="row.display_name" :device-id="row.device_id" link @open="openDevicePageFromList(row)" />
                 <el-tooltip v-if="isComresPlaceholder(row)" :content="comresOriginTip(row)" placement="top">
                   <el-tag size="small" type="info" effect="plain" style="margin-left:6px;vertical-align:middle">自动占位</el-tag>
                 </el-tooltip>
@@ -9189,13 +9190,7 @@ const legendRole = [
         <el-table :data="leases" border size="small">
           <el-table-column label="租约" width="120">
             <template #default="{ row }">
-              <el-tooltip placement="top" :disabled="!row.lease_id">
-                <template #content>
-                  {{ row.lease_id }}
-                  <el-button link type="primary" size="small" @click="copyText(row.lease_id)">复制</el-button>
-                </template>
-                <span class="sched-lease-id">{{ scheduleId(row.lease_id) }}</span>
-              </el-tooltip>
+              <EntityId :id="row.lease_id" kind="lease" />
             </template>
           </el-table-column>
           <el-table-column label="设备" min-width="280">
@@ -9203,18 +9198,10 @@ const legendRole = [
               <div class="sched-dev">
                 <div class="sched-dev-r1">
                   <span :class="healthDotClass(row.health_level) || 'sched-health-dot'" :title="row.health_level"></span>
-                  <el-tooltip v-if="row.device_id" placement="top">
-                    <template #content>
-                      {{ row.device_id }}
-                      <el-button link type="primary" size="small" @click="copyText(row.device_id)">复制</el-button>
-                    </template>
-                    <el-link type="primary" :underline="false" class="sched-dev-id"
-                             @click="row.virtual ? showDebugLease(row) : enterDevicePage(row.device_id)">{{ scheduleId(row.device_id) }}</el-link>
-                  </el-tooltip>
-                  <span v-else class="sched-dev-id">-</span>
-                  <el-tooltip :content="row.display_name || '未命名设备'" placement="top" :disabled="!(row.display_name)">
-                    <span class="sched-dev-name">{{ row.display_name || '未命名设备' }}</span>
-                  </el-tooltip>
+                  <EntityId v-if="row.device_id" :id="row.device_id" kind="device" link
+                    @open="row.virtual ? showDebugLease(row) : enterDevicePage(row.device_id)" />
+                  <EntityId v-else id="" kind="device" />
+                  <EntityName :name="row.display_name" :device-id="row.device_id" :virtual="!!row.virtual" />
                   <span v-if="row.device_ip" class="sched-dev-ip">· {{ row.device_ip }}</span>
                 </div>
                 <div class="sched-dev-r3">
@@ -9374,9 +9361,15 @@ const legendRole = [
           <h3>虚拟设备等待端侧确认释放</h3>
           <p>系统自动重试，确认释放或保护到期前不能再次分配。长时间未确认时，请检查节点版本、共享状态和 TRES 授权。</p>
           <el-table :data="releasingDevices" border>
-            <el-table-column prop="display_name" label="设备" min-width="220" />
-            <el-table-column prop="device_id" label="设备 ID" min-width="210" />
-            <el-table-column prop="lease_id" label="原租约" min-width="200" />
+            <el-table-column label="设备" min-width="220">
+              <template #default="{ row }"><EntityName :name="row.display_name" :device-id="row.device_id" :virtual="!!row.device_id && String(row.device_id).startsWith('DBG-')" /></template>
+            </el-table-column>
+            <el-table-column label="设备 ID" min-width="210">
+              <template #default="{ row }"><EntityId :id="row.device_id" kind="device" /></template>
+            </el-table-column>
+            <el-table-column label="原租约" min-width="200">
+              <template #default="{ row }"><EntityId :id="row.lease_id" kind="lease" /></template>
+            </el-table-column>
             <el-table-column label="开始释放" width="170"><template #default="{ row }">{{ row.release_since ? formatLocal(row.release_since) : '—' }}</template></el-table-column>
             <el-table-column label="保护到期" width="170"><template #default="{ row }">{{ formatLocal(row.expires_at) }}</template></el-table-column>
             <el-table-column v-if="me?.role === 'admin'" label="操作" width="120">
@@ -9386,8 +9379,8 @@ const legendRole = [
         </template>
         <h3>offline 设备（连续失败轮次）</h3>
         <el-table :data="anomalies ? anomalies.offline : []" border>
-          <el-table-column prop="device_id" label="ID" width="140" />
-          <el-table-column prop="display_name" label="名称" />
+          <el-table-column label="ID" width="140"><template #default="{ row }"><EntityId :id="row.device_id" kind="device" /></template></el-table-column>
+          <el-table-column label="名称"><template #default="{ row }"><EntityName :name="row.display_name" :device-id="row.device_id" /></template></el-table-column>
           <el-table-column prop="model_class" label="机型" width="130" />
           <el-table-column prop="owner" label="责任人" width="150" />
           <el-table-column prop="position_code" label="位置" width="130" />
@@ -9397,8 +9390,8 @@ const legendRole = [
         </el-table>
         <h3>suspect（降级未掉线）</h3>
         <el-table :data="anomalies ? anomalies.suspect : []" border>
-          <el-table-column prop="device_id" label="ID" width="140" />
-          <el-table-column prop="display_name" label="名称" />
+          <el-table-column label="ID" width="140"><template #default="{ row }"><EntityId :id="row.device_id" kind="device" /></template></el-table-column>
+          <el-table-column label="名称"><template #default="{ row }"><EntityName :name="row.display_name" :device-id="row.device_id" /></template></el-table-column>
           <el-table-column prop="owner" label="责任人" width="150" />
           <el-table-column prop="position_code" label="位置" width="130" />
           <el-table-column prop="health_level" label="健康" width="80" />
@@ -9406,8 +9399,8 @@ const legendRole = [
         </el-table>
         <h3>待清理（pending 超 {{ anomalies ? anomalies.pending_cleanup_days : 30 }} 天）</h3>
         <el-table :data="anomalies ? anomalies.cleanup : []" border>
-          <el-table-column prop="device_id" label="ID" width="140" />
-          <el-table-column prop="display_name" label="名称" />
+          <el-table-column label="ID" width="140"><template #default="{ row }"><EntityId :id="row.device_id" kind="device" /></template></el-table-column>
+          <el-table-column label="名称"><template #default="{ row }"><EntityName :name="row.display_name" :device-id="row.device_id" /></template></el-table-column>
           <el-table-column prop="owner" label="责任人" width="150" />
           <el-table-column prop="position_code" label="位置" width="130" />
           <el-table-column prop="days_pending" label="pending 天数" width="120" />
