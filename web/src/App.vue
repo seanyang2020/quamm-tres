@@ -1,5 +1,6 @@
 <script setup>
 import NodeDiagnostics from './NodeDiagnostics.vue'
+import NodeUpdateCheck from './NodeUpdateCheck.vue'
 import { scheduleId } from './scheduleIds.js'
 import DeviceLeaseHistory from './DeviceLeaseHistory.vue'
 import { virtualSerialTargets, serialPoolCounts } from './virtualSerial.mjs'
@@ -9854,6 +9855,7 @@ const legendRole = [
 
         <el-card style="margin-bottom:16px" shadow="never" class="comres-panel">
           <h3 style="margin-top:0">串口资源</h3>
+          <NodeUpdateCheck v-if="me?.role === 'admin' && !me?.assist_id" :node-id="wlDetail.node_id" :request="api" />
           <NodeDiagnostics v-if="diagNode?.diag_v1" :key="wlDetail.node_id"
             :node-id="wlDetail.node_id" :capabilities="diagNode" :request="api"
             :ports="diagNode.ports.map(com => ({ ...(wlDetail.ports || []).find(p => (p.com_name || p.tty || p.com) === com), com }))" />

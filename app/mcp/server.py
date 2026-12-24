@@ -1874,3 +1874,16 @@ def diag_events(session_id: str, after: int = 0, limit: int = 100) -> dict:
 def diag_stop(session_id: str) -> dict:
     """终止本人的诊断会话。"""
     return _diagnostic("stop", sid=session_id)
+
+
+@mcp.tool()
+def endpoint_check_update(node_id: str, status_only: bool = False) -> dict:
+    """管理员指定单个 DeskSerialHub 节点在下一次心跳检查更新。status_only=True 仅读取进度。遵守端侧策略，不能强制安装。"""
+    from app.domain.update_checks import checks
+    auth = require_auth()
+    if not auth.is_admin or auth.qmflash_scope:
+        return {"error": "FORBIDDEN"}
+    if status_only:
+        return checks.status(node_id)
+    with SessionLocal() as db:
+        return checks.enqueue(db, node_id, auth.email)

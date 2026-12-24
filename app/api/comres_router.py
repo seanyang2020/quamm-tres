@@ -128,7 +128,8 @@ async def register(authorization: str | None = Header(default=None),
     token = _bearer(authorization)
     from app.domain.diagnostics import runtime
     reply = await _run_write(comres.register, session, token, payload)
-    return runtime.hint(payload, reply)
+    from app.domain.update_checks import checks
+    return checks.heartbeat(payload, runtime.hint(payload, reply))
 
 
 @router.post("/unregister")
@@ -146,7 +147,8 @@ async def heartbeat(authorization: str | None = Header(default=None),
     token = _bearer(authorization)
     from app.domain.diagnostics import runtime
     reply = await _run_write(comres.heartbeat, session, token, payload)
-    return runtime.hint(payload, reply)
+    from app.domain.update_checks import checks
+    return checks.heartbeat(payload, runtime.hint(payload, reply))
 
 
 @router.post("/allocated-heartbeat")

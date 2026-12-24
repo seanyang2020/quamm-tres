@@ -16,6 +16,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from fastapi import Request
 from app import web_auth
 from app.db import get_session
 from app.models import WlPackage
@@ -102,3 +103,20 @@ def port_identity_action(body: dict, session: Session = Depends(get_session),
     except DomainError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=exc.message) from exc
+
+
+@router.get("/nodes/{node_id}/check")
+def update_check_status(node_id: str, identity=Depends(web_auth.require_admin)):
+    from app.domain.update_checks import checks
+    if identity.assist_id:
+        raise HTTPException(403, "临时登录不可检查更新")
+    return checks.status(node_id)
+
+
+@router.post("/nodes/{node_id}/check")
+def request_update_check(node_id: str, request: Request, session: Session=Depends(get_session),
+                         identity=Depends(web_auth.require_admin)):
+    from app.domain.update_checks import checks
+    if identity.assist_id or request.headers.get("X-TRES-Action") != "check-update":
+        raise HTTPException(403, "需要管理员本人操作")
+    return checks.enqueue(session,node_id,identity.email)
