@@ -282,10 +282,14 @@ class Lease(Base):
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     # v0.30：租约级串口派生票（serialhub 1.1.0 方案④）。票值明文不落库，只存 label；
     # 释放/回收按 label 即时撤销，重取会重签覆盖旧摘要。
-    serial_grant: Mapped[str | None] = mapped_column(String(16), nullable=True)  # none|pending|granted
+    serial_grant: Mapped[str | None] = mapped_column(String(16), nullable=True)  # none|pending|granted|failed
     serial_token_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
     serial_grant_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     serial_grant_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    # review P0-2：本租约触达过的串口控制节点；lifecycle 不再只靠 audit 反查
+    serial_touched_nodes: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # review P0-2：release/extend 未确认时的待重试状态（不含票明文）
+    serial_lifecycle_pending: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # v1.1.0：租约来源（agent / web / web_admin）；旧行迁移默认 agent
     origin: Mapped[str] = mapped_column(
         String(16), default="agent", server_default="agent", nullable=False

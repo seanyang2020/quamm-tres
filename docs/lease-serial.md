@@ -36,7 +36,7 @@ TRES 1.2.28 和 DeskSerialHub 1.2.44 提供这套工具。标准版和 RSB 版�
 
 ## 注册与部署
 
-- 本机共享端口经 `POST /api/comres/register` 的 `caps.serial_control` 声明，包含版本、协议、大小上限及每个 COM 的端口标识与 TCP 地址。端口标识是端侧台账键，板卡身份仍用 fingerprint.identity.sn。心跳不发送该声明，新注册替换上一份清单。
+- 本机共享端口经 `POST /api/comres/register` 的 `caps.serial_control` 声明，包含版本、协议、大小上限及每个 COM 的端口标识与 TCP 地址。端口标识是端侧台账键，板卡身份仍用 fingerprint.identity.sn。心跳不发送该声明。带 `caps` 的新注册替换上一份清单（`caps` 中不含 `serial_control` 即清除）。注册未带 `caps`（字段缺失或 `null`）时保留已有 `serial_control` 并记 warning；只有显式 `caps.serial_control: null` 或带 `caps` 但不含该键才清除。
 - TRES 根据当前租约、凭据、绑定、节点授权和端口地址决定能否调用。Agent 只调用 TRES MCP，节点凭据由 TRES 保管。端侧再次检查实际 COM、台账键和监听端口。
 - 管理 UI 仅绑定回环时，共享期间在通告网卡同一 HTTP 端口提供受节点令牌保护的 `POST /api/v1/lease-serial`。该入口不挂载管理页面、文档或其他 REST 路由。建议在受信网络内仅允许 TRES 访问。绑定失败不声明控制能力。
 - 先准备好两个端侧升级包。TRES 1.2.28 保留 1.2.27 的最低端侧版本 1.2.43。安装 1.2.44 并重新共享后即可登记新能力。旧版 1.2.43 和被动 TCP 口不会获得新权限。两种资源可绑定在同一台设备上。
@@ -89,3 +89,9 @@ res_serial_reopen(lease_id, slot=1, force=True)
 ### 兼容与升级
 
 优先升级 TRES，然后升级 DeskSerialHub。中心向端侧的初次 debug_guard 请求可增加 force_tcp_com，端侧返回 tcp_disconnected。旧端忽略新增字段时仍按原逻辑拒绝占用，中心不会向不提供空闲证明的旧端发送强制关闭。旧中心配新端可正常申请空闲资源，强制操作受新端检查限制。未指定断开的调用不主动清退其他终端。
+
+## 错误码与超时
+
+中心把端侧 `code` 映射为稳定的 `DomainError.code`，并尽量附带 `retryable` / `force_allowed`。清单与 DeskSerialHub `elsb/core/lease_serial_codes.py` 对齐，包括：`PORT_BUSY`、`JOB_NOT_FOUND`、`BAD_LEASE`、`PORT_NOT_SHARED`、`DEBUG_NOT_CLAIMED`、`PORT_CHANGED`、`LEASE_EXPIRED`、`NODE_REQUIRED`、`NOT_SHARING`、`RELEASE_UNCONFIRMED`、`SERIAL_UNREACHABLE`。未知但端侧给出的 code 原样保留；端侧未给 code 时才落 `SERIAL_REJECTED`。`SERIAL_UNREACHABLE` 可附 `exc_class`（timeout / connect / dns / tls / decode）。
+
+中心→端侧超时按 op 分级，可用 `RES_LEASE_SERIAL_TIMEOUT_*` 覆盖：status 类默认 8s，普通操作 12s，open/close/reopen/stream 20s，modem 90s，release/extend 12s 且失败进入重试队列。`L-` 与 `DL-` 的 release 都要求端侧 `released: true`。

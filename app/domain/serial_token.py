@@ -45,6 +45,18 @@ TOKEN_PREFIX = "rt_"
 GRANT_NONE = "none"          # 未涉及串口（设备未绑定日志机）
 GRANT_PENDING = "pending"    # 需要签发但当前写不进去，等 worker 重试
 GRANT_GRANTED = "granted"    # 已写入 serialhub，租约期内有效
+GRANT_FAILED = "failed"      # 签发路径异常，申请仍成功，可观测为 failed
+
+
+def public_token_state(grant: str | None) -> str:
+    """对外 serial_token_state：ok|pending|failed|not_applicable。不含票明文。"""
+    if grant == GRANT_GRANTED:
+        return "ok"
+    if grant == GRANT_PENDING:
+        return "pending"
+    if grant == GRANT_FAILED:
+        return "failed"
+    return "not_applicable"
 
 # 派生票在 serialhub 侧的可用工具（与 src/mcp.c ADMIN_TOOLS 黑名单互补）
 DERIVED_SCOPES = [
@@ -316,7 +328,7 @@ def revoke(
         res = _mcp_call(node, "token_del", {"label": label})
         nodes[node.node_id] = {"ok": bool(res["ok"]), "error": res["error"]}
         if not res["ok"]:
-            logger.warning("serial token revoke failed on %s for %s: %s", node.node_id, label, res["error"])
+            logger.error("serial token revoke failed on %s for %s: %s", node.node_id, label, res["error"])
 
     audit.record(
         session, actor=actor, action="serial_token_revoked",
@@ -396,7 +408,7 @@ def retry_pending(session: Session, limit: int = 20) -> int:
         session.query(Lease)
         .filter(
             Lease.state.in_(list(LeaseState.ACTIVE)),
-            Lease.serial_grant == GRANT_PENDING,
+            Lease.serial_grant.in_((GRANT_PENDING, GRANT_FAILED)),
         )
         .order_by(Lease.serial_grant_at)
         .limit(limit)

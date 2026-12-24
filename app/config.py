@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     probe_timeout_seconds: int = 5
     # 串口派生票（serialhub 1.1.0）下发/撤销时调日志机 MCP 的超时（秒）
     serial_token_mcp_timeout: int = 6
+    # lease-serial 中心→端侧超时（秒）：status 短、open 中、modem 长、release 可重试
+    lease_serial_timeout_status_s: int = 8
+    lease_serial_timeout_default_s: int = 12
+    lease_serial_timeout_open_s: int = 20
+    lease_serial_timeout_modem_s: int = 90
+    lease_serial_timeout_release_s: int = 12
+    lease_serial_retry_max: int = 8
     # 探测后端：real=真实 Quamm XOS 设备（生产默认），adb connect + shell 读文件（无 getprop）；
     # mock=模拟设备 HTTP /probe，仅开发/测试；须同时 allow_mock_probe=True 才可经 device_probe 使用。
     # 决定"按 IP 探测"的全局默认；巡检则按每台 device.source 分流（见 probe.get_prober_for）。

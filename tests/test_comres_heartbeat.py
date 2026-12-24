@@ -191,3 +191,52 @@ def test_list_nodes_stale_status_and_heartbeat_age(session):
 
     node2 = session.get(WireLogNode, p["node_id"])
     assert node2.status == "online"  # 未因读取写库
+
+
+def test_missing_config_json_fallbacks_are_60(session):
+    """无 config_json / 未显式配置时，resolve / prune / stale 共用 60s 基数。"""
+    from app.config import settings
+    from app.domain import comres_apply, serial_link, wirelog as wl
+
+    assert settings.comres_heartbeat_interval_s == 60
+    assert comres.HEARTBEAT_INTERVAL_S == 60
+    assert comres.default_heartbeat_interval_s() == 60
+    assert wl.HEARTBEAT_INTERVAL_S == 60
+    assert comres_apply.HEARTBEAT_INTERVAL_S == 60
+    assert serial_link.link_freshness_window_s() == max(3 * 60, settings.comres_stale_floor_s)
+
+    p = _prov(session, "hb-missing-cfg")
+    comres.register(session, p["node_token"], {
+        "node_id": p["node_id"], "local_ip": "10.9.5.1",
+        "ports": [{"com": "COM1", "endpoint": "tcp://10.9.5.1:9501",
+                   "health_state": "online"}],
+    })
+    node = session.get(WireLogNode, p["node_id"])
+    # 模拟旧节点：config_json 完全缺失
+    node.config_json = None
+    session.commit()
+    node = session.get(WireLogNode, p["node_id"])
+    assert comres.resolve_heartbeat_interval_s({}, node) == 60
+    assert comres_prune.node_heartbeat_interval_s(node) == 60
+    assert comres_prune.node_stale_timeout_s(node) == 180
+    assert comres_prune.stale_timeout_s() == 180
+
+    node.last_heartbeat_at = utcnow() - timedelta(seconds=181)
+    session.commit()
+    node = session.get(WireLogNode, p["node_id"])
+    assert comres_prune.node_effectively_online(node) is False
+
+
+def test_explicit_3600_config_json_unchanged(session):
+    p = _prov(session, "hb-keep-3600")
+    comres.register(session, p["node_token"], {
+        "node_id": p["node_id"], "local_ip": "10.9.5.2",
+        "heartbeat_interval_s": 3600,
+        "ports": [{"com": "COM1", "endpoint": "tcp://10.9.5.2:9502",
+                   "health_state": "online"}],
+    })
+    node = session.get(WireLogNode, p["node_id"])
+    assert (node.config_json or {}).get("heartbeat_interval_s") == 3600
+    assert comres.resolve_heartbeat_interval_s({}, node) == 3600
+    assert comres_prune.node_heartbeat_interval_s(node) == 3600
+    assert comres_prune.node_stale_timeout_s(node) == 10800

@@ -35,7 +35,7 @@ def stale_timeout_s() -> int:
 
     节点心跳超时请用 ``node_stale_timeout_s(node)``。
     """
-    hb = int(getattr(settings, "comres_heartbeat_interval_s", 3600) or 3600)
+    hb = int(getattr(settings, "comres_heartbeat_interval_s", 60) or 60)
     floor = int(getattr(settings, "comres_stale_floor_s", 180) or 180)
     return max(3 * hb, floor)
 
@@ -50,7 +50,7 @@ def node_heartbeat_interval_s(node) -> int:
                 return val
         except (TypeError, ValueError):
             pass
-    return int(getattr(settings, "comres_heartbeat_interval_s", 3600) or 3600)
+    return int(getattr(settings, "comres_heartbeat_interval_s", 60) or 60)
 
 
 def node_stale_timeout_s(node) -> int:

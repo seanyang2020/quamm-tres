@@ -479,7 +479,9 @@ def test_debug_busy_reason_only_for_requested_port(monkeypatch):
     )
     with pytest.raises(DomainError, match="desk · COM3.*TCP") as exc:
         lease_serial._post(node, body)
-    assert exc.value.detail == {"node_id": "n1", "key": "COM3", "busy_reason": "tcp", "force_allowed": False}
+    assert exc.value.detail["node_id"] == "n1" and exc.value.detail["key"] == "COM3"
+    assert exc.value.detail["busy_reason"] == "tcp" and exc.value.detail["force_allowed"] is False
+    assert exc.value.detail.get("retryable") is True
     data.update(reason="tcp_idle")
     with pytest.raises(DomainError) as exc:
         lease_serial._post(node, body)

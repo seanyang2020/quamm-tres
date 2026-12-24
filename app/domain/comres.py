@@ -54,8 +54,8 @@ _mac_match_key = mac_match_key
 from app.serial_tcp import SerialConfigError, parse_endpoint
 from app.utils import new_device_id, utcnow
 
-# 未分配资源：节点侧默认心跳间隔（契约 §2.7；无上报时兜底）
-HEARTBEAT_INTERVAL_S = 3600
+# 未分配资源：节点侧默认心跳间隔（契约 §2.7；无上报时兜底，与 settings 默认 60 对齐）
+HEARTBEAT_INTERVAL_S = 60
 # register 即时可达性：单口超时 / 本轮上限 / 并发度（超出留给 worker）
 REGISTER_REACH_TIMEOUT_S = 0.8
 REGISTER_REACH_MAX = 8
@@ -64,10 +64,16 @@ _HB_INTERVAL_MIN_S = 10
 _HB_INTERVAL_MAX_S = 3600
 # 已分配资源：占用方续约缺省 TTL（契约 §2.7；Q4 待拍板，先按 15 分钟）
 ALLOCATED_TTL_S = 15 * 60
-# auto:<basis> 占用：≥ 2 倍心跳，覆盖一次漏报仍保持专属口
-AUTO_ALLOCATED_TTL_S = 2 * HEARTBEAT_INTERVAL_S
+# auto:<basis> 占用窗口独立于心跳缺省：保留 2 小时，覆盖仍按 3600s 心跳的旧节点一次漏报
+AUTO_ALLOCATED_TTL_S = 2 * 3600
 # 兼容旧引用：全局兜底 stale（逐节点请用 comres_prune.node_stale_timeout_s）
-NODE_STALE_S = 2 * HEARTBEAT_INTERVAL_S
+NODE_STALE_S = 180
+
+
+def default_heartbeat_interval_s() -> int:
+    """全局心跳缺省：settings.comres_heartbeat_interval_s，缺省 60。"""
+    return int(getattr(settings, "comres_heartbeat_interval_s", HEARTBEAT_INTERVAL_S)
+               or HEARTBEAT_INTERVAL_S)
 
 # 1.0.1：陈旧自动占位 TTL（天）；缺省恒定，settings/env 可覆盖
 COMRES_PLACEHOLDER_TTL_DAYS = 7
@@ -488,8 +494,7 @@ def resolve_heartbeat_interval_s(payload: dict | None, node: WireLogNode | None)
     existing = getattr(node, "config_json", None) if node is not None else None
     if isinstance(existing, dict) and existing.get("heartbeat_interval_s") is not None:
         return _coerce_heartbeat_interval_s(existing.get("heartbeat_interval_s"))
-    return int(getattr(settings, "comres_heartbeat_interval_s", HEARTBEAT_INTERVAL_S)
-               or HEARTBEAT_INTERVAL_S)
+    return default_heartbeat_interval_s()
 
 
 def _persist_heartbeat_interval(node: WireLogNode, interval_s: int) -> None:
@@ -3192,6 +3197,28 @@ def _node_devices(session, node_id):
             .filter_by(node_id=node_id) if did}
 
 
+def _apply_register_caps(node: WireLogNode, payload: dict) -> None:
+    """注册 caps：缺失/None 保留已有 serial_control；显式声明才替换或清除。"""
+    if "caps" not in payload or payload.get("caps") is None:
+        existing = node.caps_json if isinstance(node.caps_json, dict) else None
+        if isinstance(existing, dict) and "serial_control" in existing:
+            _LOG.warning(
+                "register omitted caps; keeping serial_control for node %s",
+                node.node_id,
+            )
+        return
+    caps = payload["caps"]
+    if not isinstance(caps, dict):
+        node.caps_json = caps
+        return
+    if "serial_control" in caps and caps.get("serial_control") is None:
+        cleared = {k: v for k, v in caps.items() if k != "serial_control"}
+        node.caps_json = cleared
+        return
+    # 带 caps 的正常注册按原语义替换整份清单（不含 serial_control 即清除）
+    node.caps_json = caps
+
+
 def register(session: Session, token: str, payload: dict) -> dict:
     """节点注册 + 端口上报（全量 upsert）。响应带回 allocated。
 
@@ -3206,11 +3233,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
         node.ip = str(local_ip).strip()
     if payload.get("sw_version"):
         node.sw_version = str(payload["sw_version"])
-    if payload.get("caps") is not None:
-        node.caps_json = payload["caps"]
-    elif isinstance(node.caps_json, dict) and "serial_control" in node.caps_json:
-        # A fresh registration supersedes all old control declarations.
-        node.caps_json = {k: v for k, v in node.caps_json.items() if k != "serial_control"}
+    _apply_register_caps(node, payload)
     if isinstance(payload.get("config"), dict):
         node.config_json = {**(node.config_json or {}), **payload["config"]}
     _merge_location_fields(node, payload)

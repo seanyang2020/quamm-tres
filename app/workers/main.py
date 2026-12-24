@@ -66,6 +66,22 @@ def _serial_token_job() -> None:
         session.close()
 
 
+def _serial_lifecycle_job() -> None:
+    """P0-2：串口 release/extend 未确认重试，不阻塞回收主流程。"""
+    session = SessionLocal()
+    try:
+        from app.domain import lease_serial
+
+        done = lease_serial.retry_pending_lifecycle(session)
+        if done:
+            logger.info("serial lifecycle retry: cleared=%s", done)
+    except Exception:  # noqa: BLE001
+        logger.exception("serial lifecycle retry failed")
+        session.rollback()
+    finally:
+        session.close()
+
+
 def _patrol_job() -> None:
     session = SessionLocal()
     try:
@@ -277,6 +293,7 @@ def run_worker() -> None:
     scheduler.add_job(_pending_patrol_job, "interval", minutes=1, id="pending_patrol")
     # v0.30：串口派生票 pending 重试（每分钟滴答，命中量通常为 0）
     scheduler.add_job(_serial_token_job, "interval", seconds=60, id="serial_token_retry")
+    scheduler.add_job(_serial_lifecycle_job, "interval", seconds=15, id="serial_lifecycle_retry")
     scheduler.add_job(_credential_expiry_job, "interval", hours=24, id="credential_expiry")
     # v0.24：截图全局保留策略（每小时一次，best-effort，独立线程不阻塞其它任务）
     scheduler.add_job(_screenshot_prune_job, "interval", hours=1, id="screenshot_prune")

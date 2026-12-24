@@ -1672,6 +1672,7 @@ def health(session: Session = Depends(get_session)):
         "started_at": _iso(runtime.STARTED_AT),
         "uptime_seconds": round(runtime.uptime_seconds(), 1),
         "uptime_human": runtime.format_uptime(),
+        "lease_serial": __import__("app.domain.lease_serial", fromlist=["metrics_snapshot"]).metrics_snapshot(),
     }
 
 

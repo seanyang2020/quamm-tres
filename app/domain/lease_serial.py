@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import timedelta
 import base64
 import logging
 
 import httpx
 
+from app.config import settings
 from app.constants import LeaseState
 from app.domain import audit, comres, comres_apply, serial_link
 from app.domain.comres_prune import node_effectively_online
@@ -20,6 +22,52 @@ MAX_FILE = 32 << 20
 OPERATIONS = ("status", "open", "close", "reopen", "get_params", "set_params",
               "restore_params", "write", "flush", "modem_send", "modem_recv",
               "modem_status", "modem_cancel", "modem_download")
+
+# 两端共享错误码：端侧 code → 中心 DomainError.code（未知码保留原值，缺码才 SERIAL_REJECTED）
+LEASE_SERIAL_CODES = {
+    "PORT_BUSY": {"retryable": True, "force_allowed": False, "message": "串口正在使用"},
+    "DEBUG_BUSY": {"retryable": True, "force_allowed": False, "message": "资源已被其他调试设备占用"},
+    "PORT_CHANGED": {"retryable": True, "force_allowed": False, "message": "串口已变化，请刷新"},
+    "POWER_BUSY": {"retryable": True, "force_allowed": False, "message": "电源通道忙，请稍后重试"},
+    "POWER_NOT_AVAILABLE": {"retryable": False, "force_allowed": False, "message": "电源通道不可用，请检查共享和连接"},
+    "POWER_NOT_GRANTED": {"retryable": False, "force_allowed": False, "message": "电源通道未授予"},
+    "POWER_DENIED": {"retryable": False, "force_allowed": False, "message": "电源操作被拒绝"},
+    "JOB_NOT_FOUND": {"retryable": False, "force_allowed": False, "message": "传输任务不存在或已结束"},
+    "BAD_LEASE": {"retryable": False, "force_allowed": False, "message": "租约标识无效"},
+    "PORT_NOT_SHARED": {"retryable": False, "force_allowed": False, "message": "端口未共享或 TCP 口不匹配"},
+    "DEBUG_NOT_CLAIMED": {"retryable": False, "force_allowed": False, "message": "调试资源尚未认领"},
+    "DEBUG_RESERVED": {"retryable": True, "force_allowed": False, "message": "调试资源已被预约"},
+    "BAD_OPERATION": {"retryable": False, "force_allowed": False, "message": "不支持的串口操作"},
+    "BAD_TTL": {"retryable": False, "force_allowed": False, "message": "租约剩余时间无效"},
+    "BAD_PARAMS": {"retryable": False, "force_allowed": False, "message": "串口参数无效"},
+    "BAD_SIZE": {"retryable": False, "force_allowed": False, "message": "数据长度超出限制"},
+    "BAD_PROTOCOL": {"retryable": False, "force_allowed": False, "message": "不支持该 Modem 协议"},
+    "BAD_RANGE": {"retryable": False, "force_allowed": False, "message": "下载偏移或长度无效"},
+    "BAD_FORCE_TARGET": {"retryable": False, "force_allowed": False, "message": "强制断开目标无效"},
+    "BAD_SERIAL_ARGUMENTS": {"retryable": False, "force_allowed": False, "message": "串口控制参数无效"},
+    "NO_SNAPSHOT": {"retryable": False, "force_allowed": False, "message": "没有可恢复的串口参数快照"},
+    "NOT_DEBUG": {"retryable": False, "force_allowed": False, "message": "当前不是调试读通道"},
+    "FILE_NOT_READY": {"retryable": True, "force_allowed": False, "message": "接收文件尚未就绪"},
+    "XFER_BUSY": {"retryable": True, "force_allowed": False, "message": "文件传输占用中"},
+    "LEASE_EXPIRED": {"retryable": False, "force_allowed": False, "message": "租约已过期"},
+    "NODE_REQUIRED": {"retryable": False, "force_allowed": False, "message": "端侧节点凭据不匹配"},
+    "NOT_SHARING": {"retryable": False, "force_allowed": False, "message": "端侧未开启共享"},
+    "RESOURCE_CHANGED": {"retryable": True, "force_allowed": False, "message": "资源已变化，请刷新"},
+    "SERIAL_IO_FAILED": {"retryable": True, "force_allowed": False, "message": "端侧串口读写失败"},
+    "RELEASE_UNCONFIRMED": {"retryable": True, "force_allowed": False, "message": "端侧未确认释放"},
+    "SERIAL_UNREACHABLE": {"retryable": True, "force_allowed": False, "message": "端侧无有效响应"},
+    "SERIAL_UNSUPPORTED": {"retryable": False, "force_allowed": False, "message": "节点没有控制接口"},
+    "SERIAL_BAD_RESPONSE": {"retryable": True, "force_allowed": False, "message": "端侧响应格式错误"},
+    "SERIAL_REJECTED": {"retryable": False, "force_allowed": False, "message": "端侧拒绝操作"},
+}
+
+_STATUS_OPS = frozenset({"status", "get_params", "modem_status", "modem_cancel"})
+_OPEN_OPS = frozenset({"open", "reopen", "close", "stream"})
+_MODEM_OPS = frozenset({"modem_send", "modem_recv", "modem_download"})
+_RELEASE_OPS = frozenset({"release", "extend"})
+
+METRICS = Counter()
+RETRY_MAX_DEFAULT = 8
 
 
 def _control(node, com, endpoint):
@@ -95,6 +143,7 @@ def _guard_error(node, payload, detail, code):
         info = dict(node_id=node.node_id, key=key)
         if code == "PORT_BUSY" and reason in reasons and match:
             info.update(busy_reason=reason, force_allowed=reason == "tcp_idle")
+        info.update(retryable=True, endpoint_code=code)
         raise DomainError(code, f"{source}：{message}", info)
 
 
@@ -102,20 +151,91 @@ class GuardRejected(DomainError):
     """DeskSerialHub refused a new guard before executing the operation."""
 
 
-def _post(node, payload, timeout=12):
+def timeout_for(op, default=None):
+    """按 op 选择中心→端侧超时；默认值兼容原 12s / modem 90s。"""
+    op = op or ""
+    if op in _STATUS_OPS:
+        return int(getattr(settings, "lease_serial_timeout_status_s", 8) or 8)
+    if op in _MODEM_OPS:
+        return int(getattr(settings, "lease_serial_timeout_modem_s", 90) or 90)
+    if op in _OPEN_OPS:
+        return int(getattr(settings, "lease_serial_timeout_open_s", 20) or 20)
+    if op in _RELEASE_OPS:
+        return int(getattr(settings, "lease_serial_timeout_release_s", 12) or 12)
+    if default is not None:
+        return default
+    return int(getattr(settings, "lease_serial_timeout_default_s", 12) or 12)
+
+
+def _exc_class(exc):
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if isinstance(exc, httpx.TimeoutException) or "timed out" in text or "timeout" in text:
+        return "timeout"
+    if isinstance(exc, httpx.ConnectError) or "refused" in text:
+        return "connect"
+    if "dns" in text or "name or service not known" in text or "nodename" in text:
+        return "dns"
+    if "ssl" in text or "tls" in text or "certificate" in text:
+        return "tls"
+    if isinstance(exc, ValueError):
+        return "decode"
+    return name
+
+
+def map_endpoint_error(code, http_status=None):
+    """端侧错误码映射为稳定 machine-readable DomainError 字段。"""
+    known = isinstance(code, str) and code in LEASE_SERIAL_CODES
+    mapped = code if known else (code if isinstance(code, str) and code else "SERIAL_REJECTED")
+    meta = LEASE_SERIAL_CODES.get(mapped, LEASE_SERIAL_CODES["SERIAL_REJECTED"])
+    detail = {
+        "retryable": bool(meta["retryable"]),
+        "force_allowed": bool(meta["force_allowed"]),
+        "endpoint_code": code if isinstance(code, str) else None,
+    }
+    if http_status is not None:
+        detail["http_status"] = http_status
+    message = meta["message"] if known else (
+        f"端侧拒绝操作 (HTTP {http_status})" if http_status else meta["message"]
+    )
+    if not known and isinstance(code, str) and code:
+        # 未列入清单但仍带稳定 code：保留原码，便于 Agent 分支
+        mapped = code
+        message = f"端侧拒绝操作 ({code})"
+    return mapped, message, detail
+
+
+def metrics_snapshot():
+    return {
+        "lease_serial_release_fail_total": int(METRICS["lease_serial_release_fail_total"]),
+        "lease_serial_release_unacked": int(METRICS["lease_serial_release_unacked"]),
+        "lease_serial_lifecycle_fail_total": int(METRICS["lease_serial_lifecycle_fail_total"]),
+        "lease_serial_lifecycle_retry_ok": int(METRICS["lease_serial_lifecycle_retry_ok"]),
+        "lease_serial_lifecycle_no_target": int(METRICS["lease_serial_lifecycle_no_target"]),
+    }
+
+
+def _post(node, payload, timeout=None):
+    if timeout is None:
+        timeout = timeout_for(payload.get("op") if isinstance(payload, dict) else None)
     base = serial_link._hub_base(node)
     token = serial_link._hub_token(node)
     if not token or not base:
-        raise DomainError("SERIAL_UNSUPPORTED", "节点没有控制接口")
+        raise DomainError("SERIAL_UNSUPPORTED", "节点没有控制接口",
+                          {"retryable": False, "force_allowed": False})
     try:
         r = httpx.post(base + "/api/v1/lease-serial", json=payload,
                        headers={"Authorization": "Bearer " + token},
                        timeout=timeout, follow_redirects=False, trust_env=False)
         data = r.json()
     except (ValueError, httpx.HTTPError) as exc:
-        raise DomainError("SERIAL_UNREACHABLE", "端侧无有效响应，请检查状态后再操作") from exc
+        raise DomainError(
+            "SERIAL_UNREACHABLE", "端侧无有效响应，请检查状态后再操作",
+            {"retryable": True, "force_allowed": False, "exc_class": _exc_class(exc)},
+        ) from exc
     if not isinstance(data, dict):
-        raise DomainError("SERIAL_BAD_RESPONSE", "端侧响应格式错误")
+        raise DomainError("SERIAL_BAD_RESPONSE", "端侧响应格式错误",
+                          {"retryable": True, "force_allowed": False})
     if not r.is_success:
         detail = data.get("detail", data)
         code = detail.get("code") if isinstance(detail, dict) else None
@@ -128,10 +248,11 @@ def _post(node, payload, timeout=12):
             raise GuardRejected(code, message)
         if isinstance(detail, dict) and (payload.get("op") == "debug_guard" or (code == "PORT_BUSY" and payload.get("com"))):
             _guard_error(node, payload, detail, code)
-        raise DomainError(code or "SERIAL_REJECTED", f"端侧拒绝操作 (HTTP {r.status_code})")
-    if (payload.get("op") == "release" and payload.get("lease_id", "").startswith("DL-")
-            and data.get("released") is not True):
-        raise DomainError("RELEASE_UNCONFIRMED", "端侧未确认释放")
+        mapped, message, info = map_endpoint_error(code, r.status_code)
+        raise DomainError(mapped, message, info)
+    if payload.get("op") == "release" and data.get("released") is not True:
+        raise DomainError("RELEASE_UNCONFIRMED", "端侧未确认释放",
+                          {"retryable": True, "force_allowed": False})
     return data
 
 
@@ -204,7 +325,7 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
                    com=binding.com_name, port_sn=sn, tcp_port=binding.tcp_port)
     if op in ("close", "reopen") and args.get("force") is True:
         # Legacy nodes can close unrelated holders. Never send them force.
-        status = _post(node, dict(payload, op="status", force=False))
+        status = _post(node, dict(payload, op="status", force=False), timeout=timeout_for("status"))
         if status.get("force_allowed") is not True or status.get("busy_reason") != "tcp_idle":
             raise DomainError("PORT_BUSY", "未确认空闲 TCP 连接，请查询串口状态或升级端侧")
         payload["ttl_s"] = _ttl(lease)
@@ -214,25 +335,174 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
         # Register the cleanup target even if the response to a successful operation is lost.
         audit.record(session, actor=auth.email, action="lease_serial", lease_id=lease_id,
                      device_id=lease.device_id, detail={"node_id": node.node_id, "slot": slot, "op": op, "force": args.get("force") is True})
+        _mark_touched(lease, node.node_id)
         session.commit()
-    return _post(node, payload, timeout=90 if op == "modem_send" else 12)
+    return _post(node, payload, timeout=timeout_for(op))
+
+
+def _mark_touched(lease, node_id):
+    if not node_id or lease is None:
+        return
+    nodes = list(getattr(lease, "serial_touched_nodes", None) or [])
+    if node_id not in nodes:
+        nodes.append(node_id)
+        lease.serial_touched_nodes = nodes
+
+
+def _control_capable(node):
+    return bool(node and serial_link._hub_token(node) and serial_link._hub_base(node))
+
+
+def lifecycle_targets(session, lease):
+    """release/extend 目标：audit ∪ 租约持久化节点 ∪ 当前绑定 ∪ debug resources。"""
+    nodes = set()
+    device_id = getattr(lease, "device_id", None)
+    lease_id = getattr(lease, "lease_id", None)
+    if device_id and lease_id:
+        events = session.query(AuditEvent.detail).filter_by(
+            device_id=device_id, lease_id=lease_id, action="lease_serial")
+        nodes.update(d["node_id"] for (d,) in events if isinstance(d, dict) and d.get("node_id"))
+    for nid in (getattr(lease, "serial_touched_nodes", None) or []):
+        if nid:
+            nodes.add(nid)
+    if device_id:
+        try:
+            for _binding, node in serial_link.links(session, device_id):
+                if node and _control_capable(node):
+                    nodes.add(node.node_id)
+        except Exception:
+            log.exception("serial lifecycle links lookup failed")
+    resources = getattr(lease, "resources", None)
+    if isinstance(resources, list):
+        for row in resources:
+            if isinstance(row, dict) and row.get("node_id"):
+                nodes.add(row["node_id"])
+    return nodes
+
+
+def _retry_limit():
+    return int(getattr(settings, "lease_serial_retry_max", RETRY_MAX_DEFAULT) or RETRY_MAX_DEFAULT)
+
+
+def _backoff_s(attempts):
+    return min(60, 2 ** max(0, int(attempts)))
+
+
+def _record_pending(lease, op, failed_nodes, last_error):
+    prev = lease.serial_lifecycle_pending if isinstance(getattr(lease, "serial_lifecycle_pending", None), dict) else {}
+    attempts = int(prev.get("attempts") or 0) + 1
+    lease.serial_lifecycle_pending = {
+        "op": op,
+        "nodes": sorted(failed_nodes),
+        "attempts": attempts,
+        "next_at": (utcnow() + timedelta(seconds=_backoff_s(attempts))).isoformat(),
+        "last_error": str(last_error)[:120],
+        "exhausted": attempts >= _retry_limit(),
+    }
+
+
+def _clear_pending(lease):
+    if getattr(lease, "serial_lifecycle_pending", None):
+        lease.serial_lifecycle_pending = None
+
+
+def _notify_node(session, lease, nid, op):
+    node = session.get(WireLogNode, nid)
+    if not node:
+        return False, "NODE_MISSING"
+    if not _control_capable(node):
+        return True, None  # 无控制面则无需 ACK
+    try:
+        data = _post(node, {"lease_id": lease.lease_id, "op": op, "ttl_s": _ttl(lease)},
+                     timeout=timeout_for(op))
+        if op == "release" and data.get("released") is not True:
+            return False, "RELEASE_UNCONFIRMED"
+        return True, None
+    except DomainError as exc:
+        return False, exc.code
 
 
 def lifecycle(session, lease, op):
-    """Only notify nodes actually used, including ports detached during the lease."""
+    """Notify control nodes; failures become pending retry and never block reclaim."""
     try:
-        events = session.query(AuditEvent.detail).filter_by(
-            device_id=lease.device_id, lease_id=lease.lease_id, action="lease_serial")
-        nodes = {d["node_id"] for (d,) in events if isinstance(d, dict) and d.get("node_id")}
+        nodes = lifecycle_targets(session, lease)
+        if not nodes:
+            # 设备当前无 DeskSerialHub 控制口且从未触达：无需通知
+            return
+        failed = {}
         for nid in nodes:
-            node = session.get(WireLogNode, nid)
-            if node:
-                try:
-                    _post(node, {"lease_id": lease.lease_id, "op": op, "ttl_s": _ttl(lease)}, timeout=4)
-                except DomainError:
-                    log.warning("serial %s unreachable for %s, endpoint TTL applies", op, nid)
+            ok, err = _notify_node(session, lease, nid, op)
+            if not ok:
+                failed[nid] = err or "SERIAL_UNREACHABLE"
+                METRICS["lease_serial_lifecycle_fail_total"] += 1
+                if op == "release":
+                    METRICS["lease_serial_release_fail_total"] += 1
+                    if err == "RELEASE_UNCONFIRMED":
+                        METRICS["lease_serial_release_unacked"] += 1
+                log.warning("serial %s failed for %s code=%s; queued retry", op, nid, err)
+        if failed:
+            _record_pending(lease, op, failed, next(iter(failed.values())))
+        else:
+            _clear_pending(lease)
+        session.flush()
     except Exception:
+        METRICS["lease_serial_lifecycle_fail_total"] += 1
         log.exception("serial lease cleanup unavailable")
+        try:
+            _record_pending(lease, op, ["*"], "LIFECYCLE_EXCEPTION")
+            session.flush()
+        except Exception:
+            log.exception("serial lease pending persist failed")
+
+
+def retry_pending_lifecycle(session, limit=20):
+    """worker：重试未确认的 release/extend。成功清除 pending，超限停止。"""
+    now = utcnow()
+    rows = (
+        session.query(Lease)
+        .filter(Lease.serial_lifecycle_pending.isnot(None))
+        .limit(limit * 4)
+        .all()
+    )
+    done = 0
+    scanned = 0
+    for lease in rows:
+        pending = lease.serial_lifecycle_pending
+        if not isinstance(pending, dict):
+            lease.serial_lifecycle_pending = None
+            continue
+        if pending.get("exhausted"):
+            continue
+        next_at = pending.get("next_at")
+        if next_at:
+            try:
+                from datetime import datetime
+                due = datetime.fromisoformat(str(next_at).replace("Z", ""))
+                if due > now:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        scanned += 1
+        if scanned > limit:
+            break
+        op = pending.get("op") or "release"
+        nodes = [n for n in (pending.get("nodes") or []) if n and n != "*"]
+        if not nodes:
+            nodes = list(lifecycle_targets(session, lease))
+        failed = {}
+        for nid in nodes:
+            ok, err = _notify_node(session, lease, nid, op)
+            if not ok:
+                failed[nid] = err or "SERIAL_UNREACHABLE"
+        if failed:
+            _record_pending(lease, op, failed, next(iter(failed.values())))
+        else:
+            _clear_pending(lease)
+            METRICS["lease_serial_lifecycle_retry_ok"] += 1
+            done += 1
+    if scanned:
+        session.commit()
+    return done
 
 def targets(session, auth, include_catalog=False):
     """List only selectable serial resources. No port opens, leases or node secrets."""

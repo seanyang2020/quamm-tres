@@ -266,7 +266,8 @@ def _send_guard(session, lease, release=False, *, force_target=None, pending=Non
                     confirmed = False
                 else:
                     reply = lease_serial._post(
-                        node, dict(op="release", lease_id=lease.lease_id), timeout=4
+                        node, dict(op="release", lease_id=lease.lease_id),
+                        timeout=lease_serial.timeout_for("release"),
                     )
                     if reply.get("released") is False or reply.get("ok") is False:
                         confirmed = False
@@ -821,6 +822,8 @@ def view(lease):
         adb_address=None,
         serial_channels=[r for r in rows if r["kind"] == SERIAL],
         power_channels=[r for r in rows if r["kind"] == POWER],
+        serial_token_state="not_applicable",
+        serial_release_pending=any(r.get("release_pending") for r in rows),
     )
 
 

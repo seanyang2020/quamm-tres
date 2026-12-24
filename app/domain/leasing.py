@@ -88,6 +88,8 @@ def _lease_dict(lease: Lease, device: Device | None = None) -> dict:
         "agent_label": lease.credential.agent_label if lease.credential else None,
         "display_name": d.display_name if d else None,
         "origin": getattr(lease, "origin", None) or "agent",
+        "serial_token_state": _serial_token_state(lease),
+        "serial_release_pending": bool(getattr(lease, "serial_lifecycle_pending", None)),
     }
 
 
@@ -444,23 +446,47 @@ def _wake_queue(session: Session, device: Device) -> None:
         device.status = DeviceStatus.AVAILABLE
 
 
+def _serial_token_state(lease: Lease | None, res: dict | None = None) -> str:
+    from app.domain import serial_token
+
+    if res:
+        if res.get("granted"):
+            return "ok"
+        if res.get("pending"):
+            return "pending"
+        if res.get("failed"):
+            return "failed"
+        return "not_applicable"
+    return serial_token.public_token_state(getattr(lease, "serial_grant", None) if lease else None)
+
+
 def _provision_serial_token(session: Session, lease: Lease, device: Device | None,
                              actor: str) -> dict | None:
-    """v0.30：签发租约级串口派生票（best-effort，失败标 pending 交 worker 重试）。
+    """v0.30：签发租约级串口派生票（best-effort，失败标 pending/failed 交 worker 重试）。
 
-    串口签发绝不能拖垮申请本身：任何异常都吞掉并返回 None。
+    串口签发绝不能拖垮申请本身：任何异常都吞掉，申请仍成功。
     """
+    lease_id = lease.lease_id
     try:
         from app.domain import serial_token
 
         return serial_token.provision(session, lease, device, actor=actor, want_plain=True)
     except Exception:  # noqa: BLE001
-        logger.warning("serial token provision failed for %s", lease.lease_id, exc_info=True)
+        logger.warning("serial token provision failed for %s", lease_id, exc_info=True)
         try:
             session.rollback()
         except Exception:  # noqa: BLE001
             pass
-        return None
+        try:
+            from app.domain import serial_token
+
+            row = session.get(Lease, lease_id)
+            if row is not None:
+                serial_token._set_grant(row, serial_token.GRANT_FAILED, {"reason": "provision_exception"})
+                session.commit()
+        except Exception:  # noqa: BLE001
+            logger.warning("serial token failed-state persist failed for %s", lease_id)
+        return {"granted": False, "failed": True, "label": f"lease:{lease_id}"}
 
 
 def _serial_access_public(res: dict) -> dict:
@@ -538,7 +564,7 @@ def _reclaim(session: Session, lease: Lease, new_state: str, end_reason: str, ac
 
         serial_token.revoke(session, lease, actor=actor, reason=end_reason)
     except Exception:  # noqa: BLE001
-        logger.warning("serial token revoke failed for %s (%s)", lease.lease_id, lease.device_id)
+        logger.error("serial token revoke failed for %s (%s)", lease.lease_id, lease.device_id)
 
 
 def _grant_if_free(
@@ -964,6 +990,7 @@ def apply(
                     "串口已开通：用 serial_access.token 直连日志机（MCP Bearer / raw TCP login）。"
                     "丢了再调 res_serial_token(lease_id) 重取。"
                 )
+            result["serial_token_state"] = _serial_token_state(lease, serial_access)
             result["serial_channels"] = _serial_channels(session, lease)
             # v0.14：版本门禁只拦 X/Y；未知版本放行但警告，patch 落后仅提示
             state = (verdict or {}).get("state")

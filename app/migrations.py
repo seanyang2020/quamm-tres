@@ -131,6 +131,8 @@ _LEASE_SERIAL_COLUMNS = {
     "serial_token_label": "VARCHAR(64)",
     "serial_grant_detail": "JSON",
     "serial_grant_at": "DATETIME",
+    "serial_touched_nodes": "JSON",
+    "serial_lifecycle_pending": "JSON",
 }
 
 # lease 表新增列（v1.1.0 租约来源）-> DDL 片段（inspect 判列后 ADD，幂等；旧行默认 agent）

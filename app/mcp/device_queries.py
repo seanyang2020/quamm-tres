@@ -32,8 +32,14 @@ def _common(row, virtual, now, *, catalog):
         "instructions",
         "health_level",
         "position_code",
+        "serial_token_state",
+        "serial_release_pending",
     ):
         row.setdefault(field, None)
+    if row.get("serial_token_state") is None:
+        row["serial_token_state"] = "not_applicable"
+    if row.get("serial_release_pending") is None:
+        row["serial_release_pending"] = False
     if catalog:
         row.setdefault("can_apply", row["claimable"])
         for field in (
@@ -119,6 +125,8 @@ def _physical(session, rows, now, *, viewer=None):
                     "granted_at",
                     "expires_at",
                     "ttl_minutes",
+                    "serial_token_state",
+                    "serial_release_pending",
                 ):
                     row[field] = data[field]
                 row["lease_is_mine"] = True
