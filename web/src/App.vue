@@ -5090,6 +5090,8 @@ function capPowerMeta(item) {
     source: prSourceText(row || invRow || { driver: null, com: b.com }) || (b.source || ''),
     enabled: row ? row.enabled !== false : (invRow && invRow.enabled != null ? invRow.enabled !== false : null),
     label: (row && row.label) || item.label || '',
+    // 备注优先读本页绑定行（保存后立即可见）；无匹配行时回退能力快照 binding.note
+    note: row ? (row.note || '') : (b.note || ''),
     restart_hold_ms: (item && item.restart_hold_ms != null) ? item.restart_hold_ms
       : (row && row.restart_hold_ms != null) ? row.restart_hold_ms
         : (invRow && invRow.restart_hold_ms != null) ? invRow.restart_hold_ms : null,
@@ -8980,6 +8982,16 @@ const legendRole = [
                             <span v-if="capPowerMeta(it).enabled === false">停用</span>
                             <span v-else-if="capPowerMeta(it).enabled === true">启用</span>
                             <span v-else>—</span>
+                          </div>
+                          <div class="cap-card-row cap-card-row--note">
+                            <span class="comres-muted">备注</span>
+                            <el-tooltip
+                              :content="capPowerMeta(it).note"
+                              placement="top"
+                              :disabled="!capPowerMeta(it).note"
+                            >
+                              <span class="cap-note" :title="capPowerMeta(it).note || ''">{{ capPowerMeta(it).note || '—' }}</span>
+                            </el-tooltip>
                           </div>
                         </el-collapse-item>
                       </el-collapse>
@@ -12983,6 +12995,15 @@ const legendRole = [
   display: flex; align-items: center; gap: 8px;
   font-size: 12px; margin-bottom: 4px;
   min-width: 0;
+}
+.cap-card-row--note { align-items: flex-start; }
+.cap-card-row--note .comres-muted { flex-shrink: 0; }
+.cap-note {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cap-ep {
   flex: 1;
