@@ -1230,6 +1230,7 @@ def test_serial_targets_multi_resource_reuse(session, setup_debug, guest, monkey
         "channel": saved_power["channel"],
         "role": "main_power",
         "label": "主板供电",
+        "note": saved_power.get("note"),
     }]
     free, = [p for p in ports if p["com"] == "COM4"]
     assert free["state"] == "available" and free["resource_id"] == independent["resource_id"]

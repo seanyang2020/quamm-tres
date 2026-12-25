@@ -73,6 +73,15 @@ const deviceSerialLoading = ref(false)
 const devicePowerBindings = ref([])   // 本设备电源绑定行
 const devicePowerLoading = ref(false)
 const devicePowerAlert = ref('')      // 解绑成功等提示
+const devicePowerNoteDlg = reactive({
+  visible: false,
+  saving: false,
+  id: null,
+  node_id: '',
+  power_dev: '',
+  channel: null,
+  note: '',
+})
 /** PT4a：详情页节点归属 / 可绑定通道 */
 const devicePowerNodeId = ref('')           // 推断或手选的 node_id
 const devicePowerNodeSource = ref('')       // serial | binding | manual | ''
@@ -5500,6 +5509,60 @@ async function doDevicePowerBindingAction(row, actionKey) {
   await runDeviceSerialAction(id, actionKey, { scope, hold_ms: deviceHoldMs.value })
 }
 
+function openDevicePowerNoteDialog(row) {
+  if (!row || !me.value || me.value.role !== 'admin') return
+  devicePowerNoteDlg.id = row.id != null ? row.id : null
+  devicePowerNoteDlg.node_id = row.node_id || ''
+  devicePowerNoteDlg.power_dev = row.power_dev || ''
+  devicePowerNoteDlg.channel = row.channel
+  devicePowerNoteDlg.note = row.note || ''
+  devicePowerNoteDlg.saving = false
+  devicePowerNoteDlg.visible = true
+}
+
+async function saveDevicePowerNote() {
+  if (!me.value || me.value.role !== 'admin') return
+  const note = String(devicePowerNoteDlg.note || '').trim()
+  if (note.length > 255) {
+    ElMessage.warning('备注最长 255 个字符')
+    return
+  }
+  devicePowerNoteDlg.saving = true
+  try {
+    const payload = {
+      node_id: devicePowerNoteDlg.node_id,
+      power_dev: devicePowerNoteDlg.power_dev,
+      channel: devicePowerNoteDlg.channel,
+      note: note || null,
+    }
+    if (devicePowerNoteDlg.id != null) payload.id = devicePowerNoteDlg.id
+    const out = await api('/api/powerres/binding/note', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const saved = (out && out.binding) ? out.binding.note : (note || null)
+    const rows = devicePowerBindings.value || []
+    const idx = rows.findIndex((x) =>
+      x && x.node_id === devicePowerNoteDlg.node_id
+      && x.power_dev === devicePowerNoteDlg.power_dev
+      && Number(x.channel) === Number(devicePowerNoteDlg.channel)
+    )
+    if (idx >= 0) {
+      rows[idx] = { ...rows[idx], note: saved }
+      devicePowerBindings.value = rows.slice()
+    } else {
+      await loadDevicePowerBindings()
+    }
+    devicePowerNoteDlg.visible = false
+    ElMessage.success(saved ? '备注已保存' : '备注已清空')
+  } catch (e) {
+    ElMessage.error(String((e && e.message) || e))
+  } finally {
+    devicePowerNoteDlg.saving = false
+  }
+}
+
 async function doDevicePowerUnbind(row) {
   if (!row || !row.node_id) return
   try {
@@ -9074,14 +9137,18 @@ const legendRole = [
                         <el-table-column prop="label" label="label" min-width="100" show-overflow-tooltip>
                           <template #default="{ row }">{{ row.label || '—' }}</template>
                         </el-table-column>
+                        <el-table-column prop="note" label="备注" min-width="120" show-overflow-tooltip>
+                          <template #default="{ row }">{{ row.note || '—' }}</template>
+                        </el-table-column>
                         <el-table-column label="状态" width="80">
                           <template #default="{ row }">
                             <el-tag v-if="row.enabled === false" size="small" type="info">停用</el-tag>
                             <el-tag v-else size="small" type="success">启用</el-tag>
                           </template>
                         </el-table-column>
-                        <el-table-column label="操作" width="90" fixed="right">
+                        <el-table-column label="操作" width="140" fixed="right">
                           <template #default="{ row }">
+                            <el-button size="small" type="primary" link @click="openDevicePowerNoteDialog(row)">编辑备注</el-button>
                             <el-button size="small" type="danger" link @click="doDevicePowerUnbind(row)">解绑</el-button>
                           </template>
                         </el-table-column>
@@ -9194,6 +9261,31 @@ const legendRole = [
               :api="api" :format-local="formatLocal" :admin="me.role === 'admin'" />
           </el-col>
         </el-row>
+        <el-dialog
+          v-model="devicePowerNoteDlg.visible"
+          title="编辑电源备注"
+          width="440px"
+          append-to-body
+          :close-on-click-modal="!devicePowerNoteDlg.saving"
+          :close-on-press-escape="!devicePowerNoteDlg.saving"
+        >
+          <p class="comres-muted" style="margin:0 0 8px;font-size:12px">
+            {{ devicePowerNoteDlg.power_dev }} CH{{ devicePowerNoteDlg.channel }}
+          </p>
+          <el-input
+            v-model="devicePowerNoteDlg.note"
+            type="textarea"
+            :rows="3"
+            maxlength="255"
+            show-word-limit
+            placeholder="可写上下电、strap、有效电平等说明；留空保存即清空"
+            :disabled="devicePowerNoteDlg.saving"
+          />
+          <template #footer>
+            <el-button :disabled="devicePowerNoteDlg.saving" @click="devicePowerNoteDlg.visible = false">取消</el-button>
+            <el-button type="primary" :loading="devicePowerNoteDlg.saving" @click="saveDevicePowerNote">保存</el-button>
+          </template>
+        </el-dialog>
       </div>
 
       <!-- 资源调度：占用 / 排队 / 异常 -->

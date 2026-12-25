@@ -919,6 +919,8 @@ class PowerResBinding(Base):
     endpoint: Mapped[str] = mapped_column(String(128), nullable=False)  # tcp://host:port
     com: Mapped[str | None] = mapped_column(String(64), nullable=True)
     label: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 1.2.73：管理员自由文本备注（空串存 NULL）；透出给申请到该资源的 Agent
+    note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="1", nullable=False
     )

@@ -295,6 +295,8 @@ def migrate(session: Session) -> None:
     if "flash_job" in inspect(session.get_bind()).get_table_names():
         _ensure_columns(session, "flash_job", _FLASH_JOB_SOURCE_COLUMNS)
     _ensure_powerres_tables(session)
+    if "power_res_binding" in inspect(session.get_bind()).get_table_names():
+        _ensure_columns(session, "power_res_binding", _POWERRES_BINDING_COLUMNS)
     _ensure_columns(session, "power_res_inventory", _POWERRES_INV_COLUMNS)
     if "power_res_node_cap" in inspect(session.get_bind()).get_table_names():
         _ensure_columns(session, "power_res_node_cap", _POWERRES_NODE_CAP_COLUMNS)
@@ -449,6 +451,11 @@ def _backfill_comres_tombstones(session: Session) -> None:
 
 
 # PT5a / PT8-tres：电源 inventory 补充列（幂等 ADD COLUMN）
+# 1.2.73：绑定备注；存量行保持 NULL
+_POWERRES_BINDING_COLUMNS = {
+    "note": "VARCHAR(255)",
+}
+
 _POWERRES_INV_COLUMNS = {
     "location": "VARCHAR(64)",
     "driver": "VARCHAR(32)",

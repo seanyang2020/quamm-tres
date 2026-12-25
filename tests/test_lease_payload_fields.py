@@ -165,6 +165,8 @@ def test_leases_payload_with_coms_and_powercom(client, session, db):
     assert row["powercom"][0]["power_dev"] == "bull1"
     assert row["powercom"][0]["channel"] == 1
     assert row["powercom"][0]["enabled"] is True
+    assert "note" in row["powercom"][0]
+    assert row["powercom"][0]["note"] is None
 
 
 def test_leases_payload_without_coms_powercom(client, session, db):

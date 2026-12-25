@@ -678,7 +678,7 @@ def _saved_power_channels(session, device_id):
     profile = session.get(DebugDevice, device_id)
     if not profile:
         return []
-    fields = ("resource_id", "node_id", "power_dev", "channel", "role", "label")
+    fields = ("resource_id", "node_id", "power_dev", "channel", "role", "label", "note")
     return [{key: row.get(key) for key in fields}
             for row in profile.resources if row.get("kind") == debug.POWER]
 

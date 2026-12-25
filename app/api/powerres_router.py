@@ -169,6 +169,25 @@ def bind(
         label=payload.get("label"),
         com=payload.get("com"),
         slot=payload.get("slot"),
+        **({"note": payload.get("note")} if "note" in payload else {}),
+    )
+
+
+@router.post("/binding/note")
+def binding_note(
+    payload: dict = Body(...),
+    session: Session = Depends(get_session),
+    _id=Depends(web_auth.require_admin),
+):
+    """管理员更新电源绑定备注。空串或 null 清空。"""
+    return _domain_http(
+        powerres.update_binding_note,
+        session,
+        payload.get("note"),
+        binding_id=payload.get("id") if payload.get("id") is not None else payload.get("binding_id"),
+        node_id=payload.get("node_id"),
+        power_dev=payload.get("power_dev"),
+        channel=payload.get("channel"),
     )
 
 

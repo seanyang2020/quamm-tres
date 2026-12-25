@@ -1111,6 +1111,7 @@ def _batch_lease_powercom(session: Session, device_ids: list[str]) -> dict[str, 
                 "channel": b.channel,
                 "endpoint": b.endpoint,
                 "label": b.label,
+                "note": b.note,
                 "enabled": bool(b.enabled),
             }
         )

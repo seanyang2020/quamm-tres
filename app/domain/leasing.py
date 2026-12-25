@@ -74,6 +74,43 @@ def _serial_channels(session, lease):
         return []
 
 
+def _power_channels(session, lease):
+    """物理设备已启用电源通道（含绑定备注），供申请/票据结果使用。"""
+    if not lease or lease.state != LeaseState.GRANTED:
+        return []
+    from app.domain import node_res
+    from app.models import PowerResBinding
+    try:
+        rows = (
+            session.query(PowerResBinding)
+            .filter(
+                PowerResBinding.device_id == lease.device_id,
+                PowerResBinding.enabled.is_(True),
+            )
+            .order_by(PowerResBinding.id)
+            .all()
+        )
+        return [
+            dict(
+                node_id=p.node_id,
+                slot=p.slot,
+                power_dev=p.power_dev,
+                channel=p.channel,
+                endpoint=p.endpoint,
+                com=p.com,
+                label=p.label,
+                note=p.note,
+                key=node_res.powercom_key(p.power_dev, p.channel),
+                kind=node_res.KIND_POWERCOM,
+                lease_id=lease.lease_id,
+            )
+            for p in rows
+        ]
+    except Exception:
+        logger.exception("电源资源查询失败")
+        return []
+
+
 def _lease_dict(lease: Lease, device: Device | None = None) -> dict:
     d = device or (lease.device if lease.device else None)
     return {
@@ -850,7 +887,8 @@ def apply(
         )
         if existing is not None:
             return {"state": "GRANTED", "lease": _lease_dict(existing),
-                    "serial_channels": _serial_channels(session, existing)}
+                    "serial_channels": _serial_channels(session, existing),
+                    "power_channels": _power_channels(session, existing)}
 
     # v0.26：指定设备先做 ACL 裁决；若处于 pending/未就绪，再重新探测 + 敲门拉起，不直接拒绝。
     if target_type == "device":
@@ -994,6 +1032,7 @@ def apply(
                 )
             result["serial_token_state"] = token_state
             result["serial_channels"] = _serial_channels(session, lease)
+            result["power_channels"] = _power_channels(session, lease)
             # v0.14：版本门禁只拦 X/Y；未知版本放行但警告，patch 落后仅提示
             state = (verdict or {}).get("state")
             if state == "UNKNOWN_VERSION":
@@ -1213,6 +1252,7 @@ def ticket(session: Session, auth: AuthContext, ticket_id: str) -> dict:
             audit.record(session, actor=auth.email, action="confirm", device_id=lease.device_id if lease else None, lease_id=entry.lease_id)
             session.commit()
             return {"state": "GRANTED", "ticket_id": ticket_id, "serial_channels": _serial_channels(session, lease),
+                "power_channels": _power_channels(session, lease),
                 "lease": _lease_dict(lease) if lease else None}
         else:
             # offer 超时：取消并顺延下一位
@@ -1225,6 +1265,7 @@ def ticket(session: Session, auth: AuthContext, ticket_id: str) -> dict:
     if entry.state == QueueState.GRANTED:
         lease = session.query(Lease).filter(Lease.lease_id == entry.lease_id).first()
         return {"state": "GRANTED", "ticket_id": ticket_id, "serial_channels": _serial_channels(session, lease),
+                "power_channels": _power_channels(session, lease),
                 "lease": _lease_dict(lease) if lease else None}
     return {"state": entry.state, "ticket_id": ticket_id}
 

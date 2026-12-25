@@ -337,13 +337,13 @@ def res_list_positions() -> list[dict]:
 
 @mcp.tool()
 def res_device_info(device_id: str) -> dict:
-    """查询 dev_ 普通设备或本人可见的 DBG- 虚拟设备，含通道和可申请状态。"""
+    """查询 dev_ 普通设备或本人可见的 DBG- 虚拟设备，含通道和可申请状态。power_channels[].note 是用户备注，可供选择操作参考。"""
     return _guard(device_queries.device_info, _serial_device_info, device_id)
 
 
 @mcp.tool()
 def res_my_leases() -> list[dict]:
-    """本人全部活跃租约，含 device_type、display_name、remaining_seconds、ADB、串口和电源通道。"""
+    """本人全部活跃租约，含 device_type、display_name、remaining_seconds、ADB、串口和电源通道。power_channels[].note 是用户备注，可供选择操作参考。"""
     return _guard(device_queries.my_leases)
 
 
@@ -375,6 +375,7 @@ def res_apply(
     返回 GRANTED 或 QUEUED。GRANTED 的 serial_channels 中查 capabilities.tools。
     如有 serial_channels[].recovery，ADB 不通时可按其步骤核对串口恢复条件。
     使用 source.slot、source.node_id 和 lease.lease_id 调用列出的工具，纯 TCP 通道无端侧控制。
+    power_channels[].note 是用户备注，可供选择操作参考。
     """
     if (device_id or target or "").startswith("DBG-"):
         from app.domain import debug
@@ -459,7 +460,7 @@ def res_debug_accept(lease_id: str, code: str) -> dict:
 @mcp.tool()
 def res_debug_power(lease_id: str, resource_id: str, action: str, confirm: bool = False,
                     hold_ms: int | None = None) -> dict:
-    """按 power_channels[].resource_id 操作单路 PowerCom。power_query 查询，power_on/off/cycle 要 confirm=true。"""
+    """按 power_channels[].resource_id 操作单路 PowerCom。power_query 查询，power_on/off/cycle 要 confirm=true。power_channels[].note 是用户备注，可供选择操作参考。"""
     from app.domain import debug
     return _guard(debug.power, lease_id, resource_id, action, confirm, hold_ms)
 

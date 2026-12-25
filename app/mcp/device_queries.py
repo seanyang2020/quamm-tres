@@ -145,6 +145,7 @@ def _physical(session, rows, now, *, viewer=None):
                 endpoint=p.endpoint,
                 com=p.com,
                 label=p.label,
+                note=p.note,
                 key=node_res.powercom_key(p.power_dev, p.channel),
             )
         )

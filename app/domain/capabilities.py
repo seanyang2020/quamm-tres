@@ -966,6 +966,7 @@ def _powerres_binding_view(
         "source": "powerres",
         "power_dev": binding.power_dev,
         "channel": binding.channel,
+        "note": binding.note,
     }
 
 
@@ -1179,6 +1180,7 @@ def _revision(items: list[dict]) -> str:
             actions_part,
             binding.get("endpoint"),
             binding.get("bound_device_id"),
+            binding.get("note"),
             health.get("state"),
             health.get("reach_ok"),
             bool_constraints,

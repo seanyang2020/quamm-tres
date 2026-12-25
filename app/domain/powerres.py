@@ -31,6 +31,25 @@ from app.models import (
 from app.serial_tcp import SerialBusy, SerialConfigError, parse_endpoint
 from app.utils import utcnow
 
+NOTE_MAX_LEN = 255
+_NOTE_UNSET = object()
+
+
+def normalize_binding_note(note) -> str | None:
+    """自由文本备注：trim 后空串/None → NULL；超长拒绝。"""
+    if note is None:
+        return None
+    text = str(note).strip()
+    if not text:
+        return None
+    if len(text) > NOTE_MAX_LEN:
+        raise DomainError(
+            "POWERRES_BAD_PAYLOAD",
+            f"备注最长 {NOTE_MAX_LEN} 个字符",
+            {"max_length": NOTE_MAX_LEN, "length": len(text)},
+        )
+    return text
+
 
 def _utc_iso_z(value) -> str | None:
     """把 naive/aware datetime 统一输出为带 Z 的 UTC ISO8601。
@@ -917,7 +936,7 @@ def record_change_event(
     """0.54.46：向 change_log 追加一条最小载荷事件（同事务，不 commit，由调用方提交）。
 
     op ∈ upsert|remove|lease|binding；lease/binding 事件带 event 细分
-    （acquire/renew/release/expire/forced_release/disable/restore/create/delete）。
+    （acquire/renew/release/expire/forced_release/disable/restore/create/delete/note）。
     入参非法时静默忽略（事件写入不得影响主流程）。
     """
     node_id = str(node_id or "").strip()
@@ -1636,6 +1655,7 @@ def bind(
     label: str | None = None,
     com: str | None = None,
     slot: int | None = None,
+    note=_NOTE_UNSET,
 ) -> dict:
     """绑定电源通道到被测设备：写 PowerResBinding + upsert DeviceSerialPort(role=power)。"""
     _require_node(session, node_id)
@@ -1761,6 +1781,8 @@ def bind(
         use_slot = _allocate_slot(session, device_id, prefer=slot, reuse=None)
         target_device_id = device_id
 
+    note_value = None if note is _NOTE_UNSET else normalize_binding_note(note)
+
     now = utcnow()
     port = _upsert_power_port(
         session,
@@ -1783,6 +1805,7 @@ def bind(
             endpoint=ep,
             com=com_s,
             label=label_s,
+            note=note_value,
             enabled=True,
             created_at=now,
             updated_at=now,
@@ -1795,6 +1818,8 @@ def bind(
         binding.endpoint = ep
         binding.com = com_s
         binding.label = label_s
+        if note is not _NOTE_UNSET:
+            binding.note = note_value
         binding.enabled = True
         binding.updated_at = now
 
@@ -1856,6 +1881,57 @@ def unbind(session: Session, node_id: str, power_dev: str, channel: int) -> dict
             else None
         ),
     }
+
+
+def update_binding_note(
+    session: Session,
+    note,
+    *,
+    binding_id: int | None = None,
+    node_id: str | None = None,
+    power_dev: str | None = None,
+    channel: int | None = None,
+) -> dict:
+    """管理员更新绑定备注。按 binding id，或 node_id + power_dev + channel 定位。"""
+    binding = None
+    if binding_id is not None and str(binding_id).strip() != "":
+        try:
+            bid = int(binding_id)
+        except (TypeError, ValueError) as e:
+            raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 binding id: {binding_id!r}") from e
+        binding = session.get(PowerResBinding, bid)
+        if binding is None:
+            raise DomainError("NOT_FOUND", f"powerres binding not found: id={bid}")
+    else:
+        node_id = str(node_id or "").strip()
+        power_dev = str(power_dev or "").strip()
+        if not node_id or not power_dev or channel is None:
+            raise DomainError(
+                "POWERRES_BAD_PAYLOAD",
+                "请提供 binding id，或 node_id + power_dev + channel",
+            )
+        try:
+            channel_i = int(channel)
+        except (TypeError, ValueError) as e:
+            raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
+        binding = (
+            session.query(PowerResBinding)
+            .filter_by(node_id=node_id, power_dev=power_dev, channel=channel_i)
+            .one_or_none()
+        )
+        if binding is None:
+            raise DomainError(
+                "NOT_FOUND",
+                f"powerres binding not found: {node_id}/{power_dev}/ch{channel_i}",
+            )
+
+    binding.note = normalize_binding_note(note)
+    binding.updated_at = utcnow()
+    record_change_event(
+        session, binding.node_id, binding.power_dev, binding.channel, "binding", "note",
+    )
+    session.commit()
+    return {"binding": _binding_dict(binding)}
 
 
 def channel_action(
@@ -2681,6 +2757,7 @@ def _binding_dict(b: PowerResBinding) -> dict:
         "endpoint": b.endpoint,
         "com": b.com,
         "label": b.label,
+        "note": b.note,
         "enabled": bool(b.enabled),
         "created_at": b.created_at.isoformat() if b.created_at else None,
         "updated_at": b.updated_at.isoformat() if b.updated_at else None,
