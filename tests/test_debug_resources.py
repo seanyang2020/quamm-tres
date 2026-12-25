@@ -657,6 +657,8 @@ def test_device_lifetime_and_reuse(session, setup_debug, client, db):
     debug.release(session, auth, lid)
     card, = debug.catalog(session, auth)["devices"]
     assert card["device_id"] == did and card["state"] == "IDLE"
+    debug_device.manage(session, auth, did, "edit", share_scope="private")
+    other = replace(other, is_admin=False)
     assert not debug.catalog(session, other)["devices"]
     assert set(ids) <= set(debug._ids(debug.catalog(session, auth)["bound_resources"]))
     with pytest.raises(DomainError):
@@ -807,7 +809,8 @@ def test_share_cross_account(session, setup_debug, guest, client, db):
     assert card["shared"] and not card["owned"] and card["owns_device"] and "lease_id" not in card
     debug.extend(session, guest, lid, 5)
     debug.release(session, guest, lid)
-    assert not debug.catalog(session, guest)["devices"]
+    guest_saved, = debug.catalog(session, guest)["devices"]
+    assert guest_saved["device_id"] == did and guest_saved["owned"] is False and guest_saved["owns_device"] is False
     saved, = debug.catalog(session, owner)["devices"]
     assert saved["device_id"] == did and session.get(DebugDevice, did).expires_at == until
     assert debug.apply(session, owner, device_id=did)["lease"]["device_id"] == did
@@ -1027,7 +1030,7 @@ def test_same_resources_reuse_preserves_name_history_and_owner(session, setup_de
         return row["device_id"]
 
     did = cycle()
-    debug_device.manage(session, auth, did, "edit", name="我的工位")
+    debug_device.manage(session, auth, did, "edit", name="我的工位", share_scope="private")
     ids.reverse()
     assert cycle() == did
     assert session.get(DebugDevice, did).resources[0]["device_name"] == "我的工位"
@@ -1098,7 +1101,8 @@ def test_persistent_global_binding_and_privacy(session, setup_debug, guest):
     did = debug.apply(session, owner, ids[:2])["lease"]["device_id"]
     lid = debug.active(session).one().lease_id
     debug.release(session, owner, lid)
-    debug_device.manage(session, owner, did, "edit", name="private bench", labels={ids[0]: "secret"})
+    debug_device.manage(session, owner, did, "edit", name="private bench", labels={ids[0]: "secret"},
+                        share_scope="private")
     for attempt in [ids[:1], ids[1:3], ids[:3]]:
         with pytest.raises(DomainError) as denied:
             debug.apply(session, owner, attempt)
@@ -1220,6 +1224,7 @@ def test_serial_targets_multi_resource_reuse(session, setup_debug, guest, monkey
     )
     did = grant["lease"]["device_id"]
     debug.release(session, owner, grant["lease"]["lease_id"])
+    debug_device.manage(session, owner, did, "edit", share_scope="private")
     session.expire_all()
     saved = session.get(DebugDevice, did)
     saved_power = next(r for r in saved.resources if r["kind"] == debug.POWER)
@@ -1318,7 +1323,13 @@ def test_unified_mcp_virtual_queries(session, setup_debug, db, client, monkeypat
         debug.release(session, owner, lid)
         idle, = call("res_list_devices", model_class="debug", limit=1)
         assert idle["claimable"] and idle["lease_id"] is None and idle["device_id"] == did
+        assert idle["share_scope"] == "shared"
         assert call("res_device_info", device_id=did)["status"] == "available"
+        other_idle = _call_tool(client, other, "res_device_info", dict(device_id=did))
+        assert other_idle["device_id"] == did and other_idle["share_scope"] == "shared"
+        from app.domain import debug_device
+        debug_device.manage(session, owner, did, "edit", share_scope="private")
+        session.expire_all()
         assert _call_tool(client, other, "res_device_info", dict(device_id=did))["error"] == "NOT_FOUND"
 
 
@@ -1350,7 +1361,8 @@ def test_mcp_mixed_device_field_parity(session, setup_debug, db, client, monkeyp
             ):
                 ordinary, temporary = rows
                 assert ordinary["device_type"] == "physical" and temporary["device_type"] == "virtual"
-                assert ordinary.keys() == temporary.keys(), ordinary.keys() ^ temporary.keys()
+                share_keys = {"share_scope", "allowed_emails", "allowed_agent_labels"}
+                assert ordinary.keys() - share_keys == temporary.keys() - share_keys, ordinary.keys() ^ temporary.keys()
                 assert ordinary["lease_id"] == grant["lease"]["lease_id"]
                 assert temporary["lease_id"] == virtual["lease_id"]
                 assert ordinary["lease_is_mine"] and temporary["lease_is_mine"]
@@ -1552,3 +1564,193 @@ def test_force_release_idle_and_missing_are_explicit(session, setup_debug, clien
         device_id=other["device_id"], lease_id=expired.lease_id, reason="late", confirm=True,
     ))
     assert revoke.status_code == 200 and revoke.json()["state"] == "EXPIRED"
+
+
+def _second_token(session, principal, label="other-token"):
+    cred = Credential(
+        principal_id=principal.id, token_hash=label, token_prefix=label[:8],
+        created_at=utcnow(), expires_at=utcnow() + timedelta(days=1),
+    )
+    session.add(cred)
+    session.commit()
+    return AuthContext(principal=principal, credential=cred, email=principal.email,
+                       is_admin=principal.is_admin)
+
+
+def test_debug_share_default_and_acl(session, setup_debug, guest, client, db):
+    from dataclasses import replace
+    from sqlalchemy import inspect, text
+    from app.domain import debug_device
+    from app.mcp import device_queries
+    from app.migrations import migrate
+    from app.models import DebugDevice
+
+    setup_debug
+    owner_principal = Principal(email="owner-share@lab.test", created_at=utcnow(), quota=3, is_admin=False)
+    session.add(owner_principal)
+    session.flush()
+    owner_cred = Credential(
+        principal_id=owner_principal.id, token_hash="owner-share", token_prefix="ownersha",
+        created_at=utcnow(), expires_at=utcnow() + timedelta(days=1),
+    )
+    session.add(owner_cred)
+    session.commit()
+    owner = AuthContext(principal=owner_principal, credential=owner_cred,
+                        email=owner_principal.email, is_admin=False)
+    did, rid = _idle_device(session, owner)
+    profile = session.get(DebugDevice, did)
+    assert (profile.share_scope or "shared") == "shared"
+    described = debug_device.describe(profile)
+    assert described["share_scope"] == "shared"
+    assert described["allowed_emails"] == [] and described["allowed_agent_labels"] == []
+
+    same = _second_token(session, owner.principal, "owner-b")
+    same = replace(same, is_admin=False)
+    listed, = debug.catalog(session, same)["devices"]
+    assert listed["device_id"] == did and listed["owned"] is True and listed["owns_device"] is True
+    grant = debug.apply(session, same, device_id=did, agent_info="SameAccount/1")
+    assert grant["lease"]["device_id"] == did and grant["lease"]["owns_device"] is True
+    debug.release(session, same, grant["lease"]["lease_id"])
+    session.expire_all()
+    assert session.get(DebugDevice, did).principal_id == owner.principal.id
+    again = debug.apply(session, owner, device_id=did)["lease"]
+    debug.release(session, owner, again["lease_id"])
+
+    guest_view, = debug.catalog(session, guest)["devices"]
+    assert guest_view["device_id"] == did and guest_view["can_apply"] is True
+    assert guest_view["recommended_action"] == {"tool": "res_apply", "device_id": did}
+    bound = next(r for r in debug.catalog(session, guest)["bound_resources"] if r.get("device_id") == did)
+    assert bound["can_apply"] is True and bound["name"]
+    borrowed = debug.apply(session, guest, device_id=did, agent_info="Guest/1")["lease"]
+    with pytest.raises(DomainError) as busy:
+        debug.apply(session, owner, device_id=did)
+    assert "使用或释放中" in str(busy.value)
+    session.rollback()
+    debug.release(session, guest, borrowed["lease_id"])
+    session.expire_all()
+    assert session.get(DebugDevice, did).principal_id == owner.principal.id
+    with pytest.raises(DomainError) as manage:
+        debug_device.manage(session, guest, did, "edit", name="stolen")
+    assert manage.value.code == "FORBIDDEN"
+    session.rollback()
+    with pytest.raises(DomainError) as delete:
+        debug_device.manage(session, guest, did, "delete")
+    assert delete.value.code == "FORBIDDEN"
+    session.rollback()
+    with pytest.raises(DomainError) as invite:
+        debug.apply(session, guest, device_id=did, web=True, share=True)
+    assert invite.value.code == "FORBIDDEN"
+    session.rollback()
+
+    debug_device.manage(session, owner, did, "edit", share_scope="private")
+    session.expire_all()
+    assert not debug.catalog(session, guest)["devices"]
+    hidden = debug.catalog(session, guest)["bound_resources"]
+    assert hidden and all("device_id" not in r and "name" not in r for r in hidden)
+    with pytest.raises(DomainError) as denied:
+        debug.apply(session, guest, device_id=did)
+    assert denied.value.code == "FORBIDDEN" and did not in str(denied.value)
+    session.rollback()
+    with pytest.raises(DomainError) as reuse:
+        debug.apply(session, guest, [rid])
+    assert reuse.value.code == "RESOURCE_ALREADY_BOUND" and "device_id" not in reuse.value.detail
+    session.rollback()
+    admin = setup_debug[1]
+    assert any(row["device_id"] == did for row in debug.catalog(session, admin)["devices"])
+
+    debug_device.manage(session, owner, did, "edit", share_scope="restricted",
+                        allowed_emails=[guest.email.upper()], allowed_agent_labels=["NeedAgent"])
+    session.expire_all()
+    assert debug.catalog(session, guest)["devices"][0]["device_id"] == did
+    email_grant = debug.apply(session, guest, device_id=did, web=True)["lease"]
+    debug.release(session, guest, email_grant["lease_id"], web=True)
+
+    stranger = Principal(email="stranger@lab.test", created_at=utcnow(), quota=1)
+    session.add(stranger)
+    session.flush()
+    stranger_cred = Credential(principal_id=stranger.id, token_hash="stranger", token_prefix="strange",
+                               created_at=utcnow(), expires_at=utcnow() + timedelta(days=1),
+                               agent_label="NeedAgent")
+    session.add(stranger_cred)
+    session.commit()
+    agent_auth = AuthContext(principal=stranger, credential=stranger_cred, email=stranger.email, is_admin=False)
+    assert debug.catalog(session, agent_auth)["devices"][0]["device_id"] == did
+    agent_grant = debug.apply(session, agent_auth, device_id=did, agent_info="NeedAgent")["lease"]
+    debug.release(session, agent_auth, agent_grant["lease_id"])
+
+    miss = Credential(principal_id=stranger.id, token_hash="miss", token_prefix="miss",
+                      created_at=utcnow(), expires_at=utcnow() + timedelta(days=1),
+                      agent_label="OtherAgent")
+    session.add(miss)
+    session.commit()
+    miss_auth = AuthContext(principal=stranger, credential=miss, email="nobody@lab.test", is_admin=False)
+    miss_auth = replace(miss_auth, email="nobody@lab.test")
+    with pytest.raises(DomainError) as missed:
+        debug.apply(session, miss_auth, device_id=did, agent_info="OtherAgent")
+    assert missed.value.code == "FORBIDDEN"
+    session.rollback()
+
+    web_guest = replace(guest, is_admin=False)
+    web_guest.credential.agent_label = None
+    session.commit()
+    debug_device.manage(session, owner, did, "edit", share_scope="restricted",
+                        allowed_emails=[], allowed_agent_labels=[f"WebUI/{guest.email}"])
+    session.expire_all()
+    web_grant = debug.apply(session, web_guest, device_id=did, web=True)["lease"]
+    debug.release(session, web_guest, web_grant["lease_id"], web=True)
+
+    with pytest.raises(DomainError, match="邮箱"):
+        debug_device.manage(session, owner, did, "edit", share_scope="restricted",
+                            allowed_emails=["bad-email"], allowed_agent_labels=[])
+    session.rollback()
+    debug_device.manage(session, owner, did, "edit", share_scope="shared",
+                        allowed_emails=["keep@lab.test"], allowed_agent_labels=["keep"])
+    session.expire_all()
+    profile = session.get(DebugDevice, did)
+    assert profile.share_scope == "shared" and not profile.allowed_emails and not profile.allowed_agent_labels
+
+    info = device_queries.device_info(
+        session, guest, lambda *a, **k: {}, did)
+    assert info["share_scope"] == "shared"
+    resources = debug.catalog(session, guest)
+    assert resources["devices"][0]["share_scope"] == "shared"
+
+    session.execute(text("ALTER TABLE debug_device DROP COLUMN share_scope"))
+    session.execute(text("ALTER TABLE debug_device DROP COLUMN allowed_emails"))
+    session.execute(text("ALTER TABLE debug_device DROP COLUMN allowed_agent_labels"))
+    session.commit()
+    cols = {c["name"] for c in inspect(session.get_bind()).get_columns("debug_device")}
+    assert "share_scope" not in cols
+    migrate(session)
+    cols = {c["name"] for c in inspect(session.get_bind()).get_columns("debug_device")}
+    assert {"share_scope", "allowed_emails", "allowed_agent_labels"} <= cols
+    session.expire_all()
+    restored = session.get(DebugDevice, did)
+    assert (restored.share_scope or "shared") == "shared"
+    assert debug.catalog(session, guest)["devices"][0]["device_id"] == did
+
+    until = restored.expires_at
+    share = debug.apply(session, owner, device_id=did, web=True, share=True)
+    claimed = debug.claim(session, guest, did, share["claim_code"], "guest")
+    debug.release(session, guest, claimed["lease"]["lease_id"])
+    session.expire_all()
+    assert session.get(DebugDevice, did).principal_id == owner.principal.id
+    assert session.get(DebugDevice, did).expires_at == until
+
+
+def test_http_debug_share_roundtrip(session, setup_debug, guest, client, db):
+    from test_powerres import _cookie
+    _, owner = setup_debug
+    did, _ = _idle_device(session, owner)
+    client.cookies.update(_cookie(db, True))
+    cards = client.get("/api/debug/resources").json()["cards"]
+    card = next(c for c in cards if c["device_id"] == did)
+    assert card["share_scope"] == "shared"
+    edited = client.post("/api/debug/device_edit", json=dict(
+        device_id=did, changes=dict(share_scope="restricted",
+                                    allowed_emails=[guest.email],
+                                    allowed_agent_labels=["WebAgent"])))
+    assert edited.is_success, edited.text
+    session.expire_all()
+    card = next(c for c in client.get("/api/debug/resources").json()["cards"] if c["device_id"] == did)
+    assert card["share_scope"] == "restricted" and guest.email in card["allowed_emails"]

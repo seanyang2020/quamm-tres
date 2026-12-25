@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.76 — 虚拟调试设备共享权限对齐普通设备
+
+- 虚拟调试设备（DBG-）默认 `share_scope=shared`，所有有效 token 可查看并申请空闲配置；支持 `private` 个人独享与 `restricted` 指定名单（账号邮箱、凭据 `agent_label`）。管理员与设备所有者始终放行。
+- Web 创建/编辑虚拟设备可设置共享方式与允许名单；MCP `res_apply` / `res_debug_apply` / `res_debug_device_edit` 与 Web 申请按同一 ACL 判定。编辑、删除、续期与邀请仍仅所有者或管理员。
+- 升级时为既有 `debug_device` 补齐共享列，旧设备默认放开为公共。
+
 ## 1.2.75 — 调试租约强制释放与页面路由历史
 
 - 调试租约强制回收覆盖端侧预留（RESERVED / origin=node）：管理员可按 lease_id 精确释放，端侧未确认时保持「释放中」，终态重复回收幂等并写审计；确认框展示设备、节点、COM、电源通道和完整租约编号，并提供「释放预留 / 取消邀请」入口。

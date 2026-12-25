@@ -1200,6 +1200,12 @@ class DebugDevice(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(), index=True)
     purpose: Mapped[str] = mapped_column(String(256))
     resources: Mapped[list] = mapped_column(JSON)
+    # 1.2.76：与普通设备同一套共享范围与允许名单
+    share_scope: Mapped[str] = mapped_column(
+        String(16), default="shared", server_default="shared", nullable=False
+    )
+    allowed_emails: Mapped[str | None] = mapped_column(Text, nullable=True)
+    allowed_agent_labels: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class DebugResourceBinding(Base):

@@ -1,18 +1,106 @@
 """Virtual wiring persists independently from the hardware lease."""
 from datetime import timedelta
+import json
 
 from app.constants import LeaseState
+from app.domain import audit, device_acl
+from app.domain.catalog import DomainError
 from app.models import DebugDevice, DebugInvite, DebugLease
 from app.utils import utcnow
-from app.domain import audit
 
 LIFETIME = timedelta(hours=72)
 MAX_EXTENSION = 7 * 24 * 60
 BUSY = (*LeaseState.ACTIVE, "RELEASING")
 IDLE = (LeaseState.RELEASED, LeaseState.EXPIRED, LeaseState.FORCED)
+DENIED = "虚拟设备不存在或无权操作"
 
 
-def remember(session, lease):
+def _norm_str_list(values) -> list[str]:
+    if not values:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    out, seen = [], set()
+    for value in values:
+        item = str(value).strip()
+        key = item.lower()
+        if item and key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def allowed_emails(profile: DebugDevice) -> list[str]:
+    return device_acl._load_list(profile.allowed_emails)
+
+
+def allowed_agent_labels(profile: DebugDevice) -> list[str]:
+    return device_acl._load_list(profile.allowed_agent_labels)
+
+
+def serialize_acl(profile: DebugDevice) -> dict:
+    return {
+        "share_scope": profile.share_scope or device_acl.SHARE_SHARED,
+        "allowed_emails": allowed_emails(profile),
+        "allowed_agent_labels": allowed_agent_labels(profile),
+    }
+
+
+def viewer_agent_label(auth, *, web=False, agent_info=None) -> str | None:
+    current = ""
+    if auth is not None and getattr(auth, "credential", None) is not None:
+        current = (auth.credential.agent_label or "").strip()
+    if current:
+        return current
+    if web and auth is not None:
+        email = getattr(auth, "email", None) or getattr(getattr(auth, "principal", None), "email", "")
+        return f"WebUI/{email}" if email else None
+    info = str(agent_info or "").strip()
+    return info or None
+
+
+def can_use(profile: DebugDevice, auth, agent_label: str | None = None) -> bool:
+    if auth is None or profile is None:
+        return False
+    if getattr(auth, "is_admin", False):
+        return True
+    principal = getattr(auth, "principal", None)
+    if principal is not None and profile.principal_id == principal.id:
+        return True
+    scope = profile.share_scope or device_acl.SHARE_SHARED
+    if scope == device_acl.SHARE_SHARED:
+        return True
+    if scope == device_acl.SHARE_PRIVATE:
+        return False
+    email = getattr(auth, "email", None) or (principal.email if principal is not None else None)
+    if email and email.strip().lower() in {e.lower() for e in allowed_emails(profile)}:
+        return True
+    label = (agent_label or "").strip()
+    if not label and getattr(auth, "credential", None) is not None:
+        label = (auth.credential.agent_label or "").strip()
+    return bool(label and label in allowed_agent_labels(profile))
+
+
+def apply_share(profile: DebugDevice, share_scope=None, emails=None, labels=None) -> None:
+    scope = (share_scope or device_acl.SHARE_SHARED)
+    if not isinstance(scope, str):
+        raise DomainError("BAD_PARAM", f"非法共享模式：{share_scope}")
+    scope = scope.strip() or device_acl.SHARE_SHARED
+    if scope not in device_acl.SHARE_SCOPES:
+        raise DomainError("BAD_PARAM", f"非法共享模式：{share_scope}")
+    emails = _norm_str_list(emails)
+    labels = _norm_str_list(labels)
+    for email in emails:
+        if "@" not in email:
+            raise DomainError("BAD_PARAM", f"邮箱格式不正确：{email}")
+    if scope in (device_acl.SHARE_SHARED, device_acl.SHARE_PRIVATE):
+        emails, labels = [], []
+    profile.share_scope = scope
+    profile.allowed_emails = json.dumps(emails) if emails else None
+    profile.allowed_agent_labels = json.dumps(labels) if labels else None
+
+
+def remember(session, lease, share_scope=None, allowed_emails=None, allowed_agent_labels=None):
     """Called inside a successful grant transaction, never for reservations."""
     invite = session.get(DebugInvite, lease.device_id)
     profile = DebugDevice(
@@ -20,6 +108,7 @@ def remember(session, lease):
         node_id=invite.node_id if invite else None, expires_at=utcnow() + LIFETIME,
         purpose=lease.purpose, resources=lease.resources,
     )
+    apply_share(profile, share_scope, allowed_emails, allowed_agent_labels)
     session.add(profile)
     return profile
 
@@ -33,36 +122,51 @@ def describe(profile):
                 source="node" if profile.node_id else "tres",
                 device_expires_at=profile.expires_at.isoformat() + "Z",
                 serial_channels=[r for r in rows if r["kind"] == SERIAL],
-                power_channels=[r for r in rows if r["kind"] == POWER])
+                power_channels=[r for r in rows if r["kind"] == POWER],
+                **serialize_acl(profile))
 
 
-def idle(session, auth, node_id):
+def idle(session, auth, node_id, agent_label=None):
+    label = agent_label if agent_label is not None else viewer_agent_label(auth)
+    seen = set()
     for profile in session.query(DebugDevice).join(
         DebugLease, DebugLease.lease_id == DebugDevice.lease_id
-    ).filter(DebugDevice.principal_id == auth.principal.id, DebugDevice.expires_at > utcnow(),
-             DebugLease.state.in_(IDLE)):
+    ).filter(DebugDevice.expires_at > utcnow(), DebugLease.state.in_(IDLE)):
+        if profile.device_id in seen or not can_use(profile, auth, label):
+            continue
         if not node_id or any(r["node_id"] == node_id for r in profile.resources):
-            yield dict(describe(profile), owned=True, owns_device=True, state="IDLE")
+            seen.add(profile.device_id)
+            owns = profile.principal_id == auth.principal.id
+            yield dict(describe(profile), owned=owns, owns_device=owns, state="IDLE")
 
 
-def locked(session, auth, did, *, allow_admin=False):
+def locked(session, auth, did, *, allow_admin=False, access=False, agent_label=None):
     from app.domain.debug import require, _locked
     require(isinstance(did, str) and did.startswith("DBG-"), "虚拟设备 ID 无效", "BAD_PARAM")
     query = session.query(DebugDevice).filter_by(device_id=did)
-    if not (allow_admin and auth.is_admin):
-        query = query.filter_by(principal_id=auth.principal.id)
     found = query.first()
-    require(found, "虚拟设备不存在或无权操作", "FORBIDDEN")
+    if access:
+        require(found and can_use(found, auth, agent_label), DENIED, "FORBIDDEN")
+    elif not (allow_admin and auth.is_admin):
+        require(found and found.principal_id == auth.principal.id, DENIED, "FORBIDDEN")
+    else:
+        require(found, DENIED, "FORBIDDEN")
     lease = _locked(session, found.lease_id)
     profile_q = session.query(DebugDevice).filter_by(device_id=did, lease_id=lease.lease_id)
-    if not (allow_admin and auth.is_admin):
+    if not access and not (allow_admin and auth.is_admin):
         profile_q = profile_q.filter_by(principal_id=auth.principal.id)
     profile = profile_q.populate_existing().with_for_update().first()
     require(profile and profile.expires_at > utcnow(), "设备已过期或租约已变化，请刷新")
+    if access:
+        require(can_use(profile, auth, agent_label), DENIED, "FORBIDDEN")
     return profile, lease
 
 
-_EDIT_FIELDS = {"name", "purpose", "instructions", "product", "labels", "roles", "resource_ids", "confirm"}
+_EDIT_FIELDS = {
+    "name", "purpose", "instructions", "product", "labels", "roles", "resource_ids", "confirm",
+    "share_scope", "allowed_emails", "allowed_agent_labels",
+}
+_SHARE_FIELDS = {"share_scope", "allowed_emails", "allowed_agent_labels"}
 
 
 def _saved_match(profile_rows, row):
@@ -175,7 +279,7 @@ def manage(session, auth, device_id, action, minutes=None, **fields):
         profile.expires_at += timedelta(minutes=minutes)
     elif action == "edit":
         require(fields and set(fields) <= _EDIT_FIELDS,
-                "仅可编辑名称、用途、产品、说明、通道备注、角色和接线", "BAD_PARAM")
+                "仅可编辑名称、用途、产品、说明、通道备注、角色、接线和共享设置", "BAD_PARAM")
         resource_ids = fields.get("resource_ids")
         rewire = resource_ids is not None
         if rewire:
@@ -198,6 +302,14 @@ def manage(session, auth, device_id, action, minutes=None, **fields):
             rows = _annotate_rewire(selected, profile, fields)
             if "purpose" in fields:
                 profile.purpose = _text(fields, "purpose", 256)
+            if _SHARE_FIELDS & set(fields):
+                require(owner or auth.is_admin, DENIED, "FORBIDDEN")
+                apply_share(
+                    profile,
+                    fields["share_scope"] if "share_scope" in fields else profile.share_scope,
+                    fields["allowed_emails"] if "allowed_emails" in fields else allowed_emails(profile),
+                    fields["allowed_agent_labels"] if "allowed_agent_labels" in fields else allowed_agent_labels(profile),
+                )
             from app.domain import debug_binding
             debug_binding.replace(session, profile.device_id, rows)
             profile.resources = rows
@@ -224,6 +336,14 @@ def manage(session, auth, device_id, action, minutes=None, **fields):
             require("roles" not in fields, "修改角色须提交完整接线并确认", "CONFIRM_REQUIRED")
             if "purpose" in fields:
                 profile.purpose = _text(fields, "purpose", 256)
+            if _SHARE_FIELDS & set(fields):
+                require(owner or auth.is_admin, DENIED, "FORBIDDEN")
+                apply_share(
+                    profile,
+                    fields["share_scope"] if "share_scope" in fields else profile.share_scope,
+                    fields["allowed_emails"] if "allowed_emails" in fields else allowed_emails(profile),
+                    fields["allowed_agent_labels"] if "allowed_agent_labels" in fields else allowed_agent_labels(profile),
+                )
             profile.resources = rows
             if lease.state == LeaseState.GRANTED:
                 lease.resources, lease.purpose = rows, profile.purpose

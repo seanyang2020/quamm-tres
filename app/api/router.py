@@ -1283,7 +1283,7 @@ def _auth_from_web(session: Session, identity: web_auth.WebIdentity):
 def debug_resources(identity: web_auth.WebIdentity = Depends(web_auth.require_login),
                     session: Session = Depends(get_session)):
     from app.domain import debug
-    return debug.catalog(session, _auth_from_web(session, identity), management=True)
+    return debug.catalog(session, _auth_from_web(session, identity), management=True, web=True)
 
 
 @router.post("/debug/{operation}")
@@ -1302,7 +1302,8 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
             changes = payload.get("changes", {})
             allowed = {"name", "purpose", "instructions", "product", "labels"}
             if operation == "device_edit":
-                allowed |= {"resource_ids", "roles", "confirm"}
+                allowed |= {"resource_ids", "roles", "confirm",
+                            "share_scope", "allowed_emails", "allowed_agent_labels"}
                 if not isinstance(changes, dict):
                     raise HTTPException(400, "无效的虚拟设备字段")
                 changes = dict(changes)
@@ -1343,7 +1344,10 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
                                payload.get("purpose"), payload.get("minutes"), web=True,
                                labels=payload.get("labels"), roles=payload.get("roles"), request_id=payload.get("request_id",""),
                                force_tcp_resource_id=payload.get("force_tcp_resource_id"),
-                               confirm=payload.get("confirm", False))
+                               confirm=payload.get("confirm", False),
+                               share_scope=payload.get("share_scope"),
+                               allowed_emails=payload.get("allowed_emails"),
+                               allowed_agent_labels=payload.get("allowed_agent_labels"))
         if operation == "power" and payload.get("device_id"):
             return debug.device_power(session, auth, payload.get("device_id"), payload.get("resource_id"),
                                       payload.get("action"), payload.get("confirm") is True,

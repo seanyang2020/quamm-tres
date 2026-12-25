@@ -107,7 +107,12 @@ def replace(session, did, rows):
         raise DomainError("RESOURCE_ALREADY_BOUND", "资源被并发绑定，请刷新后复用") from exc
 
 
-def snapshot(session, inventory, auth=None, node_id=None, management=False):
+def _acl_visible(profile, auth, agent_label=None):
+    from app.domain.debug_device import can_use
+    return bool(auth and profile and can_use(profile, auth, agent_label))
+
+
+def snapshot(session, inventory, auth=None, node_id=None, management=False, agent_label=None):
     live = {key(r): r for r, _ in inventory.values()}
     profiles = {p.device_id: p for p in session.query(DebugDevice)}
     states = {l.device_id: l.state for l in session.query(DebugLease).filter(DebugLease.state.in_(BUSY))}
@@ -117,15 +122,14 @@ def snapshot(session, inventory, auth=None, node_id=None, management=False):
         if node_id and b.node_id != node_id:
             continue
         p = profiles.get(b.device_id)
-        own = bool(auth and p and p.principal_id == auth.principal.id)
-        visible = own or bool(auth and management and auth.is_admin) or (
-            auth is None and p and p.node_id == node_id)
+        allowed = _acl_visible(p, auth, agent_label)
+        visible = allowed or (auth is None and p and p.node_id == node_id)
         row = live.get(k)
         saved = b.resource_identity
         item = dict(row) if row else {f: saved.get(f) for f in (
             "kind", "key", "node_id", "node_name", "resource_id", "com", "power_dev", "channel")}
         state = "CONFLICT" if b.conflicts else states.get(b.device_id, "IDLE")
-        can_apply = bool(own and state == "IDLE" and p.expires_at > utcnow() and
+        can_apply = bool(allowed and state == "IDLE" and p and p.expires_at > utcnow() and
                          all(key(r) in live and matches(r, live[key(r)]) and
                              key(r) in bindings and ids(bindings[key(r)]) == [p.device_id] for r in p.resources))
         item.update(state=state, can_apply=can_apply, online=bool(row),
@@ -144,7 +148,7 @@ def snapshot(session, inventory, auth=None, node_id=None, management=False):
             original = adapters[row["adapter_key"]]
             item = dict(row, state="IDENTITY_CHANGED", identity_changed=True, can_apply=False)
             owner = profiles.get(original.device_id)
-            if auth and owner and (owner.principal_id == auth.principal.id or management and auth.is_admin):
+            if _acl_visible(owner, auth, agent_label):
                 item["device_id"] = original.device_id
             bound.append(item)
         else:
@@ -157,8 +161,9 @@ def matches(saved, live):
             bool(saved.get("reuse_key") and saved["reuse_key"] == live.get("reuse_key")))
 
 
-def lookup(session, rows, auth=None):
-    """Only the owner can automatically reuse an exact set. No subset escalation."""
+def lookup(session, rows, auth=None, agent_label=None):
+    """Owner or ACL-visible users can reuse an exact set. No subset escalation."""
+    from app.domain.debug_device import can_use
     keys = {key(r) for r in rows}
     found = session.query(Binding).filter(Binding.resource_key.in_(keys)).all()
     if not found:
@@ -168,16 +173,21 @@ def lookup(session, rows, auth=None):
         reject()
     did = devices.pop()
     p = session.get(DebugDevice, did)
-    if not p or p.principal_id != auth.principal.id:
+    allowed = bool(p and can_use(p, auth, agent_label))
+    if not allowed:
         reject()
     previous = session.get(DebugLease, p.lease_id)
+    own = p.principal_id == auth.principal.id
+    hint = dict(device_id=did)
     if not previous or previous.state not in IDLE or p.expires_at <= utcnow():
-        reject(dict(device_id=did))
+        reject(hint)
     live = {key(r): r for r in rows}
     if keys != {key(r) for r in p.resources}:
-        reject(dict(device_id=did, recommended_action=dict(tool="res_debug_resources")))
+        reject(dict(hint, recommended_action=dict(tool="res_debug_resources")))
     if not all(matches(r, live[key(r)]) for r in p.resources):
-        reject(dict(device_id=did, identity_changed=True))
+        reject(dict(hint, identity_changed=True))
+    if not own:
+        reject(dict(hint, recommended_action=dict(tool="res_apply", device_id=did)))
     return did
 
 

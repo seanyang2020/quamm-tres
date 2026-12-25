@@ -458,7 +458,8 @@ def test_debug_private_claim_roundtrip(db, monkeypatch, tmp_path):
     assert db.call(guest, server.res_serial_open, lease_id=pending, slot=row["slot"])["ok"]
     assert db.call(guest, server.res_release, lease_id=pending)["ok"]
     assert not guard.owner("tcp-com:COM7")
-    assert not db.call(guest, server.res_debug_resources)["devices"]
+    guest_idle, = db.call(guest, server.res_debug_resources)["devices"]
+    assert guest_idle["device_id"] == did and guest_idle["share_scope"] == "shared"
     assert db.call(user, server.res_debug_resources)["devices"][0]["device_id"] == did
     # Zero-input MCP creation uses the same identity and guard as desktop publication.
     available, = db.call(user, server.res_serial_targets)["ports"]

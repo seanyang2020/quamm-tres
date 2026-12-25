@@ -4,7 +4,7 @@ import {
   bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
   creationPayload, debugLeaseActionLabel, debugLeaseConfirmText, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor,
   locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked,
-  rolesFor, sections,
+  rolesFor, sections, shareFields, shareScopeText,
 } from '../src/debug-resources.mjs'
 
 const rows = ['n1', 'n2', 'n3'].flatMap(node_id => [
@@ -25,6 +25,26 @@ test('creation needs no text and does not send notes from unselected rows', () =
   const data = creationPayload(rows, { n1p: ' debug ' }, { n1p: true, n1s: true }, 'create-2')
   assert.deepEqual(data.labels, { n1p: 'debug' })
   assert.deepEqual(data.roles, { n1p: 'board_id' })
+})
+
+test('creation and edit payloads carry share settings and clear lists unless restricted', () => {
+  const created = creationPayload(rows.slice(0, 1), {}, {}, 'create-3', {
+    share_scope: 'restricted', allowed_emails: ['a@lab.test'], allowed_agent_labels: ['LabAgent'],
+  })
+  assert.equal(created.share_scope, 'restricted')
+  assert.deepEqual(created.allowed_emails, ['a@lab.test'])
+  assert.deepEqual(created.allowed_agent_labels, ['LabAgent'])
+  assert.deepEqual(shareFields({ share_scope: 'private', allowed_emails: ['a@lab.test'] }), {
+    share_scope: 'private', allowed_emails: [], allowed_agent_labels: [],
+  })
+  assert.equal(shareScopeText('private'), '个人独享')
+  const payload = deviceEditPayload('DBG-1', {
+    name: 'kit', purpose: 'debug', product: '', instructions: '', labels: {},
+    share_scope: 'shared', allowed_emails: ['keep@lab.test'], allowed_agent_labels: ['x'],
+  })
+  assert.equal(payload.changes.share_scope, 'shared')
+  assert.deepEqual(payload.changes.allowed_emails, [])
+  assert.deepEqual(payload.changes.allowed_agent_labels, [])
 })
 
 test('node invitation uses claim and excludes device notes', () => {

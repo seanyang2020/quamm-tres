@@ -35,14 +35,32 @@ export function sections(resources, nodes, search) {
   return [...groups.values()]
 }
 
-export function creationPayload(rows, notes, readOnly, request_id) {
+export function shareFields(share) {
+  const share_scope = share?.share_scope || 'shared'
+  const restricted = share_scope === 'restricted'
+  return {
+    share_scope,
+    allowed_emails: restricted ? [...(share?.allowed_emails || [])] : [],
+    allowed_agent_labels: restricted ? [...(share?.allowed_agent_labels || [])] : [],
+  }
+}
+
+export function shareScopeText(scope) {
+  if (scope === 'private') return '个人独享'
+  if (scope === 'restricted') return '指定名单'
+  return '公共'
+}
+
+export function creationPayload(rows, notes, readOnly, request_id, share) {
   const labels = {}, roles = {}
   for (const r of rows) {
     const id = r.resource_id
     if (notes[id]?.trim()) labels[id] = notes[id].trim()
     if (r.kind === 'powercom' && readOnly[id]) roles[id] = 'board_id'
   }
-  return { resource_ids: rows.map(r => r.resource_id), labels, roles, request_id, minutes: 30 }
+  const payload = { resource_ids: rows.map(r => r.resource_id), labels, roles, request_id, minutes: 30 }
+  if (share) Object.assign(payload, shareFields(share))
+  return payload
 }
 
 export function claimInstruction({ device_id, claim_code, expires_at, targeted, shared }) {
@@ -192,6 +210,7 @@ export function deviceEditPayload(deviceId, fields, binding) {
     instructions: fields.instructions,
     labels: fields.labels,
   }
+  if (fields.share_scope) Object.assign(changes, shareFields(fields))
   const payload = { device_id: deviceId, changes }
   if (binding) {
     changes.resource_ids = binding.resource_ids

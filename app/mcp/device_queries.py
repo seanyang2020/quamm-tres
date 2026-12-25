@@ -246,7 +246,8 @@ def _virtual(session, rows, now, *, detail=False, catalog=True):
         )
         _common(row, True, now, catalog=catalog)
         if catalog:
-            row.update(serial_ports=len(row["serial_channels"]), share_scope="private", simulated=False)
+            row.update(serial_ports=len(row["serial_channels"]),
+                       share_scope=row.get("share_scope") or "shared", simulated=False)
         if enabled:
             _virtual_capabilities(row, now, detail)
         counts = row["channel_counts"]

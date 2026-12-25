@@ -90,6 +90,13 @@ _DEVICE_COLUMNS = {
     "fw_build_key": "VARCHAR(40)",
 }
 
+# debug_device 共享范围与名单（1.2.76）-> 与 device.share_scope 同一 DDL
+_DEBUG_DEVICE_ACL_COLUMNS = {
+    "share_scope": "VARCHAR(16) NOT NULL DEFAULT 'shared'",
+    "allowed_emails": "TEXT",
+    "allowed_agent_labels": "TEXT",
+}
+
 # credential 表新增列（v0.11）-> DDL 片段
 _CREDENTIAL_COLUMNS = {
     "role": "VARCHAR(16) NOT NULL DEFAULT 'user'",
@@ -309,6 +316,8 @@ def migrate(session: Session) -> None:
     _backfill_comres_tombstones(session)
     _migrate_product_type_flash_unified(session)
     _ensure_firmware_baseline_table(session)
+    if "debug_device" in inspect(session.get_bind()).get_table_names():
+        _ensure_columns(session, "debug_device", _DEBUG_DEVICE_ACL_COLUMNS)
     if "debug_resource_binding" in inspect(session.get_bind()).get_table_names():
         from app.domain.debug_binding import backfill
         backfill(session)

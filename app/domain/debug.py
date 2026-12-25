@@ -352,7 +352,8 @@ def _defer(session, lease, final_state, pending):
     session.flush()
 
 
-def _start(session, lease, selected, actor, profile=None, *, force_target=None, reserve_after=False):
+def _start(session, lease, selected, actor, profile=None, *, force_target=None, reserve_after=False,
+           share_settings=None):
     session.add(lease)
     guarding = False
     pending = set()
@@ -394,7 +395,7 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None, 
             profile.lease_id = lease.lease_id
             profile.resources = lease.resources
         elif lease.state == LeaseState.GRANTED:
-            debug_device.remember(session, lease)
+            debug_device.remember(session, lease, **(share_settings or {}))
         session.commit()
     except Exception:
         if not guarding:
@@ -890,6 +891,9 @@ def view(lease):
         power_channels=[r for r in rows if r["kind"] == POWER],
         serial_token_state="not_applicable",
         serial_release_pending=any(r.get("release_pending") for r in rows),
+        **(debug_device.serialize_acl(profile) if profile else dict(
+            share_scope="shared", allowed_emails=[], allowed_agent_labels=[],
+        )),
     )
 
 
@@ -900,11 +904,14 @@ def mine(session, auth):
     ]
 
 
-def catalog(session, auth, node_id=None, *, management=False):
+def catalog(session, auth, node_id=None, *, management=False, web=False):
+    agent_label = debug_device.viewer_agent_label(auth, web=web or management)
     inv = _inventory(session, [node_id] if node_id else None)
-    pool = debug_binding.snapshot(session, inv, auth, node_id, management)
+    pool = debug_binding.snapshot(session, inv, auth, node_id, management, agent_label=agent_label)
     result = dict(
-        **pool, resources=pool["available_resources"], devices=list(debug_device.idle(session, auth, node_id)), leases=mine(session, auth)
+        **pool, resources=pool["available_resources"],
+        devices=list(debug_device.idle(session, auth, node_id, agent_label=agent_label)),
+        leases=mine(session, auth)
     )
     reusable = {r["device_id"] for r in pool["bound_resources"] if r["can_apply"]}
     for device in result["devices"]:
@@ -920,12 +927,6 @@ def catalog(session, auth, node_id=None, *, management=False):
         )
         if auth.is_admin:
             result["managed"] = []
-            for other in session.query(DebugDevice).join(
-                    DebugLease, DebugLease.lease_id == DebugDevice.lease_id
-            ).filter(DebugDevice.principal_id != auth.principal.id,
-                     DebugDevice.expires_at > utcnow(), DebugLease.state.in_(debug_device.IDLE)):
-                result["cards"].append(dict(debug_device.describe(other), owned=False,
-                                            owns_device=False, state="IDLE"))
         pairs = (
             session.query(DebugLease, DebugInvite)
             .outerjoin(DebugInvite, DebugInvite.lease_id == DebugLease.lease_id)
@@ -980,6 +981,7 @@ def catalog(session, auth, node_id=None, *, management=False):
             )
             if profile:
                 card["device_expires_at"] = profile.expires_at.isoformat() + "Z"
+                card.update(debug_device.serialize_acl(profile))
             card["can_release_reservation"] = bool(
                 auth.is_admin and lease.state == LeaseState.RESERVED
             )
@@ -1002,7 +1004,8 @@ def catalog(session, auth, node_id=None, *, management=False):
                         expires_at=lease.expires_at.isoformat() + "Z",
                     )
                 )
-        result["cards"].extend(result["devices"])
+        listed = {card.get("device_id") for card in result["cards"]}
+        result["cards"].extend(device for device in result["devices"] if device["device_id"] not in listed)
         conflicts = {debug_binding.key(r) for r in pool["bound_resources"] if r["state"] == "CONFLICT"}
         for card in result["cards"]:
             if any(debug_binding.key(r) in conflicts for r in
@@ -1089,6 +1092,10 @@ def apply(
     force_tcp_resource_id=None,
     confirm=False,
     share=False,
+    agent_info=None,
+    share_scope=None,
+    allowed_emails=None,
+    allowed_agent_labels=None,
 ):
     from app.domain import leasing
 
@@ -1103,9 +1110,34 @@ def apply(
     require(device_id is None or isinstance(device_id, str), "无效设备 ID", "BAD_PARAM")
     if share:
         require(web and device_id, "请选择已有的虚拟设备", "BAD_PARAM")
+    if web:
+        fallback = f"WebUI/{auth.principal.email}"
+        if not (auth.credential.agent_label or "").strip():
+            auth.credential.agent_label = fallback
+        agent_label = (auth.credential.agent_label or "").strip() or fallback
+    else:
+        info = str(agent_info or "").strip()[:128]
+        if info and not (auth.credential.agent_label or "").strip():
+            auth.credential.agent_label = info
+        agent_label = (auth.credential.agent_label or "").strip() or info or None
+    share_settings = dict(
+        share_scope=share_scope, allowed_emails=allowed_emails,
+        allowed_agent_labels=allowed_agent_labels,
+    )
+    if not device_id and any(value is not None for value in share_settings.values()):
+        from types import SimpleNamespace
+        probe = SimpleNamespace()
+        debug_device.apply_share(probe, share_scope, allowed_emails, allowed_agent_labels)
+        share_settings = debug_device.serialize_acl(probe)
     profile = None
     if device_id:
-        profile, previous = debug_device.locked(session, auth, device_id)
+        if share:
+            profile, previous = debug_device.locked(session, auth, device_id, allow_admin=True)
+            require(profile.principal_id == auth.principal.id or auth.is_admin,
+                    "虚拟设备不存在或无权操作", "FORBIDDEN")
+        else:
+            profile, previous = debug_device.locked(
+                session, auth, device_id, access=True, agent_label=agent_label)
         require(previous.state in debug_device.IDLE, "设备仍在使用或释放中")
 
     inventory = _inventory(session)
@@ -1116,11 +1148,11 @@ def apply(
         debug_binding.check_unavailable(session, inventory, resource_ids)
     first = _select(inventory, resource_ids)
     if not profile:
-        existing = debug_binding.lookup(session, [r for r, _ in first], auth)
+        existing = debug_binding.lookup(session, [r for r, _ in first], auth, agent_label=agent_label)
         if existing:
             return apply(session, auth, device_id=existing, minutes=minutes, web=web,
                          purpose=purpose, force_tcp_resource_id=force_tcp_resource_id,
-                         confirm=confirm)
+                         confirm=confirm, agent_info=agent_info)
     _lock_nodes(session, [r for r, _ in first])
     session.expire_all()
     refreshed = _inventory(session, {r["node_id"] for r, _ in first})
@@ -1190,7 +1222,8 @@ def apply(
         lease.credential_id = auth.credential.id
         lease.origin = "web"
     _start(session, lease, selected, auth.email, profile,
-           force_target=force_target, reserve_after=reserve_after)
+           force_target=force_target, reserve_after=reserve_after,
+           share_settings=None if profile else share_settings)
     if share:
         return copy_invitation(session, auth, device_id)
 

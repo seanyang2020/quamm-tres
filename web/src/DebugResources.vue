@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   STATE_TEXT, bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
   creationPayload, debugLeaseConfirmText, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
   locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked, rolesFor, sections,
+  shareFields, shareScopeText,
 } from './debug-resources.mjs'
 import EntityId from './EntityId.vue'
 import EntityName from './EntityName.vue'
@@ -17,6 +18,12 @@ const open = ref(props.detail), creating = ref(false), busy = ref(false)
 const cards = ref([]), resources = ref([]), bound = ref([]), uniqueBind = ref(false), nodes = ref([]), ids = ref([])
 const advanced = ref(false)
 const search = ref(''), notes = ref({}), board = ref({}), error = ref(''), conflict = ref(null)
+const contacts = ref([])
+const createShare = ref({ share_scope: 'shared', allowed_emails: [], allowed_agent_labels: [] })
+const createAgentInfo = ref({}), createAgentSeen = ref(new Set()), createAgentAuto = ref(new Set())
+const editAgentInfo = ref({}), editAgentSeen = ref(new Set()), editAgentAuto = ref(new Set())
+const createAgentOptions = computed(() => pickAgentOptions(createAgentInfo.value, createShare.value.allowed_emails))
+const editAgentOptions = computed(() => pickAgentOptions(editAgentInfo.value, editor.value?.changes?.allowed_emails || []))
 const focus = ref(''), instruction = ref(null), manual = ref(false), now = ref(Date.now())
 const options = computed(() => nodeOptions(resources.value))
 const groups = computed(() => sections(resources.value, nodes.value, search.value))
@@ -137,6 +144,124 @@ function reset() {
   search.value = ''
   conflict.value = null
   error.value = ''
+  createShare.value = { share_scope: 'shared', allowed_emails: [], allowed_agent_labels: [] }
+  createAgentInfo.value = {}
+  createAgentSeen.value = new Set()
+  createAgentAuto.value = new Set()
+}
+
+function normalizeAllowedEmails(list) {
+  const out = []
+  for (const item of (list || [])) {
+    const email = String(item || '').trim().toLowerCase()
+    if (email && !out.includes(email)) out.push(email)
+  }
+  return out
+}
+
+async function loadContacts() {
+  try { contacts.value = await props.api('/api/contacts') }
+  catch { contacts.value = [] }
+}
+
+async function fetchAgentInfo(emails) {
+  if (!emails.length) return {}
+  const r = await props.api('/api/principals/agent-options', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ emails }),
+  })
+  const map = {}
+  for (const item of (r.items || [])) {
+    const key = String(item.email || '').trim().toLowerCase()
+    if (key) map[key] = item
+  }
+  return map
+}
+
+function pickAgentOptions(infoMap, emails) {
+  const options = new Set()
+  for (const email of normalizeAllowedEmails(emails)) {
+    for (const label of (infoMap[email]?.agents || [])) {
+      const s = String(label || '').trim()
+      if (s) options.add(s)
+    }
+  }
+  return [...options].sort()
+}
+
+async function refreshAllowedAgents({ emails, infoRef, seenRef, autoRef, getLabels, setLabels, isStale }) {
+  const normalized = normalizeAllowedEmails(emails)
+  let info = {}
+  try { info = await fetchAgentInfo(normalized) } catch { info = {} }
+  if (isStale && isStale()) return
+  const current = new Set(normalized)
+  const removedLabels = new Set()
+  for (const [email, item] of Object.entries(infoRef.value || {})) {
+    if (current.has(email)) continue
+    for (const label of (item?.agents || [])) {
+      const s = String(label || '').trim()
+      if (s) removedLabels.add(s)
+    }
+  }
+  infoRef.value = info
+  const offered = new Set(pickAgentOptions(info, normalized))
+  const auto = new Set()
+  for (const email of normalized) {
+    const agents = (info[email]?.agents || []).map((a) => String(a || '').trim()).filter(Boolean)
+    if (agents.length === 1) auto.add(agents[0])
+  }
+  const prevAuto = autoRef.value || new Set()
+  const merged = []
+  const push = (label) => {
+    const s = String(label || '').trim()
+    if (s && !merged.includes(s)) merged.push(s)
+  }
+  for (const label of (getLabels() || [])) {
+    const s = String(label || '').trim()
+    if (!s || prevAuto.has(s)) continue
+    if (removedLabels.has(s) && !offered.has(s)) continue
+    push(s)
+  }
+  for (const label of auto) push(label)
+  setLabels(merged)
+  autoRef.value = auto
+  seenRef.value = offered
+}
+
+let createAgentSeq = 0
+watch(
+  [() => createShare.value.allowed_emails, () => createShare.value.share_scope],
+  async ([emails, scope]) => {
+    if (scope !== 'restricted') { createAgentSeq += 1; return }
+    const seq = ++createAgentSeq
+    await refreshAllowedAgents({
+      emails, infoRef: createAgentInfo, seenRef: createAgentSeen, autoRef: createAgentAuto,
+      getLabels: () => createShare.value.allowed_agent_labels,
+      setLabels: (v) => { createShare.value.allowed_agent_labels = v },
+      isStale: () => seq !== createAgentSeq,
+    })
+  },
+  { deep: true },
+)
+
+let editAgentSeq = 0
+watch(
+  [() => editor.value?.changes?.allowed_emails, () => editor.value?.changes?.share_scope],
+  async ([emails, scope]) => {
+    if (!editor.value || scope !== 'restricted') { editAgentSeq += 1; return }
+    const seq = ++editAgentSeq
+    await refreshAllowedAgents({
+      emails, infoRef: editAgentInfo, seenRef: editAgentSeen, autoRef: editAgentAuto,
+      getLabels: () => editor.value?.changes?.allowed_agent_labels || [],
+      setLabels: (v) => { if (editor.value) editor.value.changes.allowed_agent_labels = v },
+      isStale: () => seq !== editAgentSeq,
+    })
+  },
+  { deep: true },
+)
+
+function canApplyShared(c) {
+  return !!(c && c.state === 'IDLE' && c.can_apply && !c.owns_device)
 }
 
 function toggle(r, checked) {
@@ -194,6 +319,7 @@ function start() {
   reset()
   manual.value = false
   creating.value = true
+  loadContacts()
 }
 function back() {
   creating.value = false
@@ -249,8 +375,13 @@ function edit(c) {
     changes: {
       name: c.name, purpose: c.purpose, product: c.product, instructions: c.instructions,
       labels: Object.fromEntries(rows.map(r => [r.resource_id, r.note || ''])),
+      ...shareFields(c),
     },
   }
+  editAgentInfo.value = {}
+  editAgentSeen.value = new Set()
+  editAgentAuto.value = new Set()
+  loadContacts()
 }
 const visibleEditorRows = computed(() => {
   const current = editor.value
@@ -404,7 +535,7 @@ async function confirmDisconnect() {
 function create(forceId) {
   if (!picked.value.length || picked.value.length > 19) return
   const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
-  const payload = creationPayload(picked.value, notes.value, board.value, id)
+  const payload = creationPayload(picked.value, notes.value, board.value, id, createShare.value)
   if (forceId && forceId === idleTarget.value?.resource_id) {
     Object.assign(payload, { force_tcp_resource_id: forceId, confirm: true })
   }
@@ -559,6 +690,32 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           </div>
         </details>
       </div>
+      <el-form label-position="top" class="share-form">
+        <el-form-item label="共享方式">
+          <el-radio-group v-model="createShare.share_scope">
+            <el-radio value="shared">公共（任何人可申请）</el-radio>
+            <el-radio value="private">个人独享（仅自己）</el-radio>
+            <el-radio value="restricted">指定名单</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <template v-if="createShare.share_scope === 'restricted'">
+          <el-form-item label="允许用户">
+            <el-select v-model="createShare.allowed_emails" multiple filterable allow-create
+              default-first-option placeholder="选择或输入邮箱，回车添加" style="width: 100%">
+              <el-option v-for="c in contacts" :key="c.email" :label="c.email" :value="c.email" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="允许 Agent">
+            <el-select v-model="createShare.allowed_agent_labels" multiple filterable allow-create
+              default-first-option
+              :placeholder="createAgentOptions.length ? '按所选用户的有效凭据勾选，或手动输入' : '所选用户暂无有效凭据，可手动输入 Agent 名'"
+              style="width: 100%">
+              <el-option v-for="a in createAgentOptions" :key="a" :label="a" :value="a" />
+            </el-select>
+            <div class="form-hint">根据所选用户的有效 token 自动列出；只有一个 Agent 时已自动填入。</div>
+          </el-form-item>
+        </template>
+      </el-form>
       <div class="spread bottom">
         <span>已选 {{ picked.length - powers }} 路串口 · {{ powers }} / 3 路电源{{ picked.length >= 19 ? '（已达上限）' : '' }}</span>
         <div><el-button :disabled="busy" @click="back">取消</el-button>
@@ -600,7 +757,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
             <p v-else-if="c.state === 'RESERVED'">等待认领的预留会占用串口和电源，到期或释放前本机打开对应通道会提示 DEBUG_RESERVED。</p>
             <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
-            <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
+            <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源 · {{ shareScopeText(c.share_scope) }}</p>
             <details v-if="!c.masked"><summary>资源详情</summary>
               <p v-if="c.instructions" style="white-space:pre-wrap">{{ c.instructions }}</p>
               <p v-for="r in channels(c)" :key="r.resource_id">{{ resourceLabel(r) }} {{ r.baud }}
@@ -615,6 +772,11 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <el-tooltip v-else-if="c.state === 'RESERVED' && !admin" content="仅管理员可释放该预留" placement="top">
               <el-button disabled>释放预留</el-button>
             </el-tooltip>
+            <template v-if="canApplyShared(c)">
+              <el-button :disabled="busy || !canReuse(c)" @click="acquire(c,'apply')">自己申请</el-button>
+              <el-button v-if="retry?.id === c.device_id && retry.target" type="danger" plain
+                :disabled="busy || !canReuse(c)" @click="acquire(c,retry.op,true)">断开 {{ retry.target.key }} 空闲 TCP 并重试</el-button>
+            </template>
             <template v-if="c.owned && c.state === 'IDLE'">
               <el-button type="primary" :disabled="busy || !canReuse(c)" @click="acquire(c,'invite')">复制给 Agent</el-button>
               <el-button :disabled="busy || !canReuse(c)" @click="acquire(c,'apply')">自己申请</el-button>
@@ -671,6 +833,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           <el-descriptions-item label="名称">{{ cardName(detailCard) }}</el-descriptions-item>
           <el-descriptions-item label="来源">{{ detailCard.source === 'node' ? 'DeskSerialHub' : 'TRES' }}</el-descriptions-item>
           <el-descriptions-item label="产品">{{ detailCard.product || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="共享">{{ shareScopeText(detailCard.share_scope) }}</el-descriptions-item>
           <el-descriptions-item label="用途" :span="2">{{ detailCard.purpose || '—' }}</el-descriptions-item>
           <el-descriptions-item label="租约 ID">
             <EntityId v-if="detailCard.lease_id" :id="detailCard.lease_id" kind="lease" />
@@ -707,6 +870,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           <el-button v-if="detailCard.can_copy_invitation" type="primary" :disabled="busy || !left(detailCard)" @click="copy(detailCard)">复制给 Agent</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'IDLE'" type="primary" :disabled="busy || !canReuse(detailCard)" @click="acquire(detailCard,'invite')">复制给 Agent</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'IDLE'" :disabled="busy || !canReuse(detailCard)" @click="acquire(detailCard,'apply')">自己申请</el-button>
+          <el-button v-if="canApplyShared(detailCard)" :disabled="busy || !canReuse(detailCard)" @click="acquire(detailCard,'apply')">自己申请</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" type="primary" :disabled="busy" @click="copy(detailCard)">交给同账号 Agent</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" :disabled="busy" @click="manage('renew', detailCard)">续租 30 分钟</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" :disabled="busy" @click="manage('release', detailCard)">释放租约</el-button>
@@ -725,6 +889,30 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
         <el-form-item label="产品"><el-input v-model="editor.changes.product" maxlength="80"/></el-form-item>
         <el-form-item label="用途"><el-input v-model="editor.changes.purpose" maxlength="256"/></el-form-item>
         <el-form-item label="接线与使用说明"><el-input type="textarea" v-model="editor.changes.instructions" maxlength="1024"/></el-form-item>
+        <el-form-item label="共享方式">
+          <el-radio-group v-model="editor.changes.share_scope">
+            <el-radio value="shared">公共（任何人可申请）</el-radio>
+            <el-radio value="private">个人独享（仅自己）</el-radio>
+            <el-radio value="restricted">指定名单</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <template v-if="editor.changes.share_scope === 'restricted'">
+          <el-form-item label="允许用户">
+            <el-select v-model="editor.changes.allowed_emails" multiple filterable allow-create
+              default-first-option placeholder="选择或输入邮箱，回车添加" style="width: 100%">
+              <el-option v-for="c in contacts" :key="c.email" :label="c.email" :value="c.email" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="允许 Agent">
+            <el-select v-model="editor.changes.allowed_agent_labels" multiple filterable allow-create
+              default-first-option
+              :placeholder="editAgentOptions.length ? '按所选用户的有效凭据勾选，或手动输入' : '所选用户暂无有效凭据，可手动输入 Agent 名'"
+              style="width: 100%">
+              <el-option v-for="a in editAgentOptions" :key="a" :label="a" :value="a" />
+            </el-select>
+            <div class="form-hint">根据所选用户的有效 token 自动列出；只有一个 Agent 时已自动填入。</div>
+          </el-form-item>
+        </template>
         <template v-if="editor.bind">
           <p>可保留现有资源，或勾选未绑定资源。最多 3 路电源。变更绑定需确认。</p>
           <div class="editor-filters">
@@ -784,6 +972,8 @@ h4 { margin:14px 0 6px; font-weight:600 }
 .resource { padding:5px 8px; border-bottom:1px solid var(--el-border-color-lighter) }
 .resource .el-input { width:min(240px,100%) }
 .list { max-height:52vh; overflow:auto; margin-top:10px; overflow-wrap:anywhere }
+.share-form { margin-top: 8px }
+.form-hint { color: #909399; font-size: 12px; line-height: 1.4; margin-top: 4px }
 .editor-filters { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
 .editor-filters .el-input { flex:1 1 220px }
 .editor-list { max-height:32vh }
