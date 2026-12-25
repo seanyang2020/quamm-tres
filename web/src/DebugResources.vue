@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   STATE_TEXT, bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
-  creationPayload, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
+  creationPayload, debugLeaseConfirmText, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor, liveChannel,
   locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked, rolesFor, sections,
 } from './debug-resources.mjs'
 import EntityId from './EntityId.vue'
@@ -342,8 +342,8 @@ async function operate(op, data, msg) {
       focus.value = result.lease.lease_id
       back()
     }
-    if (result.state === 'RELEASING') ElMessage.warning('等待端侧确认，可在资源调度的「异常/待修复」查看')
-    else if (op !== 'invite') ElMessage.success(msg)
+    if (result.state === 'RELEASING') ElMessage.warning((msg || '操作已提交') + '，等待端侧确认（RELEASING），可在资源调度的「异常/待修复」查看')
+    else if (op !== 'invite') ElMessage.success(msg + (result.state ? '（' + result.state + '）' : ''))
     await refresh()
   } catch (e) {
     error.value = e.message
@@ -439,17 +439,41 @@ async function copy(c) {
   finally { busy.value = false }
 }
 async function manage(op, c) {
+  if (!c?.lease_id) {
+    ElMessage.error('缺少租约编号，请刷新后再操作')
+    return
+  }
   const data = { lease_id: c.lease_id }
   try {
     if (op === 'release') await ElMessageBox.confirm(c.shared ? '将释放本次借用的串口和电源，设备配置归原所有者。确定继续？' : '将释放整组串口和电源。保留期内可按原设备 ID 重新申请，确定继续？', c.name)
-    if (op === 'revoke') {
-      const { value } = await ElMessageBox.prompt(c.shared ? '将中断本次借用，保留原设备配置。请填写回收原因' : '将回收本次租约，保留已有设备配置。请填写回收原因', c.name, {
+    if (op === 'revoke' || op === 'release_reservation') {
+      if (!props.admin) {
+        ElMessage.warning(c.state === 'RESERVED' ? '仅管理员可释放预留' : '仅管理员可紧急回收')
+        return
+      }
+      const { value } = await ElMessageBox.prompt(debugLeaseConfirmText(c), c.state === 'RESERVED' ? '释放预留' : '紧急回收', {
+        confirmButtonText: c.state === 'RESERVED' ? '释放预留' : '紧急回收',
+        cancelButtonText: '取消',
         inputValidator: v => !!v?.trim() && v.length <= 80 || '请输入 1 至 80 个字符',
+        customStyle: { whiteSpace: 'pre-line' },
       })
       Object.assign(data, { device_id: c.device_id, reason: value, confirm: true })
     }
-    await operate(op, data, { release: '已释放', revoke: '已回收', renew: '已续租' }[op])
+    const actual = op === 'release_reservation' ? 'revoke' : op
+    await operate(actual, data, { release: '已释放', revoke: c.state === 'RESERVED' ? '预留已释放' : '已回收', renew: '已续租' }[actual])
   } catch { /* cancelled */ }
+}
+async function cancelReservation(c) {
+  if (c.can_cancel_invitation) {
+    try {
+      await ElMessageBox.confirm(debugLeaseConfirmText(c) + '\n取消后该邀请立即失效。', '取消邀请', {
+        confirmButtonText: '取消邀请', cancelButtonText: '返回', customStyle: { whiteSpace: 'pre-line' },
+      })
+    } catch { return }
+    await operate('cancel_invitation', { device_id: c.device_id, lease_id: c.lease_id }, '已取消邀请')
+    return
+  }
+  await manage('release_reservation', c)
 }
 onMounted(() => {
   refresh()
@@ -574,6 +598,7 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <div v-if="c.state === 'RESERVED'" class="time">剩余认领时间 {{ left(c) }} 分钟</div>
             <p v-if="c.shared && c.state === 'GRANTED'">{{ c.owns_device ? '已借出，释放后可再次使用' : '借用中，设备配置归原所有者' }}</p>
             <p v-if="c.can_cancel_invitation">接收方使用自己的凭据认领，仅获得本次租约。</p>
+            <p v-else-if="c.state === 'RESERVED'">等待认领的预留会占用串口和电源，到期或释放前本机打开对应通道会提示 DEBUG_RESERVED。</p>
             <p v-if="c.masked">DeskSerialHub · 等待指定 Agent 接入</p>
             <p v-else>{{ c.source === 'node' ? 'DeskSerialHub' : 'TRES' }} · {{ c.serial_channels.length }} 路串口 · {{ c.power_channels.length }} 路电源</p>
             <details v-if="!c.masked"><summary>资源详情</summary>
@@ -585,7 +610,11 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           </div>
           <div v-if="!c.masked" class="row tags card-actions">
             <el-button v-if="c.can_copy_invitation" type="primary" :disabled="busy || !left(c)" @click="copy(c)">复制给 Agent</el-button>
-            <el-button v-if="c.can_cancel_invitation" :disabled="busy" @click="operate('cancel_invitation',{device_id:c.device_id,lease_id:c.lease_id},'已取消邀请')">取消邀请</el-button>
+            <el-button v-if="c.can_cancel_invitation" :disabled="busy" @click="cancelReservation(c)">取消邀请</el-button>
+            <el-button v-else-if="c.can_release_reservation" type="warning" :disabled="busy" @click="cancelReservation(c)">释放预留</el-button>
+            <el-tooltip v-else-if="c.state === 'RESERVED' && !admin" content="仅管理员可释放该预留" placement="top">
+              <el-button disabled>释放预留</el-button>
+            </el-tooltip>
             <template v-if="c.owned && c.state === 'IDLE'">
               <el-button type="primary" :disabled="busy || !canReuse(c)" @click="acquire(c,'invite')">复制给 Agent</el-button>
               <el-button :disabled="busy || !canReuse(c)" @click="acquire(c,'apply')">自己申请</el-button>
@@ -610,12 +639,15 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
             <el-button v-if="canEditBinding(c, admin) && !c.owns_device" link type="primary" :disabled="busy" @click="edit(c)">编辑</el-button>
             <el-button v-if="canEditBinding(c, admin) && Date.parse(c.device_expires_at) > now"
               link type="danger" :disabled="busy" @click="forget(c)">删除</el-button>
-            <el-dropdown v-if="!['RELEASING','IDLE'].includes(c.state) && admin" @command="op => manage(op,c)">
+            <el-dropdown v-if="!['RELEASING','IDLE','RESERVED'].includes(c.state) && admin" @command="op => manage(op,c)">
               <el-button text :disabled="busy">更多</el-button>
               <template #dropdown><el-dropdown-menu>
                 <el-dropdown-item v-if="admin" command="revoke">紧急回收</el-dropdown-item>
               </el-dropdown-menu></template>
             </el-dropdown>
+            <el-tooltip v-else-if="!['RELEASING','IDLE','RESERVED'].includes(c.state) && !admin && c.state === 'GRANTED' && !c.owned" content="仅管理员可紧急回收" placement="top">
+              <el-button text disabled>紧急回收</el-button>
+            </el-tooltip>
           </div>
           <el-input v-if="manual && matchesInstruction(c)" type="textarea" readonly :rows="4"
             :model-value="instruction.text" @focus="e => e.target.select()" />
@@ -678,6 +710,9 @@ onUnmounted(() => { open.value = false; clearInterval(timer); version++ })
           <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" type="primary" :disabled="busy" @click="copy(detailCard)">交给同账号 Agent</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" :disabled="busy" @click="manage('renew', detailCard)">续租 30 分钟</el-button>
           <el-button v-if="detailCard.owned && detailCard.state === 'GRANTED'" :disabled="busy" @click="manage('release', detailCard)">释放租约</el-button>
+          <el-button v-if="detailCard.can_cancel_invitation" :disabled="busy" @click="cancelReservation(detailCard)">取消邀请</el-button>
+          <el-button v-else-if="detailCard.can_release_reservation" type="warning" :disabled="busy" @click="cancelReservation(detailCard)">释放预留</el-button>
+          <el-button v-else-if="admin && !['RELEASING','IDLE','RESERVED'].includes(detailCard.state)" type="danger" :disabled="busy" @click="manage('revoke', detailCard)">紧急回收</el-button>
           <el-button v-if="canEditBinding(detailCard, admin)" :disabled="busy" @click="edit(detailCard)">编辑</el-button>
         </template>
       </template>

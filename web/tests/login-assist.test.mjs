@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { phoneBrowser, scanLink, scanValue } from '../src/loginAssist.js'
+import { loginDigits, phoneBrowser, scanLink, scanValue } from '../src/loginAssist.js'
 
 test('Windows stays desktop regardless of screen width or touch support', () => {
   for (const ua of ['Windows NT 10.0; Win64; x64', 'Windows Phone 10.0 Android Mobile', 'Macintosh', 'Linux']) {
@@ -33,4 +33,11 @@ test('QR opens the same TRES base without copying the current route or query', (
     'https://host/?assist=1#scan=123456', 'javascript:x?assist=1#scan=' + scan]) {
     assert.equal(scanValue(bad), null)
   }
+})
+
+test('phone login preserves zeros and accepts full-width digits and pasted groups', () => {
+  assert.equal(loginDigits('０01 ２３４'), '001234')
+  assert.equal(loginDigits('012-345'), '012345')
+  assert.equal(loginDigits('1234567'), '1234567')
+  assert.equal(loginDigits('123a456'), '123a456')
 })

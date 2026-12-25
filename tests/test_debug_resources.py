@@ -358,9 +358,11 @@ def test_zero_input_node_and_web_cards(session, setup_debug, db, client):
     assert public["masked"] and not public["power_channels"]
     assert group["device_id"] not in str(public) and group["name"] not in str(public)
     (card,) = debug.catalog(session, auth, management=True)["cards"]
+    reserved = debug.active(session).one()
     assert (
         not card["owned"]
-        and "lease_id" not in card
+        and card["lease_id"] == reserved.lease_id
+        and card["can_release_reservation"]
         and group["claim_code"] not in str(card)
     )
     client.cookies.update(_cookie(db, True))
@@ -718,7 +720,9 @@ def test_virtual_scheduling_visibility_and_release(session, setup_debug, client,
         return [r for r in leases(identity, session) if r.get("virtual")]
 
     client.cookies.update(_cookie(db, True))
-    assert not [r for r in client.get("/api/leases").json() if r.get("virtual")]
+    reserved, = [r for r in client.get("/api/leases").json() if r.get("virtual")]
+    assert reserved["device_id"] == did and reserved["state"] == "RESERVED" and reserved["origin"] == "node"
+    assert reserved["lease_id"] and reserved["coms"] and reserved["coms"][0].get("node_name")
     assert client.get("/api/debug/releasing").json() == []
     assert not visible(owner)
     grant = debug.claim(session, auth, did, pending["claim_code"], "TestAgent/1")
@@ -992,14 +996,16 @@ def test_schedule_retry_keeps_guard_and_cannot_release_new_lease(session, setup_
         raise DomainError("SERIAL_UNREACHABLE", "timeout")
 
     monkeypatch.setattr(lease_serial, "_post", offline)
-    assert client.post(url).json() == {"ok": False, "state": "RELEASING"}
+    releasing = client.post(url).json()
+    assert releasing["ok"] is False and releasing["state"] == "RELEASING"
     assert all(r["lease_id"] != lid for r in client.get("/api/leases").json())
     row, = client.get("/api/debug/releasing").json()
     assert row["lease_id"] == lid and row["release_since"] and "endpoint" not in str(row)
     session.expire_all()
     assert ids[0] not in debug._ids(debug.catalog(session, auth)["resources"])
     monkeypatch.setattr(lease_serial, "_post", lambda *a, **kw: {"released": True, "protected": True})
-    assert client.post(url).json() == {"ok": True, "state": "FORCED"}
+    forced = client.post(url).json()
+    assert forced["ok"] is True and forced["state"] == "FORCED"
     assert client.get("/api/debug/releasing").json() == []
     session.expire_all()
     later = debug.apply(session, auth, ids, purpose="qmflash")["lease"]
@@ -1449,3 +1455,100 @@ def test_virtual_ids_short_and_direct_apply(session, setup_debug):
     assert again["lease_id"].startswith("DL-") and len(again["lease_id"]) == 12
     assert again["lease_id"] != lid
     debug.release(session, owner, again["lease_id"])
+
+
+def test_force_release_node_reserved_sends_guard_release(session, setup_debug, client, db, monkeypatch):
+    from app.models import AuditEvent
+
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:2])
+    calls = []
+
+    def post(_node, payload, **_kw):
+        calls.append(dict(payload))
+        return {"protected": True, "released": True}
+
+    monkeypatch.setattr(lease_serial, "_post", post)
+    pending = debug.node_catalog(session, node["node_token"], dict(resource_ids=ids))
+    lease = debug.active(session).one()
+    assert lease.state == "RESERVED" and lease.origin == "node"
+    card, = debug.catalog(session, auth, management=True)["cards"]
+    assert card["lease_id"] == lease.lease_id and card["can_release_reservation"]
+    client.cookies.update(_cookie(db, True))
+    listed, = [r for r in client.get("/api/leases").json() if r.get("virtual")]
+    assert listed["lease_id"] == lease.lease_id and listed["state"] == "RESERVED"
+    result = client.post(f"/api/leases/{lease.lease_id}/force-release?reason=release-reserved")
+    assert result.status_code == 200, result.text
+    assert result.json()["ok"] is True and result.json()["state"] == "FORCED"
+    assert any(p.get("op") == "release" and p.get("lease_id") == lease.lease_id for p in calls)
+    session.expire_all()
+    assert session.get(DebugLease, lease.lease_id).state == "FORCED"
+    event = session.query(AuditEvent).filter_by(action="debug_emergency", lease_id=lease.lease_id).one()
+    assert event.device_id == pending["device_id"]
+    assert event.detail["origin"] == "node" and event.detail["nodes"]
+    assert event.detail["resources"]
+    forced = session.query(AuditEvent).filter_by(action="debug_forced", lease_id=lease.lease_id).one()
+    assert forced.device_id == pending["device_id"]
+
+
+def test_force_release_reserved_failure_retries(session, setup_debug, monkeypatch):
+    from app.models import AuditEvent
+
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:1])
+    debug.node_catalog(session, node["node_token"], dict(resource_ids=ids))
+    lease = debug.active(session).one()
+    lid = lease.lease_id
+
+    def offline(_node, payload, **_kw):
+        if payload.get("op") == "release":
+            raise DomainError("SERIAL_UNREACHABLE", "timeout")
+        return {"protected": True}
+
+    monkeypatch.setattr(lease_serial, "_post", offline)
+    first = debug.force_release(session, auth, lease.device_id, "hold", True, expected_lease_id=lid)
+    assert first["ok"] is False and first["state"] == "RELEASING"
+    session.expire_all()
+    row = session.get(DebugLease, lid)
+    assert row.state == "RELEASING" and any(r.get("release_pending") for r in row.resources)
+    event = session.query(AuditEvent).filter_by(action="debug_emergency", lease_id=lid).one()
+    assert event.detail["error"] == "endpoint_unconfirmed" and event.detail["ok"] is False
+    monkeypatch.setattr(lease_serial, "_post", lambda *a, **k: {"protected": True, "released": True})
+    retry = debug.force_lease(session, auth, lid, "retry")
+    assert retry["ok"] is True and retry["state"] == "FORCED"
+    session.expire_all()
+    assert session.get(DebugLease, lid).state == "FORCED"
+    retry_event = session.query(AuditEvent).filter_by(action="debug_release_retry", lease_id=lid).one()
+    assert retry_event.detail["ok"] is True
+
+
+def test_force_release_idle_and_missing_are_explicit(session, setup_debug, client, db):
+    node, auth = setup_debug
+    ids = debug._ids(debug.catalog(session, auth)["resources"][:1])
+    debug.node_catalog(session, node["node_token"], dict(resource_ids=ids))
+    lease = debug.active(session).one()
+    lid = lease.lease_id
+    assert debug.force_lease(session, auth, lid, "first")["state"] == "FORCED"
+    again = debug.force_lease(session, auth, lid, "again")
+    assert again == dict(ok=True, state="FORCED", idempotent=True, lease_id=lid)
+    lease.expires_at = utcnow() - timedelta(seconds=1)
+    session.commit()
+    debug.sweep(session)
+    # sweep does not rewrite an already forced lease; simulate an expired reservation separately.
+    other = debug.node_catalog(session, node["node_token"], dict(resource_ids=ids))
+    expired = debug.active(session).one()
+    expired.expires_at = utcnow() - timedelta(seconds=1)
+    session.commit()
+    debug.sweep(session)
+    session.expire_all()
+    done = debug.force_lease(session, auth, expired.lease_id, "late")
+    assert done["ok"] is True and done["state"] == "EXPIRED" and done["idempotent"] is True
+    client.cookies.update(_cookie(db, True))
+    missing = client.post("/api/leases/DL-missing01/force-release?reason=gone")
+    assert missing.status_code == 404
+    released = client.post(f"/api/leases/{lid}/force-release?reason=again")
+    assert released.status_code == 200 and released.json()["state"] == "FORCED"
+    revoke = client.post("/api/debug/revoke", json=dict(
+        device_id=other["device_id"], lease_id=expired.lease_id, reason="late", confirm=True,
+    ))
+    assert revoke.status_code == 200 and revoke.json()["state"] == "EXPIRED"

@@ -45,3 +45,9 @@ export async function assist(path, data) {
   }
   return result
 }
+
+// Preserve the native input and caret while an IME is composing. Codes are strings.
+export function loginDigits(raw) {
+  return raw.replace(/[０-９]/g, d => String(d.charCodeAt(0) - 0xff10))
+    .replace(/[\s-]/g, '')
+}

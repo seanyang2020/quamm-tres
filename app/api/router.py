@@ -1144,7 +1144,7 @@ def _debug_occupancy(session: Session, identity: web_auth.WebIdentity, *, releas
         .outerjoin(Principal, Principal.id == DebugLease.principal_id)
         .outerjoin(Credential, Credential.id == DebugLease.credential_id)
         .filter(DebugLease.state == "RELEASING" if releasing else
-                DebugLease.state.in_((LeaseState.GRANTED, LeaseState.EXPIRING)))
+                DebugLease.state.in_((LeaseState.GRANTED, LeaseState.EXPIRING, LeaseState.RESERVED)))
         .order_by(DebugLease.created_at.desc())
     )
     if not releasing:
@@ -1168,9 +1168,9 @@ def _debug_occupancy(session: Session, identity: web_auth.WebIdentity, *, releas
             "expires_at": _iso(lease.expires_at),
             "agent_label": cred.agent_label if cred and lease.origin == "agent" else None,
             "origin": lease.origin,
-            "coms": [{k: r.get(k) for k in ("com", "slot", "role", "baud", "node_name")}
+            "coms": [{k: r.get(k) for k in ("com", "slot", "role", "baud", "node_name", "node_id", "node_ip")}
                      for r in rows if r["kind"] == SERIAL],
-            "powercom": [{k: r.get(k) for k in ("power_dev", "channel", "label", "node_name")}
+            "powercom": [{k: r.get(k) for k in ("power_dev", "channel", "label", "node_name", "node_id", "node_ip")}
                          for r in rows if r["kind"] == POWER],
         }
 
@@ -1315,6 +1315,11 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
                                        operation[7:], payload.get("minutes"), **changes)
         if operation == "cancel_invitation":
             return debug.cancel_invitation(session, auth, payload.get("device_id"), lid)
+        if operation == "release_reservation":
+            return debug.force_release(
+                session, auth, payload.get("device_id"), payload.get("reason"),
+                payload.get("confirm"), expected_lease_id=lid or payload.get("lease_id"),
+            )
         if operation == "invite":
             response.headers["Cache-Control"] = "no-store"
             return debug.apply(session, auth, device_id=payload.get("device_id"), web=True,
@@ -1327,8 +1332,12 @@ def debug_operate(operation: str, response: Response, payload: dict = Body(...),
             return debug.claim(session, auth, payload.get("device_id"), payload.get("claim_code"),
                                minutes=payload.get("minutes"), web=True)
         if operation == "revoke":
-            return debug.force_release(session, auth, payload.get("device_id"), payload.get("reason"),
-                                       payload.get("confirm"), expected_lease_id=payload.get("lease_id"))
+            lid = payload.get("lease_id")
+            return debug.force_release(
+                session, auth, payload.get("device_id"), payload.get("reason"),
+                payload.get("confirm"),
+                expected_lease_id=lid if isinstance(lid, str) and lid.startswith("DL-") else None,
+            )
         if operation == "apply":
             return debug.apply(session, auth, payload.get("resource_ids"), payload.get("device_id"),
                                payload.get("purpose"), payload.get("minutes"), web=True,
@@ -1442,6 +1451,8 @@ def force_release(
             return debug.force_lease(session, auth, lease_id, reason)
         return leasing.force_release(session, auth, lease_id, reason)
     except catalog.DomainError as e:
+        if lease_id.startswith("DL-"):
+            raise _domain_http(e)
         raise HTTPException(status_code=400, detail=e.message)
 
 

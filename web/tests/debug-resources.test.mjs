@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   bindingHint, canEditBinding, canReuseCard, claimInstruction, conflictBindingHint,
-  creationPayload, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor,
+  creationPayload, debugLeaseActionLabel, debugLeaseConfirmText, deviceEditPayload, editPool, filterEditPool, idsChanged, idleTcpTarget, labelsFor,
   locateBoundCard, lookupPool, nodeOptions, otherBoundPower, parseCatalog, powerCount, resourceLabel, resourceLocked,
   rolesFor, sections,
 } from '../src/debug-resources.mjs'
@@ -168,4 +168,21 @@ test('editor explains other bindings on this strip without offering them for sel
   assert.equal(bindingHint(other, []), '已绑定到 COM3')
   assert.deepEqual(otherBoundPower([rows[0]], bound, 'me'), [])
   assert.deepEqual(editPool([current], []), [current])
+})
+
+test('force-release confirmation names the exact reserved lease and resources', () => {
+  const row = {
+    display_name: 'QUAMING-DT28 · COM20', device_id: 'DBG-433e7f6fa7', lease_id: 'DL-72def5d33',
+    state: 'RESERVED', origin: 'node',
+    coms: [{ node_name: 'QUAMING-DT28', node_ip: '172.16.10.28', com: 'COM20' }],
+    powercom: [{ node_name: 'QUAMING-DT28', node_ip: '172.16.10.28', power_dev: 'bull1', channel: 2 }],
+  }
+  assert.equal(debugLeaseActionLabel(row), '释放预留')
+  const text = debugLeaseConfirmText(row)
+  for (const part of ['QUAMING-DT28 · COM20', 'DBG-433e7f6fa7', '172.16.10.28', 'COM20', 'bull1 CH2',
+    'DL-72def5d33', 'RESERVED', 'node', '取消该预留']) {
+    assert.match(text, new RegExp(part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+  assert.equal(debugLeaseActionLabel({ state: 'GRANTED' }), '强制回收')
+  assert.equal(debugLeaseActionLabel({ state: 'RELEASING' }, true), '重试释放')
 })

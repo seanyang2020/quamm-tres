@@ -6,7 +6,7 @@ const assert = require('node:assert/strict')
 // 浏览器回归：虚拟设备列表卡片保持紧凑等高、编号统一；点击设备 ID 进入设备卡片后才展示可操作能力卡片
 // （PowerCom 状态/开关、TCP COM 浏览器打开）。
 // 运行：NODE_PATH=<含 playwright-core 的 node_modules> CHROME=/bin/google-chrome node web/tests/debug-cards.browser.cjs
-const dist = path.resolve(__dirname, '../dist')
+const dist = process.env.TRES_TEST_DIST || path.resolve(__dirname, '../dist')
 const FULL_DEVICE = 'DBG-0123456789abcdef0123'
 const FULL_LEASE = 'DL-abcdef0123456789abcd'
 const cards = [

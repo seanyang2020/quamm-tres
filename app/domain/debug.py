@@ -273,10 +273,11 @@ def _send_guard(session, lease, release=False, *, force_target=None, pending=Non
                         confirmed = False
                     elif pending is not None:
                         pending.discard(nid)
-            except DomainError:
+            except DomainError as exc:
                 confirmed = False
                 logging.getLogger(__name__).warning(
-                    "debug release deferred to endpoint expiry: %s", nid
+                    "debug release deferred lease=%s node=%s code=%s",
+                    lease.lease_id, nid, getattr(exc, "code", ""),
                 )
             continue
         items = []
@@ -696,12 +697,21 @@ def copy_invitation(session, auth, device_id):
 
 
 def cancel_invitation(session, auth, device_id, lease_id):
+    if auth.is_admin:
+        require(isinstance(device_id, str) and isinstance(lease_id, str),
+                "邀请已变化或已被认领，请刷新")
+        lease = _locked(session, lease_id)
+        require(lease.device_id == device_id and lease.state == LeaseState.RESERVED,
+                "邀请已变化或已被认领，请刷新")
+        _close(session, lease, auth.email, LeaseState.RELEASED)
+        session.commit()
+        return dict(ok=True, state=lease.state, lease_id=lease.lease_id)
     _, lease = debug_device.locked(session, auth, device_id)
     require(lease.lease_id == lease_id and lease.state == LeaseState.RESERVED
             and lease.origin == "invite", "邀请已变化或已被认领，请刷新")
     _close(session, lease, auth.email, LeaseState.RELEASED)
     session.commit()
-    return dict(ok=True, state=lease.state)
+    return dict(ok=True, state=lease.state, lease_id=lease.lease_id)
 
 
 def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web=False):
@@ -762,16 +772,54 @@ def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web
     return grant(session, lease)
 
 
+def _lease_trace(lease):
+    rows = lease.resources or []
+    nodes, seen, resources = [], set(), []
+    for row in rows:
+        nid = row.get("node_id")
+        if nid and nid not in seen:
+            seen.add(nid)
+            nodes.append(dict(
+                node_id=nid, node_name=row.get("node_name"), node_ip=row.get("node_ip"),
+            ))
+        item = dict(kind=row.get("kind"), key=row.get("key") or row.get("com"), node_id=nid)
+        if row.get("kind") == POWER:
+            item.update(power_dev=row.get("power_dev"), channel=row.get("channel"))
+        resources.append(item)
+    return dict(
+        device_id=lease.device_id,
+        device_name=(rows[0].get("device_name") if rows else None),
+        origin=lease.origin,
+        nodes=nodes,
+        resources=resources,
+    )
+
+
 def force_release(session, auth, device_id, reason, confirm=False, *, expected_lease_id=None):
     require(auth.is_admin and confirm is True, "仅管理员确认后可回收", "FORBIDDEN")
     require(isinstance(reason, str) and reason.strip(), "请填写回收原因", "BAD_PARAM")
+    if expected_lease_id is not None:
+        require(
+            isinstance(expected_lease_id, str) and expected_lease_id.startswith("DL-"),
+            "无效调试租约编号",
+            "BAD_PARAM",
+        )
+        if isinstance(device_id, str):
+            row = session.query(DebugLease).filter(
+                DebugLease.device_id == device_id, DebugLease.state.in_(debug_device.BUSY)
+            ).first()
+            if row is None:
+                lease = session.get(DebugLease, expected_lease_id)
+                require(lease and lease.device_id == device_id, "未找到设备", "NOT_FOUND")
+                return force_lease(session, auth, lease.lease_id, reason)
+            require(row.lease_id == expected_lease_id, "租约已变化，请刷新后再操作")
+            return force_lease(session, auth, row.lease_id, reason)
+        return force_lease(session, auth, expected_lease_id, reason)
     require(isinstance(device_id, str), "无效设备编号", "BAD_PARAM")
     row = session.query(DebugLease).filter(
         DebugLease.device_id == device_id, DebugLease.state.in_(debug_device.BUSY)
     ).first()
     require(row, "未找到设备", "NOT_FOUND")
-    require(expected_lease_id is None or expected_lease_id == row.lease_id,
-            "租约已变化，请刷新后再操作")
     return force_lease(session, auth, row.lease_id, reason)
 
 
@@ -780,21 +828,39 @@ def force_lease(session, auth, lid, reason):
     require(auth.is_admin, "仅管理员可回收", "FORBIDDEN")
     require(isinstance(reason, str) and reason.strip(), "请填写回收原因", "BAD_PARAM")
     lease = _locked(session, lid)
+    trace = _lease_trace(lease)
     if lease.state in debug_device.IDLE:
-        return dict(ok=True, state=lease.state)
+        audit.record(
+            session,
+            actor=auth.email,
+            action="debug_emergency",
+            device_id=lease.device_id,
+            lease_id=lease.lease_id,
+            detail=dict(reason=reason[:256], idempotent=True, result_state=lease.state, **trace),
+        )
+        session.commit()
+        return dict(ok=True, state=lease.state, idempotent=True, lease_id=lease.lease_id)
     require(lease.state in debug_device.BUSY, "租约状态已变化")
     retry = lease.state == "RELEASING"
+    from_state = lease.state
+    target = lease.resources[0]["release_state"] if retry else LeaseState.FORCED
+    _close(session, lease, auth.email, target)
+    ok = lease.state != "RELEASING"
+    detail = dict(
+        reason=reason[:256], from_state=from_state, result_state=lease.state, ok=ok, **trace,
+    )
+    if not ok:
+        detail.update(error="endpoint_unconfirmed", release_pending=True)
     audit.record(
         session,
         actor=auth.email,
         action="debug_release_retry" if retry else "debug_emergency",
+        device_id=lease.device_id,
         lease_id=lease.lease_id,
-        detail={"reason": reason[:256]},
+        detail=detail,
     )
-    target = lease.resources[0]["release_state"] if retry else LeaseState.FORCED
-    _close(session, lease, auth.email, target)
     session.commit()
-    return dict(ok=lease.state != "RELEASING", state=lease.state)
+    return dict(ok=ok, state=lease.state, lease_id=lease.lease_id)
 
 
 def active(session):
@@ -914,8 +980,11 @@ def catalog(session, auth, node_id=None, *, management=False):
             )
             if profile:
                 card["device_expires_at"] = profile.expires_at.isoformat() + "Z"
+            card["can_release_reservation"] = bool(
+                auth.is_admin and lease.state == LeaseState.RESERVED
+            )
             if not mine_lease:
-                if not card["can_cancel_invitation"]:
+                if not auth.is_admin and not card["can_cancel_invitation"]:
                     card.pop("lease_id", None)
                 for row in card["serial_channels"] + card["power_channels"]:
                     row.pop("lease_id", None)
@@ -925,8 +994,10 @@ def catalog(session, auth, node_id=None, *, management=False):
                 result["managed"].append(
                     dict(
                         device_id=lease.device_id,
+                        lease_id=lease.lease_id,
                         name=invite.name,
                         node_id=invite.node_id,
+                        origin=lease.origin,
                         state=lease.state,
                         expires_at=lease.expires_at.isoformat() + "Z",
                     )
@@ -945,8 +1016,14 @@ def _event(session, lease, actor, action):
         session,
         actor=actor,
         action="debug_" + action,
+        device_id=lease.device_id,
         lease_id=lease.lease_id,
-        detail={"debug_device": lease.device_id, "resources": _ids(lease.resources)},
+        detail={
+            "debug_device": lease.device_id,
+            "resources": _ids(lease.resources),
+            "origin": lease.origin,
+            "state": lease.state,
+        },
     )
 
 

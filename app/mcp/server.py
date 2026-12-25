@@ -1159,6 +1159,9 @@ def res_admin(
         if action == "force_release":
             if not lease_id:
                 return {"error": "MISSING_FIELD", "message": "force_release 需要 lease_id"}
+            if str(lease_id).startswith("DL-"):
+                from app.domain import debug
+                return debug.force_lease(session, auth, lease_id, reason or "管理员强制回收")
             return leasing.force_release(session, auth, lease_id, reason or "管理员强制回收")
         if action == "revoke_credential":
             if credential_id is None:

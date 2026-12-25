@@ -1,6 +1,6 @@
 <script setup>
-import { ref, nextTick, onMounted, onUnmounted } from 'vue'
-import { assist, scanValue } from './loginAssist.js'
+import { computed, ref, nextTick, onMounted, onUnmounted } from 'vue'
+import { assist, loginDigits, scanValue } from './loginAssist.js'
 
 const emit = defineEmits(['link-read'])
 const props = defineProps({ email: String, role: String, fromLink: Boolean })
@@ -21,6 +21,12 @@ onMounted(() => {
 })
 const modal = ref(), video = ref(), album = ref(), mode = ref(''), error = ref('')
 const pending = ref(null), hours = ref(1), code = ref(''), busy = ref(false)
+const digits = computed(() => loginDigits(code.value))
+const validCode = computed(() => /^[0-9]{6}$/.test(digits.value))
+const cameraHint = ref(''), capture = ref()
+function submitNumber() {
+  if (validCode.value && mode.value === 'number') lookup(digits.value)
+}
 const sessions = ref([]), left = ref(0)
 let stream, frame, timer, epoch = 0
 function stop() {
@@ -33,6 +39,7 @@ function stop() {
 function change(page) {
   stop()
   mode.value = page
+  cameraHint.value = ''
   error.value = ''
   busy.value = false
 }
@@ -95,8 +102,9 @@ async function camera() {
   change('camera')
   const current = epoch
   if (!navigator.mediaDevices?.getUserMedia) {
-    change('number')
-    error.value = '当前浏览器无法使用相机。可直接输入电脑上的六位码，或从相册识别。'
+    cameraHint.value = window.isSecureContext
+      ? '浏览器不支持实时扫码。请拍摄电脑登录二维码或从相册选择。'
+      : '当前连接不支持实时扫码。请拍摄电脑登录二维码，或在可信 HTTPS 页面打开。'
     return
   }
   try {
@@ -119,15 +127,17 @@ async function camera() {
     tick()
   } catch {
     if (current !== epoch) return
-    change('number')
-    error.value = '无法打开相机，可允许相机权限后重试，或输入六位码。'
+    stop()
+    cameraHint.value = '无法打开相机。请检查相机权限，或拍照、从相册选择二维码。'
   }
 }
 async function fromAlbum(event) {
   const file = event.target.files[0]
   if (!file) return
   event.target.value = ''
-  change('number')
+  const usingCamera = mode.value === 'camera'
+  change(mode.value)
+  if (usingCamera) cameraHint.value = '可重新拍照或从相册选择二维码。'
   busy.value = true
   const current = epoch
   const url = URL.createObjectURL(file)
@@ -168,7 +178,8 @@ async function manage(id) {
 }
 function open() {
   modal.value.showModal()
-  camera()
+  if (navigator.mediaDevices?.getUserMedia) camera()
+  else change('number')
 }
 </script>
 
@@ -189,14 +200,25 @@ function open() {
         <button :class="{on:mode==='number'}" @click="change('number')">数字码</button>
       </nav>
       <template v-if="mode==='camera'">
-        <div class="lens"><video ref="video" muted autoplay playsinline></video></div>
-        <p>扫描 TRES 登录页或 QMFlash 的二维码</p>
+        <template v-if="cameraHint">
+          <p role="status">{{ cameraHint }}</p>
+          <button class="primary" :disabled="busy" @click="capture.click()">拍照识别二维码</button>
+          <input hidden type="file" capture="environment" accept="image/*" ref="capture" @change="fromAlbum">
+          <button class="link" :disabled="busy" @click="camera">重试实时扫码</button>
+        </template>
+        <template v-else>
+          <div class="lens"><video ref="video" muted autoplay playsinline></video></div>
+          <p>扫描 TRES 电脑登录页的二维码</p>
+        </template>
       </template>
-      <form v-else @submit.prevent="lookup(code)">
-        <p>输入 TRES 登录页或 QMFlash 的 6 位数字码</p>
-        <input aria-label="六位数字码" type="text" inputmode="numeric" autocomplete="off" placeholder="000 000"
-          :value="code" @input="code = $event.target.value.replace(/\D/g,'').slice(0,6); $event.target.value = code">
-        <button class="primary" :disabled="code.length!==6 || busy">下一步</button>
+      <form v-else @submit.prevent="submitNumber">
+        <p>输入 TRES 电脑登录页的 6 位数字码</p>
+        <input v-model="code" aria-label="六位数字码" aria-describedby="assist-digits"
+          type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32"
+          autocorrect="off" :spellcheck="false" placeholder="6 位数字" :readonly="busy" @input="error = ''">
+        <small id="assist-digits" role="status">{{ /[^0-9]/.test(digits) || digits.length > 6
+          ? '请输入恰好 6 位数字' : '已输入 ' + digits.length + ' / 6 位' }}</small>
+        <button class="primary" :disabled="!validCode || busy">下一步</button>
       </form>
       <input hidden type="file" ref="album" accept="image/*" @change="fromAlbum">
       <button class="link" :disabled="busy" @click="album.click()">从相册识别</button>
@@ -247,6 +269,7 @@ video{width:100%;height:100%;object-fit:cover}
 p{font-size:14px;color:#566a82}
 .assist .primary{display:block;width:100%;color:white;background:#1662cd;font-weight:600;margin-top:14px}
 button:disabled{opacity:.5}
+#assist-digits{display:block;margin-top:6px;color:#52647a}
 input[type=text]{width:100%;box-sizing:border-box;padding:14px;border:1px solid #a6bcd5;border-radius:10px;text-align:center;letter-spacing:6px;font:600 26px monospace;color:#23496e}
 .match{background:#edf6ff;color:#315983;border-radius:14px;padding:14px}
 strong{display:block;letter-spacing:7px;font:700 44px/1.45 monospace;color:#1355aa}

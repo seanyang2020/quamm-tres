@@ -41,3 +41,5 @@ fi
 
 echo "== 浏览器布局回归：虚拟设备卡片"
 NODE_PATH="$NODE_MODULES_DIR" CHROME="$CHROME" node web/tests/debug-cards.browser.cjs
+echo "== 浏览器回归：手机登录协助"
+NODE_PATH="$NODE_MODULES_DIR" CHROME="$CHROME" node web/tests/phone-assist.browser.cjs

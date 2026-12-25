@@ -217,3 +217,64 @@ export function conflictBindingHint(detail, bound, cards) {
   }
   return ''
 }
+
+export function leaseOriginText(origin) {
+  const o = String(origin || '').trim().toLowerCase()
+  if (o === 'web' || o === 'web_admin') return 'Web'
+  if (o === 'agent') return 'Agent'
+  if (o === 'node') return '端侧'
+  if (o === 'invite') return '邀请'
+  return o || '—'
+}
+
+function channelRows(row) {
+  return [...(row?.serial_channels || row?.coms || []), ...(row?.power_channels || row?.powercom || [])]
+}
+
+export function debugLeaseNodeSummary(row) {
+  const seen = []
+  for (const r of channelRows(row)) {
+    const text = [r.node_name || r.node_id, r.node_ip].filter(Boolean).join(' · ')
+    if (text && !seen.includes(text)) seen.push(text)
+  }
+  return seen.join('；') || '—'
+}
+
+export function debugLeaseChannelSummary(row) {
+  const serial = (row?.serial_channels || row?.coms || []).map((r) => {
+    const com = r.com || r.key || (r.slot != null ? 'slot' + r.slot : '')
+    return [r.node_name || r.node_id, com].filter(Boolean).join(' ')
+  })
+  const power = (row?.power_channels || row?.powercom || []).map((r) => {
+    const ch = r.channel != null ? ' CH' + r.channel : ''
+    return [r.node_name || r.node_id, (r.power_dev || r.key || '') + ch].filter(Boolean).join(' ')
+  })
+  return [...serial, ...power].filter(Boolean).join('；') || '—'
+}
+
+export function debugLeaseActionLabel(row, retry = false) {
+  if (retry || row?.state === 'RELEASING') return '重试释放'
+  if (row?.state === 'RESERVED') return '释放预留'
+  return '强制回收'
+}
+
+export function debugLeaseConfirmText(row, { retry = false } = {}) {
+  const reserved = row?.state === 'RESERVED'
+  const action = debugLeaseActionLabel(row, retry)
+  const hint = retry
+    ? '仅向该租约重发释放请求。端侧未确认时会继续保护资源。'
+    : reserved
+      ? '将取消该预留并通知端侧释放保护，资源随后可再次分配。'
+      : '将强制回收该租约并通知端侧释放保护。'
+  return [
+    hint,
+    '设备：' + (row?.display_name || row?.name || '—'),
+    '设备 ID：' + (row?.device_id || '—'),
+    '节点：' + debugLeaseNodeSummary(row),
+    '资源：' + debugLeaseChannelSummary(row),
+    '租约：' + (row?.lease_id || '—'),
+    '状态：' + (row?.state || '—'),
+    '来源：' + leaseOriginText(row?.origin) + (row?.origin ? ' (' + row.origin + ')' : ''),
+    '请填写' + action + '原因',
+  ].join('\n')
+}

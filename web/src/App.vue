@@ -50,6 +50,14 @@ import {
   isDeviceLeased,
   sortAssociationOptions,
 } from './wirelogAssociation.js'
+import { debugLeaseActionLabel, debugLeaseConfirmText } from './debug-resources.mjs'
+import {
+  parseTresRoute,
+  buildTresHash,
+  planHistoryWrite,
+  routeFromPageKey,
+  hashesEquivalent,
+} from './tresRoute.mjs'
 
 const pages = [
   { key: 'devices', label: '设备中心' },
@@ -355,6 +363,14 @@ const emptyDetailText = computed(() => {
   }
   return `${detailTitle.value} 暂无设备`
 })
+function currentDevicesStatus() {
+  if (selectedDeviceType.value === ALL_DEVICES) {
+    if (statsFilter.value === 'online') return 'online'
+    if (detailStatusTab.value && detailStatusTab.value !== 'all') return detailStatusTab.value
+    return 'all'
+  }
+  return detailStatusTab.value || 'all'
+}
 function showAllInDetail() {
   detailStatusTab.value = 'all'
   statsFilter.value = selectedDeviceType.value === ALL_DEVICES ? 'all' : null
@@ -362,6 +378,13 @@ function showAllInDetail() {
   detailOsKindFilter.value = 'all'
   detailFwFamilyFilter.value = 'all'
   detailPage.value = 1
+  if (selectedDeviceType.value) {
+    navigateAppRoute({
+      page: 'devices',
+      deviceType: selectedDeviceType.value,
+      status: 'all',
+    }, { replace: true, skipLoad: true })
+  }
 }
 
 function osKindTagType(kind) {
@@ -481,7 +504,7 @@ async function probeOsOne(row) {
 
 function openDeviceDetail(type, status = 'all') {
   selectedDeviceType.value = type
-  detailStatusTab.value = status
+  detailStatusTab.value = (status === 'online') ? 'all' : status
   deviceSearch.value = ''
   detailOsKindFilter.value = 'all'
   detailFwFamilyFilter.value = 'all'
@@ -491,6 +514,11 @@ function openDeviceDetail(type, status = 'all') {
   } else {
     statsFilter.value = null
   }
+  navigateAppRoute({
+    page: 'devices',
+    deviceType: type,
+    status: status || 'all',
+  }, { skipLoad: true })
 }
 function openDeviceType(type) { openDeviceDetail(type, 'all') }
 /** 顶部统计卡：再点同一卡取消筛选，回到概况 */
@@ -501,6 +529,7 @@ function toggleStatsFilter(key) {
     detailStatusTab.value = 'all'
     deviceSearch.value = ''
     detailPage.value = 1
+    navigateAppRoute({ page: 'devices', deviceType: null, status: 'all' }, { skipLoad: true })
     return
   }
   statsFilter.value = key
@@ -508,19 +537,33 @@ function toggleStatsFilter(key) {
   deviceSearch.value = ''
   detailPage.value = 1
   detailStatusTab.value = (key === 'all' || key === 'online') ? 'all' : key
+  navigateAppRoute({
+    page: 'devices',
+    deviceType: ALL_DEVICES,
+    status: key || 'all',
+  }, { skipLoad: true })
 }
 function openOverviewStat(status) { toggleStatsFilter(status) }
 function onDetailStatusTabChange(name) {
   if (selectedDeviceType.value !== ALL_DEVICES) {
     statsFilter.value = null
-    return
+  } else {
+    statsFilter.value = name === 'all' ? 'all' : name
   }
-  statsFilter.value = name === 'all' ? 'all' : name
+  if (!selectedDeviceType.value) return
+  const next = {
+    page: 'devices',
+    deviceType: selectedDeviceType.value,
+    status: currentDevicesStatus(),
+  }
+  if (hashesEquivalent(window.location.hash, buildTresHash(next))) return
+  navigateAppRoute(next, { replace: true, skipLoad: true })
 }
 function backToOverview() {
   selectedDeviceType.value = null
   statsFilter.value = null
   detailStatusTab.value = 'all'
+  navigateAppRoute({ page: 'devices', deviceType: null, status: 'all' }, { skipLoad: true })
 }
 
 const leases = ref([])
@@ -1812,6 +1855,27 @@ function goDevices() {
   detailPage.value = 1
   statsFilter.value = null
 }
+function applyDevicesRouteState(route) {
+  const type = route && route.deviceType ? route.deviceType : null
+  const status = (route && route.status) || 'all'
+  selectedDeviceType.value = type
+  deviceSearch.value = type ? deviceSearch.value : ''
+  if (!type) {
+    detailOsKindFilter.value = 'all'
+    detailFwFamilyFilter.value = 'all'
+    detailStatusTab.value = 'all'
+    detailPage.value = 1
+    statsFilter.value = null
+    return
+  }
+  if (type === ALL_DEVICES) {
+    statsFilter.value = status === 'all' ? 'all' : status
+    detailStatusTab.value = (status === 'all' || status === 'online') ? 'all' : status
+  } else {
+    statsFilter.value = null
+    detailStatusTab.value = status === 'online' ? 'all' : status
+  }
+}
 function applyProductChip(typeCode) {
   if (!typeCode) return
   openDeviceDetail(typeCode, 'all')
@@ -1850,13 +1914,18 @@ async function triggerPatrolNow() {
     await Promise.all([loadDashboard(), loadDevices()])
   } catch (e) { ElMessage.error(e.message) } finally { patrolBusy.value = false }
 }
+function currentCtrlresExtra() {
+  const parsed = parseTresRoute(window.location.hash, window.location.pathname)
+  if (parsed.page === 'ctrlres') return parsed.extraQuery || {}
+  return {}
+}
 function syncCtrlresHash() {
   if (active.value !== 'ctrlres') return
-  const want = ctrlresCard.value === 'powerres' ? '#/ctrlres?card=powerres'
-    : ctrlresCard.value === 'settings' ? '#/ctrlres?card=settings' : '#/ctrlres'
-  if (String(window.location.hash || '') !== want) {
-    history.replaceState(null, '', window.location.pathname + window.location.search + want)
-  }
+  navigateAppRoute({
+    page: 'ctrlres',
+    ctrlresCard: ctrlresCard.value,
+    extraQuery: currentCtrlresExtra(),
+  }, { replace: true, skipLoad: true })
 }
 
 function loadComresForCurrentTab() {
@@ -1879,7 +1948,6 @@ function loadComresForCurrentTab() {
 function enterComRes() {
   ctrlresCard.value = 'comres'
   loadComresForCurrentTab()
-  syncCtrlresHash()
   startComresPoll()
   kickComresRefresh()
 }
@@ -1887,94 +1955,166 @@ function enterComRes() {
 function onCtrlresCardChange(name) {
   const card = name === 'powerres' ? 'powerres' : name === 'settings' ? 'settings' : 'comres'
   ctrlresCard.value = card
-  syncCtrlresHash()
-  if (card !== 'comres') stopComresPoll()
-  if (card === 'powerres') enterPowerRes()
-  else if (card === 'settings') loadComresForCurrentTab()
-  else enterComRes()
+  const next = { page: 'ctrlres', ctrlresCard: card, extraQuery: currentCtrlresExtra() }
+  if (hashesEquivalent(window.location.hash, buildTresHash(next))) {
+    if (card === 'powerres') enterPowerRes()
+    else if (card === 'settings') loadComresForCurrentTab()
+    else enterComRes()
+    return
+  }
+  navigateAppRoute(next)
 }
 
-/** 解析 hash：board 遗留 → 设备中心；wirelog/powerres/ctrlres → CtrlRes 卡片；device/{id} → 详情 */
+let applyingAppRoute = false
+let lastAppliedHash = ''
+let tresHistoryDepth = 0
+let ignoreNextHashChange = false
+
+function locationUrl(hash) {
+  return window.location.pathname + window.location.search + (hash || '')
+}
+
+function writeAppHistory(hash, replace) {
+  const url = locationUrl(hash)
+  const state = { tresNav: true, hash }
+  if (replace) history.replaceState(state, '', url)
+  else {
+    history.pushState(state, '', url)
+    tresHistoryDepth += 1
+  }
+  lastAppliedHash = String(window.location.hash || '')
+}
+
+function applyParsedRouteState(route) {
+  if (!route || route.passthrough) return
+  if (route.page === 'device' && route.deviceId) {
+    active.value = 'device'
+    devicePageId.value = route.deviceId
+    return
+  }
+  devicePageId.value = ''
+  if (route.page !== 'device') {
+    devicePage.value = null
+    devicePageError.value = ''
+  }
+  active.value = route.page || 'devices'
+  if (route.page === 'devices') applyDevicesRouteState(route)
+  if (route.page === 'ctrlres') {
+    ctrlresCard.value = route.ctrlresCard || 'comres'
+  }
+  if (route.page === 'scheduling') {
+    schedulingTab.value = route.schedulingTab || 'leases'
+  }
+}
+
+async function loadAppRoute(route) {
+  if (!route || route.passthrough) return
+  const page = route.page
+  if (page !== 'ctrlres') stopComresPoll()
+  if (page === 'devices') {
+    loadDevices()
+    loadDashboard()
+    loadComresResources()
+  } else if (page === 'scheduling') {
+    loadQueue(); loadAnomalies(); loadNotices(); loadPatrol()
+  } else if (page === 'onboarding') {
+    loadContacts()
+  } else if (page === 'credentials') {
+    loadCredentials()
+  } else if (page === 'ctrlres') {
+    if (route.ctrlresCard === 'powerres') enterPowerRes()
+    else if (route.ctrlresCard === 'settings') loadComresForCurrentTab()
+    else enterComRes()
+    if (!(devices.value || []).length) loadDevices()
+  } else if (page === 'settings') {
+    loadSettings(); loadProductTypes(); loadContacts(); loadSmtp(); loadAudit(); loadFeedback(); loadBuildServers()
+    loadBaselines()
+    if (me.value && me.value.role === 'admin') loadScreenshotStats()
+  } else if (page === 'device') {
+    await enterDevicePage(route.deviceId, { fromRoute: true })
+    if (!(devices.value || []).length) loadDevices()
+  }
+}
+
+/**
+ * 把规范路由落到地址栏。普通导航 push；别名/默认路由/同页归一化 replace。
+ * skipLoad：调用方已自行更新局部 UI 状态，只同步 URL。
+ */
+async function navigateAppRoute(partial, opts = {}) {
+  const route = {
+    matched: true,
+    passthrough: false,
+    replace: false,
+    unknown: false,
+    page: 'devices',
+    deviceId: '',
+    deviceType: null,
+    status: 'all',
+    ctrlresCard: 'comres',
+    schedulingTab: 'leases',
+    extraQuery: {},
+    ...partial,
+  }
+  route.canonical = buildTresHash(route)
+  applyingAppRoute = true
+  try {
+    if (!opts.skipState) applyParsedRouteState(route)
+    const plan = planHistoryWrite(window.location.hash, route, { replace: !!opts.replace || !!route.replace })
+    if (plan.mode === 'replace') writeAppHistory(plan.hash, true)
+    else if (plan.mode === 'push') writeAppHistory(plan.hash, false)
+    else if (!(history.state && history.state.tresNav)) writeAppHistory(plan.hash, true)
+    else lastAppliedHash = String(window.location.hash || '')
+    if (!opts.skipLoad && me.value) await loadAppRoute(route)
+  } finally {
+    applyingAppRoute = false
+  }
+}
+
 /**
  * 解析旧 hash / 深链并进入对应页面。
  * dry=true：只更新 active / ctrlresCard / devicePageId 等路由状态，不触发任何接口加载——
  * 用于未登录时的 boot()，避免登录页阶段就打受保护接口（401 →「COMRes 资源加载失败：未登录」）。
  * 登录成功后由 enterWorkspaceAfterAuth() 再以 dry=false 走一遍真正的加载。
+ * fromHistory=true：前进/后退或首次落地，只允许 replace 归一化，不新增历史。
  */
-function resolveLegacyRoute(dry = false) {
+function resolveLegacyRoute(dry = false, fromHistory = false) {
   try {
-    const hashRaw = String(window.location.hash || '')
-    const withoutHash = hashRaw.replace(/^#\/?/, '')
-    const qIdx = withoutHash.indexOf('?')
-    const pathPart = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash
-    const hashPath = pathPart.toLowerCase()
-    const qs = new URLSearchParams(qIdx >= 0 ? withoutHash.slice(qIdx + 1) : '')
-    const path = String(window.location.pathname || '').replace(/^\//, '').split('/')[0]
-    const key = (hashPath || path || '').toLowerCase()
-
-    // PT3b：#/device/{id}（保留原始大小写）
-    const deviceMatch = pathPart.match(/^device\/(.+)$/i)
-    if (deviceMatch) {
-      let id = deviceMatch[1] || ''
-      try { id = decodeURIComponent(id) } catch (e) { /* keep raw */ }
-      id = String(id || '').trim()
-      if (id) {
-        if (dry) {
-          active.value = 'device'
-          devicePageId.value = id
-          return true
-        }
-        enterDevicePage(id)
-        return true
-      }
-    }
-
-    if (LEGACY_BOARD_KEYS.has(key) || LEGACY_BOARD_KEYS.has(hashPath) || LEGACY_BOARD_KEYS.has(path)) {
-      if (window.location.hash && /board|dashboard/i.test(window.location.hash)) {
-        history.replaceState(null, '', window.location.pathname + window.location.search)
-      }
-      devicePageId.value = ''
-      if (dry) {
-        active.value = 'devices'
-        return true
-      }
-      if (active.value !== 'devices') {
-        switchPage('devices')
-      } else {
-        active.value = 'devices'
-      }
+    let parsed = parseTresRoute(window.location.hash, window.location.pathname)
+    if (parsed.passthrough && dry) {
+      lastAppliedHash = String(window.location.hash || '')
       return true
     }
-
-    // CtrlRes 深链 + 旧 hash 兼容：#/wirelog → COMRes；#/powerres → PowerRes；#/ctrlres?card=
-    if (hashPath === 'wirelog' || hashPath === 'powerres' || hashPath === 'ctrlres') {
-      let card = 'comres'
-      if (hashPath === 'powerres') card = 'powerres'
-      else {
-        // 0.54.47：设置上提为 CtrlRes 顶级页签。card=settings 直达；
-        // 旧链接 ?card=comres&tab=settings / ?tab=settings 一律归一到 card=settings。
-        const qc = String(qs.get('card') || '').toLowerCase()
-        const qt = String(qs.get('tab') || '').toLowerCase()
-        if (qc === 'powerres') card = 'powerres'
-        else if (qc === 'settings' || qt === 'settings') card = 'settings'
-      }
-      ctrlresCard.value = card
-      devicePageId.value = ''
-      if (dry) {
-        active.value = 'ctrlres'
-        return true
-      }
-      if (active.value !== 'ctrlres') {
-        switchPage('ctrlres')
-      } else {
-        syncCtrlresHash()
-        if (card === 'powerres') enterPowerRes()
-        else enterComRes()
-      }
-      return true
+    if (parsed.passthrough) parsed = parseTresRoute('#/devices', window.location.pathname)
+    applyingAppRoute = true
+    try {
+      applyParsedRouteState(parsed)
+      const canonical = parsed.canonical || buildTresHash(parsed)
+      const cur = String(window.location.hash || '')
+      if (cur !== canonical) writeAppHistory(canonical, true)
+      else if (!(history.state && history.state.tresNav)) writeAppHistory(canonical, true)
+      else lastAppliedHash = cur
+    } finally {
+      applyingAppRoute = false
     }
+    if (!dry) loadAppRoute(parsed)
+    return parsed.matched !== false || parsed.page === 'devices'
   } catch (e) { /* ignore */ }
   return false
+}
+
+function onBrowserRouteChange(fromPop) {
+  if (applyingAppRoute) return
+  const hash = String(window.location.hash || '')
+  if (!fromPop && ignoreNextHashChange) {
+    ignoreNextHashChange = false
+    return
+  }
+  if (hash === lastAppliedHash) return
+  if (fromPop) {
+    tresHistoryDepth = Math.max(0, tresHistoryDepth - 1)
+    ignoreNextHashChange = true
+  }
+  resolveLegacyRoute(!me.value, true)
 }
 let leaseRequest = 0
 async function loadLeases() {
@@ -1986,6 +2126,12 @@ async function loadLeases() {
     if (request === leaseRequest) releasingDevices.value = waiting
   } else releasingDevices.value = []
 }
+watch(schedulingTab, (tab) => {
+  if (active.value !== 'scheduling') return
+  const next = { page: 'scheduling', schedulingTab: tab || 'leases' }
+  if (hashesEquivalent(window.location.hash, buildTresHash(next))) return
+  navigateAppRoute(next, { replace: true, skipLoad: true })
+})
 watch([active, schedulingTab], ([page, tab], _, cleanup) => {
   if (page !== 'scheduling' || !['leases', 'anomaly'].includes(tab)) return
   loadLeases()
@@ -1995,7 +2141,7 @@ watch([active, schedulingTab], ([page, tab], _, cleanup) => {
   cleanup(() => clearInterval(timer))
 })
 function showDebugLease(row) {
-  switchPage('devices')
+  deviceSearch.value = row.device_id
   openDeviceType('__debug__')
   deviceSearch.value = row.device_id
 }
@@ -4518,12 +4664,7 @@ function prFailPhase(row) {
 
 function openPrDevicePage(deviceId) {
   if (!deviceId) return
-  const want = '#/device/' + encodeURIComponent(deviceId)
-  if (String(window.location.hash || '') !== want) {
-    window.location.hash = want
-  } else {
-    enterDevicePage(deviceId)
-  }
+  enterDevicePage(deviceId)
 }
 /** @deprecated 兼容旧名；请用 openPrDevicePage */
 function openPrDevicePlaceholder(deviceId) {
@@ -4531,33 +4672,34 @@ function openPrDevicePlaceholder(deviceId) {
 }
 
 function syncDeviceHash(deviceId) {
-  const want = deviceId ? ('#/device/' + encodeURIComponent(deviceId)) : ''
-  if (!want) return
-  if (String(window.location.hash || '') !== want) {
-    history.replaceState(null, '', window.location.pathname + window.location.search + want)
-  }
+  const id = String(deviceId || '').trim()
+  if (!id) return
+  navigateAppRoute({ page: 'device', deviceId: id }, { replace: true, skipLoad: true, skipState: true })
 }
 
 function backToDeviceCenter() {
   devicePageId.value = ''
   devicePage.value = null
   devicePageError.value = ''
-  const want = '#/dashboard'
-  if (String(window.location.hash || '') !== want) {
-    window.location.hash = want
-  } else {
-    switchPage('devices')
+  if (tresHistoryDepth > 0 && history.state && history.state.tresNav) {
+    history.back()
+    return
   }
+  const type = selectedDeviceType.value
+  if (type) {
+    navigateAppRoute({
+      page: 'devices',
+      deviceType: type,
+      status: currentDevicesStatus(),
+    }, { replace: true })
+    return
+  }
+  navigateAppRoute({ page: 'devices', deviceType: null, status: 'all' }, { replace: true })
 }
 
 function goBindPowerRes() {
   ctrlresCard.value = 'powerres'
-  const want = '#/ctrlres?card=powerres'
-  if (String(window.location.hash || '') !== want) {
-    window.location.hash = want
-  } else {
-    switchPage('ctrlres')
-  }
+  navigateAppRoute({ page: 'ctrlres', ctrlresCard: 'powerres', extraQuery: currentCtrlresExtra() })
 }
 
 function resetAdbDebugState() {
@@ -4569,13 +4711,16 @@ function resetAdbDebugState() {
   adbHistIdx.value = -1
 }
 
-async function enterDevicePage(deviceId) {
+async function enterDevicePage(deviceId, opts = {}) {
   const id = String(deviceId || '').trim()
   if (!id) return
+  if (!opts.fromRoute) {
+    await navigateAppRoute({ page: 'device', deviceId: id })
+    return
+  }
   active.value = 'device'
   devicePageId.value = id
   resetAdbDebugState()
-  syncDeviceHash(id)
   await refreshDevicePage()
 }
 
@@ -7103,10 +7248,15 @@ async function wlDelete(node) {
 
 // P9：跨视图跳转
 function jumpToDevice(deviceId) {
-  active.value = 'devices'
   selectedDeviceType.value = ALL_DEVICES
   detailStatusTab.value = 'all'
+  statsFilter.value = 'all'
   deviceSearch.value = deviceId
+  navigateAppRoute({
+    page: 'devices',
+    deviceType: ALL_DEVICES,
+    status: 'all',
+  }, { skipLoad: true })
   loadDevices()
 }
 
@@ -7117,8 +7267,7 @@ function isBoundDeviceRetired(row) {
 function jumpToWlNode(nodeId) {
   ctrlresCard.value = 'comres'
   comresTab.value = 'nodes'
-  active.value = 'ctrlres'
-  syncCtrlresHash()
+  navigateAppRoute({ page: 'ctrlres', ctrlresCard: 'comres', extraQuery: currentCtrlresExtra() })
   loadWlNodes()
   openWlDetail(nodeId)
 }
@@ -7223,47 +7372,19 @@ async function submitWirelogAssociation(row) {
 
 function switchPage(key) {
   phoneMenu.value = false
-  if (LEGACY_BOARD_KEYS.has(key)) key = 'devices'
-  // 旧导航 key 兼容（概览卡片 / 外部入口）
-  if (key === 'wirelog') { key = 'ctrlres'; ctrlresCard.value = 'comres' }
-  else if (key === 'powerres') { key = 'ctrlres'; ctrlresCard.value = 'powerres' }
-  if (key !== 'device') {
-    devicePageId.value = ''
-    // 离开详情页时清掉 #/device/...，避免侧栏切页后 hash 残留
-    if (/^#\/?device\//i.test(String(window.location.hash || ''))) {
-      history.replaceState(null, '', window.location.pathname + window.location.search)
-    }
-  }
-  active.value = key
-  if (key !== 'ctrlres') stopComresPoll()
-  if (key === 'devices') {
-    goDevices()
-    loadDevices()
-    loadDashboard()
-    loadComresResources()
-  }
-  else if (key === 'scheduling') {
-    loadQueue(); loadAnomalies(); loadNotices(); loadPatrol()
-  }
-  else if (key === 'onboarding') loadContacts()
-  else if (key === 'credentials') loadCredentials()
-  else if (key === 'ctrlres') {
-    syncCtrlresHash()
-    if (ctrlresCard.value === 'powerres') enterPowerRes()
-    else if (ctrlresCard.value === 'settings') loadComresForCurrentTab()
-    else enterComRes()
-  }
-  else if (key === 'settings') {
-    loadSettings(); loadProductTypes(); loadContacts(); loadSmtp(); loadAudit(); loadFeedback(); loadBuildServers()
-    loadBaselines()
-    if (me.value && me.value.role === 'admin') loadScreenshotStats()
-  }
+  const route = routeFromPageKey(key, {
+    ctrlresCard: (key === 'wirelog' || key === 'powerres') ? undefined : ctrlresCard.value,
+    schedulingTab: schedulingTab.value,
+    extraQuery: (key === 'ctrlres' || key === 'wirelog' || key === 'powerres') ? currentCtrlresExtra() : {},
+  })
+  if (route.page === 'devices') goDevices()
+  navigateAppRoute(route)
 }
 
 // 从看板等入口跳到资源调度并指定子标签
 function goScheduling(tab) {
   schedulingTab.value = tab
-  switchPage('scheduling')
+  navigateAppRoute({ page: 'scheduling', schedulingTab: tab || 'leases' })
 }
 
 // ---- 启动 / 登录 ----
@@ -7296,28 +7417,14 @@ function enterWorkspaceAfterAuth() {
   loadBuildServers()
   const routed = resolveLegacyRoute()
   if (!routed) {
-    active.value = 'devices'
-    loadDashboard()
-    loadDevices()
-    loadComresResources()
-  } else if (active.value === 'ctrlres') {
-    // 深链进 CtrlRes 时仍需设备列表（PowerRes 绑定下拉）
-    if (!(devices.value || []).length) loadDevices()
-  } else if (active.value === 'device') {
-    if (!(devices.value || []).length) loadDevices()
-  } else if (active.value === 'devices') {
-    loadDashboard()
-    loadDevices()
-    loadComresResources()
+    navigateAppRoute({ page: 'devices', deviceType: null, status: 'all' }, { replace: true })
   }
 }
 onMounted(() => {
   boot()
   startLeaseTick()
-  window.addEventListener('hashchange', () => {
-    if (me.value) resolveLegacyRoute()
-    else resolveLegacyRoute(true)
-  })
+  window.addEventListener('popstate', () => onBrowserRouteChange(true))
+  window.addEventListener('hashchange', () => onBrowserRouteChange(false))
   // 回到窗口/切回设备中心时刷新一次串口统计，避免页面长时间挂着显示旧值
   document.addEventListener('visibilitychange', () => {
     // 回前台：COMRes 走静默入口（与 timer 共用 busy/1s 合并，避免双打）；设备中心保留原一次性刷新
@@ -7606,18 +7713,37 @@ async function forceDeleteCredential(id) {
     ElMessage.success('已强制删除并清理关联数据'); loadCredentials()
   } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败') }
 }
-async function forceReleaseLease(leaseId, retry = false) {
+function resolveForceReleaseRow(rowOrId) {
+  if (rowOrId && typeof rowOrId === 'object') return rowOrId
+  const leaseId = String(rowOrId || '')
+  return (leases.value || []).find((r) => r.lease_id === leaseId)
+    || (releasingDevices.value || []).find((r) => r.lease_id === leaseId)
+    || { lease_id: leaseId }
+}
+async function forceReleaseLease(rowOrId, retry = false) {
+  const row = resolveForceReleaseRow(rowOrId)
+  const leaseId = row.lease_id
+  if (!leaseId) {
+    ElMessage.error('缺少租约编号，请刷新后再操作')
+    return
+  }
+  if (me.value?.role !== 'admin') {
+    ElMessage.warning(row.state === 'RESERVED' ? '仅管理员可释放预留' : '仅管理员可强制回收')
+    return
+  }
   try {
-    const title = retry ? '重试释放' : '强制回收'
+    const title = debugLeaseActionLabel(row, retry)
     const { value: reason } = await ElMessageBox.prompt(
-      retry ? '仅向原租约重发释放请求。端侧未确认时会继续保护资源。' : '请填写强制回收原因',
+      debugLeaseConfirmText(row, { retry }),
       title, {
         confirmButtonText: title, cancelButtonText: '取消',
         inputValue: '管理员' + title, inputValidator: (v) => !!(v && v.trim()) || '原因不能为空',
+        customStyle: { whiteSpace: 'pre-line' },
       })
     const result = await api('/api/leases/' + encodeURIComponent(leaseId) + '/force-release?reason=' + encodeURIComponent(reason.trim()), { method: 'POST' })
-    if (result?.state === 'RELEASING') ElMessage.warning('等待端侧确认，可在「异常/待修复」查看')
-    else ElMessage.success('租约已结束')
+    if (result?.state === 'RELEASING') ElMessage.warning('已提交' + title + '，等待端侧确认（' + (result.state || 'RELEASING') + '），可在「异常/待修复」查看')
+    else if (result?.idempotent) ElMessage.success('租约已结束（' + (result.state || '') + '）')
+    else ElMessage.success((row.state === 'RESERVED' ? '预留已释放' : '租约已结束') + (result?.state ? '（' + result.state + '）' : ''))
     loadLeases()
     loadDevices()
   } catch (e) { if (!['cancel', 'close'].includes(e)) ElMessage.error(e.message || '操作失败') }
@@ -8148,7 +8274,7 @@ const legendRole = [
             <div class="ov-num ov-idle">{{ deviceTotals.available }}</div>
             <div class="ov-sub ov-sub-spacer">&nbsp;</div>
           </el-card>
-          <el-card shadow="never" class="ov-card ov-card-comres" @click="ctrlresCard = 'comres'; switchPage('ctrlres')">
+          <el-card shadow="never" class="ov-card ov-card-comres" @click="switchPage('wirelog')">
             <div class="ov-label">串口资源</div>
             <div class="ov-num ov-comres">{{ comresPortStats.total }}</div>
             <div class="ov-sub">在池 {{ comresPortStats.pool }}</div>
@@ -9412,7 +9538,15 @@ const legendRole = [
             <template #default="{ row }">
               <div v-if="row.virtual" class="sched-lease-ops">
                 <el-button size="small" type="primary" link @click="showDebugLease(row)">查看设备</el-button>
-                <el-button v-if="me?.role === 'admin'" size="small" type="danger" @click="forceReleaseLease(row.lease_id)">强制回收</el-button>
+                <el-button
+                  v-if="me?.role === 'admin'"
+                  size="small"
+                  :type="row.state === 'RESERVED' ? 'warning' : 'danger'"
+                  @click="forceReleaseLease(row)"
+                >{{ debugLeaseActionLabel(row) }}</el-button>
+                <el-tooltip v-else-if="row.state === 'RESERVED'" content="仅管理员可释放预留" placement="top">
+                  <el-button size="small" disabled>释放预留</el-button>
+                </el-tooltip>
               </div>
               <div v-else class="sched-lease-ops">
                 <template v-if="isMyLeaseRow(row)">
@@ -9425,8 +9559,11 @@ const legendRole = [
                   v-if="me && me.role === 'admin'"
                   size="small"
                   type="danger"
-                  @click="forceReleaseLease(row.lease_id)"
+                  @click="forceReleaseLease(row)"
                 >强制回收</el-button>
+                <el-tooltip v-else-if="me && me.role !== 'admin'" content="仅管理员可强制回收" placement="top">
+                  <el-button size="small" disabled>强制回收</el-button>
+                </el-tooltip>
               </div>
             </template>
           </el-table-column>
@@ -9491,7 +9628,12 @@ const legendRole = [
             <el-table-column label="开始释放" width="170"><template #default="{ row }">{{ row.release_since ? formatLocal(row.release_since) : '—' }}</template></el-table-column>
             <el-table-column label="保护到期" width="170"><template #default="{ row }">{{ formatLocal(row.expires_at) }}</template></el-table-column>
             <el-table-column v-if="me?.role === 'admin'" label="操作" width="120">
-              <template #default="{ row }"><el-button size="small" @click="forceReleaseLease(row.lease_id, true)">重试释放</el-button></template>
+              <template #default="{ row }">
+                <el-button v-if="me?.role === 'admin'" size="small" @click="forceReleaseLease(row, true)">重试释放</el-button>
+                <el-tooltip v-else content="仅管理员可重试释放" placement="top">
+                  <el-button size="small" disabled>重试释放</el-button>
+                </el-tooltip>
+              </template>
             </el-table-column>
           </el-table>
         </template>
