@@ -17,8 +17,12 @@ import { nextTick, ref, reactive, computed, watch, onMounted, onUnmounted, h } f
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   SLOT_MAX as PR_SLOT_MAX,
+  MAX_POWER_CHANNELS as PR_MAX_POWER_CHANNELS,
   collectModelClasses,
+  countEnabledPowerBindings,
   filterBindTargets,
+  powerChannelBindBlocked,
+  powerChannelBindBlockReason,
 } from './powerresBindTargets.js'
 import {
   virtualPowerTargets,
@@ -4903,11 +4907,17 @@ const devicePageNodeName = computed(() => {
   return ''
 })
 
-/** 本机已有 enabled 绑定（唯一化后至多一条）——整块置灰可绑定列表 */
-const devicePowerActiveBinding = computed(() => {
-  const rows = (devicePowerBindings.value || []).filter((r) => r && r.enabled !== false)
-  return rows.length ? rows[0] : null
-})
+/** 本机已启用电源绑定数（停用行不计，上限与后端 MAX_POWER_CHANNELS 对齐） */
+const devicePowerEnabledBindCount = computed(() =>
+  countEnabledPowerBindings(devicePowerBindings.value),
+)
+/** 已达 3 路 enabled 绑定时阻止继续新增 */
+const devicePowerBindAtLimit = computed(() =>
+  powerChannelBindBlocked(devicePowerBindings.value),
+)
+const devicePowerBindLimitHint = computed(() =>
+  powerChannelBindBlockReason(devicePowerBindings.value),
+)
 
 /** 可绑定通道：未绑本机（未绑优先，其次已绑他机） */
 const devicePowerCandidates = computed(() => {
@@ -5535,6 +5545,10 @@ async function doDevicePowerBind(row) {
     return
   }
   if (!row || !row.power_dev || row.channel == null) return
+  if (devicePowerBindAtLimit.value) {
+    ElMessage.warning(devicePowerBindLimitHint.value || '已绑定 3 路电源，需先解绑后再绑定')
+    return
+  }
   const endpoint = row.endpoint != null ? String(row.endpoint).trim() : ''
   if (!endpoint) {
     ElMessage.warning('该通道端点缺失，请在 PowerRes 卡片补登记')
@@ -9039,7 +9053,7 @@ const legendRole = [
 
                   <template v-else>
                     <div v-if="(devicePowerBindings || []).length" class="dev-power-bound">
-                      <div class="cap-kind-title">已绑定到本机</div>
+                      <div class="cap-kind-title">已绑定到本机（{{ devicePowerEnabledBindCount }}/{{ PR_MAX_POWER_CHANNELS }}）</div>
                       <el-table :data="devicePowerBindings" border size="small">
                         <el-table-column prop="power_dev" label="电源设备" min-width="110" show-overflow-tooltip />
                         <el-table-column label="通道" width="70">
@@ -9079,14 +9093,14 @@ const legendRole = [
                     <el-collapse v-if="devicePowerNodeId" v-model="devicePowerCandOpen" class="dev-power-cand">
                       <el-collapse-item title="可绑定通道" name="candidates">
                         <el-alert
-                          v-if="devicePowerActiveBinding"
-                          :title="'已绑定 CH' + devicePowerActiveBinding.channel + '，需先解绑'"
+                          v-if="devicePowerBindAtLimit"
+                          :title="devicePowerBindLimitHint"
                           type="info"
                           show-icon
                           :closable="false"
                           style="margin-bottom:8px"
                         />
-                        <div :class="{ 'dev-power-cand--blocked': !!devicePowerActiveBinding }">
+                        <div>
                           <el-table v-if="(devicePowerCandidates || []).length" :data="devicePowerCandidates" border size="small">
                             <el-table-column prop="power_dev" label="电源设备" min-width="110" show-overflow-tooltip>
                               <template #default="{ row }">{{ row.name || row.power_dev }}</template>
@@ -9117,8 +9131,8 @@ const legendRole = [
                             <el-table-column label="操作" width="100" fixed="right">
                               <template #default="{ row }">
                                 <el-tooltip
-                                  v-if="devicePowerActiveBinding"
-                                  :content="'已绑定 CH' + devicePowerActiveBinding.channel + '，需先解绑'"
+                                  v-if="devicePowerBindAtLimit"
+                                  :content="devicePowerBindLimitHint"
                                   placement="top"
                                 >
                                   <span>
@@ -12872,10 +12886,6 @@ const legendRole = [
   font-weight: 600; font-size: 13px;
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   max-width: 100%;
-}
-.dev-power-cand--blocked {
-  opacity: 0.55;
-  pointer-events: none;
 }
 .cap-card-row {
   display: flex; align-items: center; gap: 8px;

@@ -1,9 +1,12 @@
 /**
  * PowerRes 绑定对话框：目标设备过滤/排序（纯前端，无 IO）。
  * 槽位上限与后端 powerres.SLOT_MAX 对齐。
+ * 设备电源通道上限与后端 powerres.MAX_POWER_CHANNELS 对齐。
  */
 
 export const SLOT_MAX = 16
+/** 同一设备最多绑定的 enabled PowerCom 通道数（与后端 MAX_POWER_CHANNELS 对齐） */
+export const MAX_POWER_CHANNELS = 3
 
 const EXCLUDED_STATUS = new Set(['retired', 'disabled'])
 
@@ -46,6 +49,39 @@ export function aggregatePowerBoundCounts(bindings) {
     out[id] = (out[id] || 0) + 1
   }
   return out
+}
+
+/**
+ * 统计计入上限的 enabled 电源绑定数。enabled === false 的停用行不计。
+ * @param {Array<{enabled?: boolean}|null|undefined>} bindings
+ * @returns {number}
+ */
+export function countEnabledPowerBindings(bindings) {
+  let n = 0
+  for (const b of bindings || []) {
+    if (!b || b.enabled === false) continue
+    n += 1
+  }
+  return n
+}
+
+/**
+ * 是否因已达 3 路 enabled 绑定而阻止继续新增。
+ * @param {Array<{enabled?: boolean}|null|undefined>} bindings
+ * @returns {boolean}
+ */
+export function powerChannelBindBlocked(bindings) {
+  return countEnabledPowerBindings(bindings) >= MAX_POWER_CHANNELS
+}
+
+/**
+ * 达到上限时的阻挡提示；未达上限返回空串。
+ * @param {Array<{enabled?: boolean}|null|undefined>} bindings
+ * @returns {string}
+ */
+export function powerChannelBindBlockReason(bindings) {
+  if (!powerChannelBindBlocked(bindings)) return ''
+  return '已绑定 ' + MAX_POWER_CHANNELS + ' 路电源，需先解绑后再绑定'
 }
 
 function _kwHaystack(device) {
@@ -145,7 +181,7 @@ export function filterBindTargets(devices, opts) {
       '/' +
       slotMax +
       ' · 电源已绑 ' +
-      bound + '/3'
+      bound + '/' + MAX_POWER_CHANNELS
     if (!hasFreeSlot) label += '（无空闲槽）'
 
     rows.push({
