@@ -739,3 +739,102 @@ def test_android_same_local_mac_on_two_bridges_and_lease(session, monkeypatch):
     assert [row.bound_device_id for row in rows] == [first, second]
     assert rows[0].shell_mac == mac and rows[1].shell_mac == "72:da:a2:5a:82:74"
     assert session.query(Device).count() == 2
+
+
+def _android_local_mac_port(host, *, com="COM30", usb="1209:0001:SL08B16C9A27",
+                            mac="72:da:a2:5a:82:72", ip="10.9.0.1", android=True,
+                            identity_state="fresh"):
+    port_n = 9260 if com == "COM30" else 9261
+    fp = {
+        "schema": "fp.v2", "source": "probe", "verdict": "ok",
+        "pattern_id": "android-console" if android else "linux-generic",
+        "identity": {"mac": mac, "mac_iface": "eth0", "ip": "192.168.1.101"},
+        "net": [{"iface": "eth0", "mac": mac, "ip": "192.168.1.101", "up": True}],
+        "system": {"os": "Android" if android else "Linux", "kernel": "5.10.0",
+                   "model": "QUAMING-56"},
+    }
+    row = {"com": com, "usb_serial": usb, "endpoint": f"tcp://{ip}:{port_n}",
+           "health_state": "online", "fingerprint": fp}
+    if identity_state is not None:
+        row["identity_state"] = identity_state
+    return {"node_id": host["node_id"], "local_ip": ip, "ports": [row]}
+
+
+@pytest.mark.register_reach
+@pytest.mark.parametrize("resume", ["heartbeat", "register"])
+def test_android_local_mac_same_origin_rebind_without_adb(session, monkeypatch, resume):
+    from app.domain import probe as probe_mod
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    adb_calls = []
+    monkeypatch.setattr(probe_mod, "probe_device", lambda *a, **k: adb_calls.append((a, k)))
+    host = _prov(session, "android-rebind")
+    # 先按非 Android 路径建档，Device.mac 与 comres_origin 才会落到已有档案。
+    comres.register(session, host["node_token"],
+                    _android_local_mac_port(host, android=False))
+    session.expire_all()
+    device = session.query(Device).one()
+    did, owner, mac, origin = device.device_id, "lab-owner", device.mac, device.eng_config
+    device.owner = owner
+    device.status = "offline"
+    session.commit()
+    comres.heartbeat(session, host["node_token"], _android_local_mac_port(host))
+    session.expire_all()
+    binding = session.query(WireLogPortBinding).one()
+    assert binding.bound_device_id == did
+    comres.heartbeat(session, host["node_token"],
+                     _android_local_mac_port(host, identity_state="unknown"))
+    session.expire_all()
+    assert session.query(WireLogPortBinding).one().bound_device_id is None
+    if resume == "register":
+        comres.unregister(session, host["node_token"], {
+            "node_id": host["node_id"],
+            "ports": [{"com": "COM30", "endpoint": "tcp://10.9.0.1:9260"}],
+        })
+        session.expire_all()
+        assert session.query(WireLogPortBinding).count() == 0
+        comres.register(session, host["node_token"], _android_local_mac_port(host))
+    else:
+        comres.heartbeat(session, host["node_token"], _android_local_mac_port(host))
+    session.expire_all()
+    binding = session.query(WireLogPortBinding).one()
+    device = session.get(Device, did)
+    assert binding.bound_device_id == did
+    assert session.query(Device).count() == 1
+    assert (device.owner, device.mac, device.eng_config) == (owner, mac, origin)
+    assert "adb_verified_at" not in (json.loads(device.eng_config or "{}") or {})
+    assert adb_calls == []
+
+
+@pytest.mark.register_reach
+@pytest.mark.parametrize("other", ["port", "node"])
+def test_android_local_mac_other_wiring_stays_conflict(session, monkeypatch, other):
+    monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+    host = _prov(session, "android-origin")
+    comres.register(session, host["node_token"],
+                    _android_local_mac_port(host, android=False))
+    session.expire_all()
+    did = session.query(Device).one().device_id
+    comres.heartbeat(session, host["node_token"],
+                     _android_local_mac_port(host, identity_state="unknown"))
+    session.expire_all()
+    assert session.query(WireLogPortBinding).one().bound_device_id is None
+    if other == "port":
+        comres.heartbeat(session, host["node_token"],
+                         _android_local_mac_port(host, com="COM31"))
+        session.expire_all()
+        rows = {row.com_name: row.bound_device_id
+                for row in session.query(WireLogPortBinding)}
+        assert rows.get("COM31") is None
+        assert did not in rows.values()
+    else:
+        peer = _prov(session, "android-peer")
+        comres.register(session, peer["node_token"],
+                        _android_local_mac_port(peer, ip="10.9.0.2"))
+        session.expire_all()
+        peer_row = (session.query(WireLogPortBinding)
+                    .filter_by(node_id=peer["node_id"], com_name="COM30").one())
+        assert peer_row.bound_device_id is None
+    assert session.query(Device).count() == 1
+    conflict = [row for row in session.query(WireLogAudit)
+                if row.action == "comres_identity_change" and row.result == "network_conflict"]
+    assert conflict

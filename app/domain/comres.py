@@ -2217,6 +2217,24 @@ def _android_wired(port):
                  or (isinstance(system, dict) and str(system.get("os")).lower() == "android")))
 
 
+def _same_wiring_origin(device, binding, port):
+    """Android 本地管理 MAC 仅允许绑回同一节点、COM 与 USB 接线来源。"""
+    from app.domain.catalog import _eng_config_dict
+    origin = (_eng_config_dict(device) or {}).get("comres_origin")
+    if not isinstance(origin, dict):
+        return False
+    node_id = str(binding.node_id or "").strip()
+    com_name = str(binding.com_name or "").strip()
+    usb = str(port.get("usb_serial") or getattr(binding, "usb_serial", None) or "").strip()
+    if not (node_id and com_name and usb):
+        return False
+    return (
+        str(origin.get("node_id") or "").strip() == node_id
+        and str(origin.get("com_name") or "").strip() == com_name
+        and str(origin.get("usb_serial") or "").strip() == usb
+    )
+
+
 def _wired_observation(port):
     """工厂默认或 Android 本地管理地址仅能证明当前接线。"""
     fp = port.get("fingerprint") or {}
@@ -2472,7 +2490,12 @@ def _plan_identity_batch(session, node, touched, ports):
             card = _wired_observation(p)
             if hits:
                 # 即便同址也不能从别的节点认领原板。保留本口既有匹配。
-                if len(hits) != 1 or b.bound_device_id != hits[0].device_id:
+                # 绑定被清空后，同接线来源的唯一 MAC 命中仍可自动回绑，不要求 ADB 在线。
+                same_hit = len(hits) == 1 and (
+                    b.bound_device_id == hits[0].device_id
+                    or (not b.bound_device_id and _same_wiring_origin(hits[0], b, p))
+                )
+                if not same_hit:
                     p["_decision"] = "network_conflict"
                     continue
             elif card:
