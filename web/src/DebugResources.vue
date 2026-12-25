@@ -11,6 +11,7 @@ import EntityId from './EntityId.vue'
 import EntityName from './EntityName.vue'
 import DebugCapability from './DebugCapability.vue'
 import { displayDeviceName } from './scheduleIds.js'
+import { debugSerialOpenError, elementWlShellConfirm, openDebugSerialShell } from './wlShell.mjs'
 
 const props = defineProps({ detail: Boolean, initialSearch: String, admin: Boolean, api: { type: Function, required: true } })
 const emit = defineEmits(['open', 'back'])
@@ -114,17 +115,14 @@ async function operatePower(c, r, action) {
   }
 }
 async function openSerialConsole(c, r) {
-  if (!r || r.kind !== 'tcp-com' || !r.node_id) { ElMessage.warning('该串口缺少节点信息'); return }
-  const win = window.open('about:blank', '_blank')
+  const missing = debugSerialOpenError(r)
+  if (missing) { ElMessage.warning(missing); return }
   try {
-    const q = new URLSearchParams({ node_id: r.node_id })
-    if (r.slot != null) q.set('slot', r.slot)
-    const res = await props.api('/api/comres/console-url?' + q.toString())
-    if (!res || !res.url) throw new Error('节点未返回控制台地址')
-    if (win) win.location.href = res.url
-    else window.open(res.url, '_blank')
+    await openDebugSerialShell(r, {
+      warn: (msg) => ElMessage.warning(msg),
+      confirmUnreachable: elementWlShellConfirm(ElMessageBox),
+    })
   } catch (e) {
-    if (win) win.close()
     ElMessage.error('打开浏览器串口失败：' + String(e.message || e))
   }
 }

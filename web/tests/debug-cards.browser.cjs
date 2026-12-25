@@ -71,6 +71,7 @@ const api = (pathname) => {
     page.on('pageerror', (e) => errors.push(e.message))
     const powerCalls = []
     const consoleQueries = []
+    const shellHeads = []
     let powerState = 'off'
     const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' }
     await context.route('**/*', async (route) => {
@@ -79,7 +80,8 @@ const api = (pathname) => {
       if (url.hostname === 'hub.test') {
         return route.fulfill({ contentType: 'text/html', body: '<html><body>hub console</body></html>' })
       }
-      if (url.pathname === '/api/debug/power' && req.method() === 'POST') {
+      const apiPath = url.pathname.replace(/^\/tres201(?=\/)/, '') || url.pathname
+      if (apiPath === '/api/debug/power' && req.method() === 'POST') {
         const body = JSON.parse(req.postData() || '{}')
         powerCalls.push(body)
         if (body.action === 'power_query') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, state: powerState }) })
@@ -88,14 +90,19 @@ const api = (pathname) => {
         powerState = 'on'
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, state: 'on' }) })
       }
-      if (url.pathname === '/api/comres/console-url') {
+      if (apiPath === '/api/comres/console-url') {
         consoleQueries.push(url.search)
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ node_id: 'n1', slot: 1, url: 'http://hub.test:8787/#t=test' }) })
       }
-      if (url.pathname.startsWith('/api/')) {
-        return route.fulfill({ contentType: 'application/json', body: JSON.stringify(api(url.pathname)) })
+      if (apiPath.startsWith('/api/')) {
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify(api(apiPath)) })
       }
-      let rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
+      if (url.pathname === '/shell.html' || url.pathname === '/tres201/shell.html') {
+        if (req.method() === 'HEAD') shellHeads.push(url.pathname + url.search)
+      }
+      let rel = url.pathname === '/' || url.pathname === '/tres201' || url.pathname === '/tres201/'
+        ? 'index.html'
+        : url.pathname.replace(/^\/tres201\//, '').replace(/^\//, '')
       const file = path.join(dist, rel)
       if (fs.existsSync(file) && fs.statSync(file).isFile()) {
         return route.fulfill({ contentType: mime[path.extname(file)] || 'application/octet-stream', body: fs.readFileSync(file) })
@@ -215,14 +222,44 @@ const api = (pathname) => {
     assert.equal(onCall.device_id, FULL_DEVICE)
     assert.equal(onCall.resource_id, 'r2')
 
-    // 4c) TCP COM 浏览器打开：复用 COMRes console-url，带 node_id 和 slot
+    // 4c) TCP COM 浏览器打开：与 COMRes 相同，打开 TRES shell.html?node_id=&slot=
     const popupPromise = context.waitForEvent('page')
     await dlg.locator('.card-cap:not(.card-cap--power) button', { hasText: '浏览器打开' }).click()
     const popup = await popupPromise
-    await popup.waitForURL('http://hub.test:8787/#t=test', { timeout: 5000 })
-    assert.ok(consoleQueries.some((q) => q.includes('node_id=n1') && q.includes('slot=1')), '浏览器打开应请求节点控制台: ' + JSON.stringify(consoleQueries))
+    await popup.waitForURL(/\/shell\.html\?/, { timeout: 5000 })
+    const opened = new URL(popup.url())
+    assert.equal(opened.pathname, '/shell.html')
+    assert.equal(opened.searchParams.get('node_id'), 'n1')
+    assert.equal(opened.searchParams.get('slot'), '1')
+    assert.equal(opened.searchParams.get('name'), 'COM12')
+    assert.equal(opened.searchParams.get('tty'), 'COM12')
+    assert.equal(opened.searchParams.get('baud'), '115200')
+    assert.equal(opened.searchParams.get('nl_api'), 'api/wirelog/nodes/n1/ports/1/shell-newline')
+    assert.deepEqual(consoleQueries, [], '浏览器打开不应再请求 /api/comres/console-url: ' + JSON.stringify(consoleQueries))
+    assert.ok(shellHeads.some((q) => q.startsWith('/shell.html?') && q.includes('node_id=n1') && q.includes('slot=1')), '应探活 TRES shell.html: ' + JSON.stringify(shellHeads))
     await popup.close()
     await dlg.locator('.el-dialog__footer button', { hasText: '关闭' }).click()
+
+    // 4c-sub) 子路径部署时 shell.html 仍落在 /tres201/ 下
+    await page.goto('http://tres.test/tres201/#/devices')
+    await page.waitForSelector('.cat-card')
+    await page.locator('.cat-card', { hasText: '虚拟设备' }).click()
+    await page.waitForSelector('.devices article')
+    const subCard = page.locator('.devices article').first()
+    await subCard.locator('.card-id-row .entity-id').click()
+    await page.waitForSelector('.vdev-detail-dialog', { state: 'visible' })
+    const subDlg = page.locator('.vdev-detail-dialog')
+    const subPopupPromise = context.waitForEvent('page')
+    await subDlg.locator('.card-cap:not(.card-cap--power) button', { hasText: '浏览器打开' }).click()
+    const subPopup = await subPopupPromise
+    await subPopup.waitForURL(/\/tres201\/shell\.html\?/, { timeout: 5000 })
+    const subOpened = new URL(subPopup.url())
+    assert.equal(subOpened.pathname, '/tres201/shell.html')
+    assert.equal(subOpened.searchParams.get('node_id'), 'n1')
+    assert.equal(subOpened.searchParams.get('slot'), '1')
+    assert.deepEqual(consoleQueries, [])
+    await subPopup.close()
+    await subDlg.locator('.el-dialog__footer button', { hasText: '关闭' }).click()
 
     // 4d) 未占用虚拟设备（管理员查看他人设备）也能直接查询并操作 PowerCom，不依赖调试租约
     powerState = "off"

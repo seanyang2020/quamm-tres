@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.77 — 虚拟设备串口浏览器打开改走 TRES shell
+
+- 虚拟调试设备详情「浏览器打开」与 COMRes 共用 TRES `shell.html?node_id=&slot=` 入口（含 tty/baud/nl_api），不再请求 `/api/comres/console-url` 拼接 ELSB `/shell#t=`。
+- 子路径部署、HEAD 探活与节点 hub 备用入口与 COMRes 一致；缺少 node_id 或 slot 时提示且不打开错误地址。
+
 ## 1.2.76 — 虚拟调试设备共享权限对齐普通设备
 
 - 虚拟调试设备（DBG-）默认 `share_scope=shared`，所有有效 token 可查看并申请空闲配置；支持 `private` 个人独享与 `restricted` 指定名单（账号邮箱、凭据 `agent_label`）。管理员与设备所有者始终放行。

@@ -41,7 +41,7 @@ const stateType = computed(() => {
   const s = String(props.state?.state || '').toLowerCase()
   return s === 'on' ? 'success' : s === 'off' ? 'info' : 'warning'
 })
-const canOpen = computed(() => !!props.channel.node_id && (props.channel.slot != null || !!props.channel.endpoint))
+const canOpen = computed(() => !!props.channel.node_id && props.channel.slot != null && props.channel.slot !== '')
 </script>
 
 <template>

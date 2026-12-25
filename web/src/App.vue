@@ -29,7 +29,13 @@ import {
   aggregateDevices as prAggregateDevices,
   filterDeviceOverview as prFilterDeviceOverview,
 } from './powerresDevices.js'
-import { appBase, appUrl } from './appBase.js'
+import { appUrl } from './appBase.js'
+import {
+  buildWlShellUrl,
+  elementWlShellConfirm,
+  hubShellFallbackUrl as buildHubShellFallbackUrl,
+  openWlShellPage,
+} from './wlShell.mjs'
 import {
   CHIP_VISIBLE_MAX,
   foldProductChips,
@@ -7097,23 +7103,7 @@ async function submitPrAdd() {
 // ---------------- COMRes 串口终端（独立全屏 xterm 页 shell.html，浏览器 TCP shell） ----------------
 function hubShellFallbackUrl(row, nodeId) {
   const node = comresNodeById(nodeId) || (wlDetail.value && wlDetail.value.node_id === nodeId ? wlDetail.value : null)
-  const host = (node && (node.advertise_host || node.ip))
-    || (row && (row.advertise_host || row.node_host || row.host))
-    || portTcpHost(row)
-    || ''
-  if (!host) return ''
-  const httpPort = (node && node.http_port)
-    || (row && row.node_http_port)
-    || 8787
-  const q = new URLSearchParams()
-  const com = (row && (row.com || row.com_name || row.tty)) || ''
-  const baud = (row && row.baud) || ''
-  const endpoint = (row && row.endpoint) || ''
-  if (com) q.set('com', String(com))
-  if (endpoint) q.set('endpoint', String(endpoint))
-  if (baud !== '' && baud != null) q.set('baud', String(baud))
-  const qs = q.toString()
-  return 'http://' + host + ':' + httpPort + '/shell' + (qs ? ('?' + qs) : '')
+  return buildHubShellFallbackUrl(row, node)
 }
 
 async function openWlShell(row) {
@@ -7126,54 +7116,23 @@ async function openWlShell(row) {
     || (wlDetail.value && wlDetail.value.node_id)
   if (!nodeId) { ElMessage.warning('请先打开节点详情或选择带 node_id 的资源'); return }
   const slot = String(Number((row && row.slot) || 1))
-  const q = new URLSearchParams({
-    node_id: nodeId,
+  const { url } = buildWlShellUrl({
+    nodeId,
     slot,
     name: (row && (row.com || row.com_name))
       || (wlDetail.value && wlDetail.value.display_name)
       || nodeId,
     tty: (row && (row.tty || row.com || row.com_name)) || '',
     baud: String((row && row.baud) || ''),
-    // 相对 app base；shell.html 自行拼 base，勿带 host
-    nl_api: `api/wirelog/nodes/${nodeId}/ports/${slot}/shell-newline`,
+    pathname: window.location.pathname,
+    origin: window.location.origin,
   })
-  const rel = appUrl('shell.html?' + q.toString(), window.location.pathname)
-  const url = new URL(rel, window.location.origin).href
-  let ok = false
-  try {
-    const r = await fetch(url, { method: 'HEAD', credentials: 'include' })
-    ok = !!(r && r.ok)
-  } catch (e) {
-    ok = false
-  }
-  if (!ok) {
-    const hub = hubShellFallbackUrl(row, nodeId)
-    const base = appBase(window.location.pathname)
-    const msg = [
-      'Shell 页探活失败（非 2xx / 网络错误）。',
-      '',
-      '当前解析 URL：' + url,
-      '当前 base：' + base,
-      '',
-      '备用入口 1（节点控制台 hub）：',
-      hub || '（无 advertise_host/http_port，无法拼出）',
-      '',
-      '备用入口 2：用内网地址直接打开 TRES（不经 cpolar 子路径）。',
-      '',
-      '仍要打开该 URL 吗？',
-    ].join('\n')
-    try {
-      await ElMessageBox.confirm(msg, '串口 Shell 不可达', {
-        type: 'warning',
-        confirmButtonText: '仍要打开',
-        cancelButtonText: '取消',
-        distinguishCancelAndClose: true,
-      })
-    } catch (e) {
-      return
-    }
-  }
-  window.open(url, '_blank')
+  await openWlShellPage({
+    url,
+    pathname: window.location.pathname,
+    hubUrl: hubShellFallbackUrl(row, nodeId),
+    confirmUnreachable: elementWlShellConfirm(ElMessageBox),
+  })
 }
 
 async function saveWlConfig() {
