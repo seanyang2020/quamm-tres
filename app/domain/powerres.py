@@ -2601,6 +2601,13 @@ def channel_action(
                 "state_age_s": state_age_s(inv),
             },
         )
+    # 人工停用也禁止过期状态探测。
+    if binding is not None and not bool(binding.enabled):
+        _reject(
+            "POWER_DISABLED",
+            f"通道 {power_dev} CH{channel} 已停用，拒绝电源动作",
+        )
+
     if health == "stale_unknown":
         probed_ok, probed_state, probe_fail_code = _probe_channel_status(
             endpoint, channel, timeout_s=CHANNEL_STATUS_PROBE_TIMEOUT_S,
@@ -2674,13 +2681,6 @@ def channel_action(
                     "state_age_s": state_age_s(inv),
                 },
             )
-
-    # 兜底：binding 被人工置 disabled（无上述三种原因）→ 维持原错误码
-    if binding is not None and not bool(binding.enabled):
-        _reject(
-            "POWER_DISABLED",
-            f"通道 {power_dev} CH{channel} 已停用，拒绝电源动作",
-        )
 
     # 0.54.42：已绑定通道要求业务租约；无 binding → admin 直操作（保留审计）
     # 0.54.44（P1-6）：power_query 为只读「刷新状态」，豁免租约检查。

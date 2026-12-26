@@ -406,3 +406,105 @@ def test_ordinary_recovery_rejects_replay(db, session, monkeypatch, history, ske
         session.flush()
         assert serial_link.maybe_recover_binding_device(session, b)
     assert d.status == DeviceStatus.AVAILABLE
+
+
+@pytest.mark.parametrize("history", [None, "ordinary", "forced"])
+@pytest.mark.parametrize("path", ["orm", "core", "heartbeat", "undated", "direct", "patrol", "migration"])
+def test_legacy_rejection(db, session, monkeypatch, history, path):
+    from app.domain import leasing
+    from app.models import Lease
+
+    host, did, bid = _seed_serial_device(session, link_state="ok")
+    b = session.get(WireLogPortBinding, bid)
+    now = utcnow()
+    if history:
+        session.add(Lease(lease_id="previous", device_id=did, state="RELEASED",
+                          force_offline=history == "forced", ttl_minutes=5,
+                          principal_id=db.auth("user01@corp.com").principal.id,
+                          granted_at=now - timedelta(seconds=10), created_at=now - timedelta(seconds=10)))
+    other = db.auth("user02@corp.com")
+    q = leasing.enqueue(session, other.principal, other.credential.id, "device", did, None)
+    stamp = now - timedelta(seconds=1)
+    b.link_checked_at = b.link_rejected_until = stamp
+    b.link_rejected_at = None
+    b.last_checked_at = now - timedelta(seconds=4)
+    b.reach_ok, b.reach_checked_at = True, now - timedelta(seconds=5)
+    session.commit()
+    session.expire_all()
+    node = session.get(WireLogNode, host["node_id"])
+    report = dict(com=b.com_name, endpoint=b.endpoint, health_state="online",
+                  link_state="ok", shell_reachable=True, link_checked_at=stamp.isoformat())
+    if path == "orm":
+        comres._upsert_comres_binding(session, node, report, None)
+    elif path == "core":
+        comres._bulk_upsert_comres_bindings(session, node, [report], None)
+    elif path in ("heartbeat", "undated"):
+        if path == "undated":
+            report.pop("link_checked_at")
+        comres.heartbeat(session, host["node_token"], dict(node_id=node.node_id,
+                         local_ip="127.0.0.1", ports=[report]))
+    elif path == "patrol":
+        patrol.run_patrol_round(session, [did])
+    elif path == "migration":
+        from sqlalchemy import text
+        session.execute(text("ALTER TABLE wl_port_binding DROP COLUMN link_rejected_at"))
+        session.commit()
+        migrate(session)
+        session.refresh(b)
+        assert b.reach_checked_at is None and b.reach_ok is None
+        boundary = b.link_rejected_at
+        migrate(session)
+        session.refresh(b)
+        assert b.link_rejected_at == boundary
+    assert session.get(Device, did).status == DeviceStatus.OFFLINE
+    if path in ("orm", "core", "heartbeat", "undated"):
+        assert b.link_rejected_at >= now and b.reach_ok is None
+    assert not serial_link.maybe_recover_binding_device(session, b)
+    session.commit()
+    session.expire_all()
+    d = session.get(Device, did)
+    assert b.link_rejected_at >= now
+    assert not serial_link.permits_offline_recovery(session, d)
+    leasing._wake_queue(session, d)
+    session.flush()
+    session.refresh(q)
+    assert d.status == DeviceStatus.OFFLINE and q.state == "QUEUED"
+    assert session.query(Lease).count() == int(bool(history))
+    session.commit()
+    if history == "ordinary":
+        d.ip = "127.0.0.1"
+        serial_link.record_adb_probe(d, utcnow())
+        assert serial_link.recover_device_if_offline(session, did)
+    else:
+        monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+        assert comres.probe_reach(session, node_id=host["node_id"])["ok"] == 1
+        session.refresh(d)
+    assert d.status == DeviceStatus.AVAILABLE
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_same_future_report_refreshes_boundary(session, monkeypatch, bulk):
+    host, did, bid = _seed_serial_device(session)
+    node = session.get(WireLogNode, host["node_id"])
+    b = session.get(WireLogPortBinding, bid)
+    now = utcnow()
+    stamp = now + timedelta(days=1)
+    for module in (comres, serial_link):
+        monkeypatch.setattr(module, "utcnow", lambda: now)
+    for _ in range(2):
+        port = dict(com=b.com_name, endpoint=b.endpoint, health_state="online",
+                    link_state="ok", link_checked_at=stamp.isoformat())
+        if bulk:
+            comres._bulk_upsert_comres_bindings(session, node, [port], None)
+        else:
+            comres._upsert_comres_binding(session, node, port, None)
+        session.commit()
+        session.refresh(b)
+        assert b.link_rejected_at == now and b.reach_ok is None
+        b.reach_ok, b.reach_checked_at = True, now
+        assert not serial_link.maybe_recover_binding_device(session, b)
+        now += timedelta(seconds=1)
+        b.reach_checked_at = now
+        session.commit()
+        now += timedelta(seconds=1)
+    assert serial_link.maybe_recover_binding_device(session, b)

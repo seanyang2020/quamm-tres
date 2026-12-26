@@ -568,11 +568,15 @@ def test_force_after_node_change(db, session, monkeypatch, change):
         nonlocal waited
         if s is session and not waited:
             waited = True
+            # Finish the reader's node lookup before the writer takes SQLite's
+            # write lock. Then race admission against the locked transaction.
+            barrier.wait()
             barrier.wait()
         return lock(s, *args, **kwargs)
 
     def update():
         with db.session() as writer:
+            barrier.wait()
             # Hold both locks before the reader enters admission. Its cached rows
             # predate this transaction, even if the SELECT has to wait.
             if change == "reregister":
@@ -612,3 +616,25 @@ def test_force_after_node_change(db, session, monkeypatch, change):
         assert not targets
         assert (active.holder if active else None) == ("old" if change == "disabled" else None)
         assert not _audit_actions(session, "powerres_force_action")
+
+
+def test_disabled_stale_channel_skips_probe(session, monkeypatch):
+    nid = _add_node(session)["node_id"]
+    _add_device(session)
+    _sync(session, nid)
+    _bind(session, nid, "dev_ls")
+    inv = session.query(PowerResInventory).one()
+    inv.updated_at = utcnow() - timedelta(days=1)
+    session.query(PowerResBinding).one().enabled = False
+    session.commit()
+    assert powerres.channel_health(inv) == "stale_unknown"
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("disabled channel received I/O")
+
+    monkeypatch.setattr(powerres, "_probe_channel_status", unexpected_io)
+    monkeypatch.setattr(serial_tcp, "execute_steps", unexpected_io)
+    with pytest.raises(DomainError) as exc:
+        powerres.channel_action(session, nid, "relay1", 2, "power_on",
+                                by="admin", force=True, reason="test")
+    assert exc.value.code == "POWER_DISABLED"
