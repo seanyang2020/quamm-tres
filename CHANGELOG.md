@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.80 — PowerCom 历史绑定治理
+
+- 按节点与端点对账迁移改名后的 PowerCom 绑定；当前 inventory 不存在的孤儿绑定自动禁用，不再占用设备三路容量与槽位。同步、删除 inventory/节点、恢复和动作校验都在统一锁内处理，活跃租约受保护。
+- 由有效绑定重建 `DeviceSerialPort(role=power)` 与动作投影；虚拟设备手工串口候选排除 power 投影，修复改名后电源通道在资源池中消失的问题。
+- 新增管理员只读诊断 `GET /api/powerres/diagnostics`，以及默认预览的 `POST /api/powerres/reconcile`、`POST /api/powerres/prune-stale`；Worker 每小时执行只读巡检，不自动物理删除。升级与验收见 [1.2.80 说明](docs/1.2.80.md)。
+
 ## 1.2.79 — 串口归属与离线电源租约
 
 - 实体与虚拟设备共享节点串口归属检查。实体与虚拟设备各最多三路串口、三路 PowerCom。离线串口仍计数，已收回的端口恢复时复核容量。历史虚拟设备可继续使用原配置，保存新接线时执行新上限。
