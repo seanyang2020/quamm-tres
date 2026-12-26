@@ -13,6 +13,7 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session, joinedload
 
+from app.domain import serial_ownership as ownership
 from app.constants import LeaseState
 from app.domain import audit, comres, device_acl, powerres_lease, wirelog
 from app.domain.catalog import DomainError
@@ -137,6 +138,12 @@ def ensure_powercom_accessible(
 def clear_tcp_com_detached(binding: WireLogPortBinding) -> bool:
     """节点重新上报该 COM 时清除 detached 标记；返回是否发生变更。"""
     if not is_tcp_com_detached(binding):
+        return False
+    from sqlalchemy.orm import object_session
+    session = object_session(binding)
+    if session and binding.bound_device_id and (ownership.full(session, binding, binding.bound_device_id)
+                                                or ownership.virtual(session, binding)):
+        binding.detached_reason = "serial_capacity_or_owner_conflict"
         return False
     binding.detached_by_node = False
     binding.detached_at = None
@@ -467,7 +474,7 @@ def resource_status(
 
 
 def _find_tcp_binding(session: Session, node_id: str, key: str) -> WireLogPortBinding:
-    raw = str(key or "").strip()
+    raw = ownership.port_name(str(key or ""))
     if not raw:
         raise DomainError("NODE_RES_BAD_KEY", "tcp-com key 不能为空")
     binding = (
@@ -605,6 +612,7 @@ def _maybe_force_device_lease(
     return [lease.lease_id]
 
 
+@ownership.serialized
 def detach(
     session: Session,
     token: str,
@@ -619,6 +627,7 @@ def detach(
     """POST /api/node-res/detach：资源级收回；幂等。"""
     node = comres._auth_and_resolve_node(session, token, node_id)
     nid = node.node_id
+    ownership.lock_nodes(session, [nid])
     actor = f"node:{nid}"
     kind_n = str(kind or "").strip().lower()
     if kind_n not in ALLOWED_KINDS:

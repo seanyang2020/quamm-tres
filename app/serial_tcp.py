@@ -112,7 +112,12 @@ def parse_endpoint(endpoint: str) -> tuple[str, int]:
 
 _holds: dict[str, dict] = {}
 _port_locks: dict[str, threading.Lock] = {}
-_hold_guard = threading.Lock()
+_hold_guard = threading.RLock()
+
+
+def holder_guard():
+    """Keep the holder snapshot stable during a short wiring transaction."""
+    return _hold_guard
 
 
 def _lock_for(key: str) -> threading.Lock:

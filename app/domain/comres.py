@@ -27,6 +27,7 @@ from sqlalchemy import and_, not_, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.domain import serial_ownership as ownership
 from app.config import settings
 from app.constants import DeviceStatus, HealthLevel, RegisterChannel
 from app.domain import audit as audit_log
@@ -544,7 +545,7 @@ def make_com_key(ip: str | None, tcp_port: int | None) -> str | None:
 def _port_com_name(port: dict) -> str:
     """从 port 提取 com 名（com / port_name / com_name / tty）。"""
     com = port.get("com") or port.get("port_name") or port.get("com_name") or port.get("tty")
-    return str(com).strip() if com else ""
+    return ownership.port_name(str(com)) if com else ""
 
 
 def validate_comres_ports(ports_in, *, local_ip: str | None = None) -> list:
@@ -598,6 +599,7 @@ def validate_comres_ports(ports_in, *, local_ip: str | None = None) -> list:
                 f"com 长度不得超过 {COMRES_MAX_COM_LEN}",
                 {"com": com_name[:80], "max": COMRES_MAX_COM_LEN},
             )
+        port["com"] = com_name
         com_l = com_name.lower()
         if com_l in seen_com:
             raise DomainError(
@@ -713,6 +715,8 @@ def _is_auto_allocation(binding: WireLogPortBinding) -> bool:
 
 
 def _automatic_relation(binding):
+    if binding.manual_state:
+        return False
     return _is_auto_allocation(binding) or bool(
         binding.bound_device_id and binding.auto_device_id == binding.bound_device_id
     )
@@ -1293,12 +1297,8 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     binding = None
     # t942：优先按 (node_id, com) 定位，同 com 覆盖
     if com_name:
-        binding = (
-            session.query(WireLogPortBinding)
-            .filter_by(node_id=node.node_id)
-            .filter(WireLogPortBinding.com_name == com_name)
-            .one_or_none()
-        )
+        binding = next((p for p in session.query(WireLogPortBinding).filter_by(node_id=node.node_id)
+                        if ownership.normalize(p.com_name) == ownership.normalize(com_name)), None)
     if binding is None and com_key:
         binding = (session.query(WireLogPortBinding)
                    .filter_by(node_id=node.node_id, com_key=com_key)
@@ -1323,6 +1323,7 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding.com_key = com_key
 
     if com_name:
+        ownership.guard_name(session, binding, com_name)
         binding.com_name = com_name
     if port.get("tty"):
         binding.tty_name = str(port["tty"]).strip()
@@ -1388,7 +1389,10 @@ def _bulk_upsert_comres_bindings(
     返回 ``(touched, probe_candidates)``；touched 与 ports_in 同序（可含
     endpoint_conflict dict）。已有行 com_key 空/变更、或无 com_key 时回退 ORM。
     """
-    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+    if session.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as upsert
+    else:
+        from sqlalchemy.dialects.sqlite import insert as upsert
 
     if not ports_in:
         return [], []
@@ -1404,7 +1408,7 @@ def _bulk_upsert_comres_bindings(
     used_slots: set[int] = set()
     for b in existing:
         if b.com_name:
-            by_com[str(b.com_name).lower()] = b
+            by_com[ownership.normalize(b.com_name).lower()] = b
         if b.com_key:
             by_key[str(b.com_key).lower()] = b
         if b.slot is not None:
@@ -1494,6 +1498,8 @@ def _bulk_upsert_comres_bindings(
             for field in ("fingerprint", "mac", "ip", "shell_mac", "shell_ip", "probe", "baud"):
                 port.pop(field, None)
 
+        if binding:
+            ownership.guard_name(session, binding, com_name)
         # 无 com_key，或已有行 com_key 空/变更 → ORM（保 slot/com 身份）
         if not com_key or (
             binding is not None
@@ -1643,7 +1649,7 @@ def _bulk_upsert_comres_bindings(
         by_slot[slot] = binding  # type: ignore[assignment]
 
     if upsert_rows:
-        stmt = sqlite_insert(WireLogPortBinding).values(upsert_rows)
+        stmt = upsert(WireLogPortBinding).values(upsert_rows)
         excluded = stmt.excluded
         stmt = stmt.on_conflict_do_update(
             index_elements=["node_id", "com_key"],
@@ -2400,6 +2406,8 @@ def _provisional_port(session, node, b, p, busy):
 def _plan_identity_batch(session, node, touched, ports):
     """在同一事务中先解析全批身份，再释放可移动的自动关系。"""
     from collections import Counter
+    from app import serial_tcp
+    from app.domain.serial import _dict_hold_key
     from app.domain.node_res import is_tcp_com_detached
 
     observations = {}
@@ -2410,12 +2418,16 @@ def _plan_identity_batch(session, node, touched, ports):
         if isinstance(b, dict):
             continue
         seen.add(b.id)
-        if p.get("_decision") == "in_use" or b.bound_device_id in busy or _is_allocated(b):
+        if (p.get("_decision") == "in_use" or b.bound_device_id in busy or _is_allocated(b)
+                or serial_tcp.holder_of(_dict_hold_key(dict(endpoint=b.endpoint, slot=b.slot)))):
             p["_decision"] = "in_use"
             continue
         from app.domain import port_identity
         if (b.com_name and not is_tcp_com_detached(b)
                 and port_identity.observe(session, b, p)):
+            continue
+        if ownership.protected(session, b):
+            p["_decision"] = "manual" if b.manual_state else "network_conflict"
             continue
         cards = netid.interfaces(p.get("fingerprint"))
         if not p.get("identity_state") and not _fp_identity(p).get("sn") and not cards:
@@ -2580,7 +2592,7 @@ def _plan_identity_batch(session, node, touched, ports):
                 continue
             absent = (h.node_id == node.node_id and h.id not in seen
                       and not any(isinstance(x, dict) for x in touched))
-            if (not _automatic_relation(h) or _is_allocated(h) or is_tcp_com_detached(h)
+            if (ownership.protected(session, h) or not _automatic_relation(h) or _is_allocated(h) or is_tcp_com_detached(h)
                     or (h.id in observations and observations[h.id][1].get("_decision") == "network_conflict")
                     or not (absent or h.health_state == "offline" or h.id in observations)):
                 p["_decision"] = "conflict"
@@ -2628,7 +2640,11 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
     # 1.2.0：节点已 detach 的口不自动占位/建档（heartbeat 不清标记；register 才清）
     from app.domain import node_res as node_res_svc
     from app.domain.debug_binding import serial_bound
-    if not binding.bound_device_id and serial_bound(session, binding):
+    if any(p.bound_device_id or serial_bound(session, p) for p in ownership.peers(session, binding)):
+        return dict(basis="conflict", device_id=binding.bound_device_id, allocated=False, bound=True)
+    if binding.manual_state == "manual_detach":
+        return dict(basis="manual", device_id=None, allocated=False, bound=False)
+    if serial_bound(session, binding):
         return dict(basis="virtual_device", device_id=None, allocated=False, bound=True)
     if node_res_svc.is_tcp_com_detached(binding):
         return {
@@ -2842,6 +2858,8 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
                                                   node_id=binding.node_id)
                 basis = "created"
             netid.remember(session, device, netid.interfaces(port.get("fingerprint")))
+            if ownership.full(session, binding, device.device_id):
+                return dict(basis="conflict", device_id=None, allocated=False, bound=False)
             binding.bound_device_id = device.device_id
             _mark_allocated(binding, by=f"auto:{basis}")
             _audit(session, binding.node_id, "comres_device_register",
@@ -2881,6 +2899,8 @@ def _apply_auto_match(session, binding: WireLogPortBinding, port: dict,
             "conflict_device_id": device.device_id,
         }
 
+    if ownership.full(session, binding, device.device_id) and binding.bound_device_id != device.device_id:
+        return dict(basis="conflict", device_id=binding.bound_device_id, allocated=False, bound=bool(binding.bound_device_id))
     if basis == "adb_mac":
         # ADB 仅佐证 MAC，不能据此把未经证实的串口 SN 升格为主身份。
         device.mac = mac
@@ -3242,13 +3262,16 @@ def _apply_register_caps(node: WireLogNode, payload: dict) -> None:
     node.caps_json = caps
 
 
+@ownership.serialized
 def register(session: Session, token: str, payload: dict) -> dict:
     """节点注册 + 端口上报（全量 upsert）。响应带回 allocated。
 
     端点冲突的端口以 reason=endpoint_conflict 出现在 ports[]，不进池。
     """
     expire_allocations(session)
+    ownership.lock(session)
     node = _auth_and_resolve_node(session, token, payload.get("node_id"))
+    ownership.lock_nodes(session, [node.node_id])
     interval_s = resolve_heartbeat_interval_s(payload, node)
     now = utcnow()
     local_ip = payload.get("local_ip") or payload.get("ip")
@@ -3346,6 +3369,7 @@ def register(session: Session, token: str, payload: dict) -> dict:
     return resp
 
 
+@ownership.serialized
 def heartbeat(session: Session, token: str, payload: dict) -> dict:
     """周期心跳。带 ports[] 时按全量视图：未出现且未分配 → offline。
 
@@ -3353,7 +3377,9 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     无 ports 时仅刷新节点心跳并回该节点全部资源 allocated（不停报）。
     """
     expire_allocations(session)
+    ownership.lock(session)
     node = _auth_and_resolve_node(session, token, payload.get("node_id"))
+    ownership.lock_nodes(session, [node.node_id])
     interval_s = resolve_heartbeat_interval_s(payload, node)
     check_heartbeat_frequency(node.node_id, interval_s)
     now = utcnow()
@@ -3417,6 +3443,7 @@ def heartbeat(session: Session, token: str, payload: dict) -> dict:
     return resp
 
 
+@ownership.serialized
 def unregister(session: Session, token: str, payload: dict) -> dict:
     """按 node_id + ip + com + endpoint 精确撤销，不整节点清空。"""
     expire_allocations(session)
@@ -3484,6 +3511,7 @@ def unregister(session: Session, token: str, payload: dict) -> dict:
     return {"ok": True, "node_id": node.node_id, "removed": removed}
 
 
+@ownership.serialized
 def allocated_heartbeat(session: Session, payload: dict,
                         actor: str | None = None) -> dict:
     """占用方续约。按 node_id + (com_key|endpoint|com) 定位资源，刷新 TTL。"""

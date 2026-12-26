@@ -264,6 +264,9 @@ _DB_PROJECT_BACKFILL = {
 def migrate(session: Session) -> None:
     """幂等迁移：补 device/credential/product_type/lease 新列 + 补 is_admin 列 + 修正管理员标志 + 回填管理员 role。"""
     _ensure_device_columns(session)
+    _ensure_columns(session, "wl_port_binding", {'manual_state': 'VARCHAR(24)', 'ownership_version': 'INTEGER'})
+    _ensure_columns(session, "lease", {'force_offline': 'BOOLEAN'})
+    _ensure_columns(session, "device_serial_port", {'wirelog_binding_id': 'INTEGER'})
     _ensure_columns(session, "credential", _CREDENTIAL_COLUMNS)
     _ensure_columns(session, "product_type", _PRODUCT_TYPE_COLUMNS)
     _ensure_is_admin_column(session)

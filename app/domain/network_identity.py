@@ -7,6 +7,7 @@ import json
 from sqlalchemy import update
 
 from app import serial_tcp
+from app.domain import serial_ownership as ownership
 from app.constants import DeviceStatus, LeaseState
 from app.domain import audit
 from app.domain.catalog import DomainError
@@ -172,13 +173,15 @@ def reject(message):
     raise DomainError("NETWORK_IDENTITY_CONFLICT", message)
 
 
-def lock_idle(session, ids):
+def lock_idle(session, ids, *, lock=True):
     from app.domain import comres, powerreboot, serial
-    if session.get_bind().dialect.name == "sqlite":
+    if lock and session.get_bind().dialect.name == "sqlite":
         session.execute(update(Device).where(Device.device_id.in_(ids)).values(device_id=Device.device_id)
                         .execution_options(synchronize_session=False))
-    devices = {d.device_id: d for d in session.query(Device).filter(Device.device_id.in_(ids))
-               .order_by(Device.device_id).with_for_update().populate_existing()}
+    query = session.query(Device).filter(Device.device_id.in_(ids)).order_by(Device.device_id)
+    if lock:
+        query = query.with_for_update().populate_existing()
+    devices = {d.device_id: d for d in query}
     if ids & active_ids(session) or session.query(QueueEntry).filter(
             QueueEntry.target_type == "device", QueueEntry.target_code.in_(ids),
             QueueEntry.state.in_(("QUEUED", "OFFERED"))).first():
@@ -239,6 +242,7 @@ def set_primary(session, did, mac, actor):
     return {"ok": True, "device_id": did}
 
 
+@ownership.serialized
 def merge(session, target, source, actor):
     from app.domain import comres
     if not source or target == source:
@@ -349,6 +353,7 @@ def _check_pair(session, target, source):
                         keep.sn, drop.sn, keep.model_class)
 
 
+@ownership.serialized
 def merge_adb(session, target, source, actor):
     """独立读板卡后重新加锁验证，网络 I/O 不占用数据库写锁。"""
     if not source or source == target:
@@ -356,6 +361,7 @@ def merge_adb(session, target, source, actor):
     _, _, before = _check_pair(session, target, source)
     session.rollback()
     macs = read_adb_macs(*before[:2])
+    ownership.lock(session)
     keep, drop, now = _check_pair(session, target, source)
     if before != now or now[2] not in macs:
         reject("实时 ADB 网卡未匹配串口 MAC，或核实期间设备发生变化")
@@ -379,6 +385,7 @@ def _transfer(session, keep, drop, actor, proof, keys, adb=None):
         keep.mac = history["mac"]
         keep.sn = keep.sn or sn
     for b in bindings:
+        ownership.require_free(session, b, target)
         b.bound_device_id = b.auto_device_id = target
         b.shell_mac, b.shell_ip = keep.mac, keep.ip
     slots = {s for s, in session.query(DeviceSerialPort.slot).filter_by(device_id=target)}

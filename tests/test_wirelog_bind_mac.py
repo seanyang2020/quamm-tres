@@ -128,7 +128,11 @@ def test_manual_confirm_overrides_observation_and_preserves_assets(session):
     with pytest.raises(DomainError):
         wirelog.bind_port(session, n, 1, d.device_id, confirm=True, expected={**expected, "expected_usb": "other"})
     assert b.bound_device_id == a.device_id
-    wirelog.bind_port(session, n, 1, d.device_id, confirm=True, expected=expected)
+    with pytest.raises(DomainError):
+        wirelog.bind_port(session, n, 1, d.device_id, confirm=True, expected=expected)
+    wirelog.force_bind(session, n, dict(slot=1, device_id=d.device_id, confirm=True, force=True,
+        expected_owner_type="physical", expected_owner_device_id=a.device_id,
+        expected_revision=item["revision"], reason="现场核实"), "admin")
     assert b.bound_device_id == d.device_id and b.auto_device_id is None
     assert (d.display_name, d.ip, d.adb_port, d.mac) == ("HAPS", "172.16.10.74", 16555, "72:da:a2:5a:82:72")
     d.locked = True

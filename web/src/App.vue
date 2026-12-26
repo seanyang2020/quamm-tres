@@ -43,6 +43,7 @@ import {
   bumpChipUse,
 } from './productChips.js'
 import {
+  forceBindBody,
   associationAction,
   associationActionLabel,
   associationBindBody,
@@ -7258,12 +7259,61 @@ function canManageWirelogAssociation() {
   return !!(me.value && me.value.role === 'admin')
 }
 
+const forceSource = ref(null)
+const replacementRevision = ref('')
+const replacementOptions = computed(() => wlAssocDlg.rows.filter(r =>
+  r.bound_device_id === wlAssocDlg.device?.device_id && r.can_force_rebind))
+
+async function selectPortTarget(row) {
+  if (!canManageWirelogAssociation()) return
+  forceSource.value = row
+  wlAssocDlg.device = null
+  wlAssocDlg.rows = []
+  wlAssocDlg.keyword = ''
+  wlAssocDlg.visible = true
+  await loadDevices()
+}
+
+async function forceAssociation(row) {
+  const device = wlAssocDlg.device
+  if (!canManageWirelogAssociation() || !device || !row.can_force_rebind) return
+  const other = replacementOptions.value.find(r => r.revision === replacementRevision.value)
+  if (row.replace_required && !other) return ElMessage.warning('目标已满三路，请先选择替换端口')
+  let body
+  try {
+    const {value} = await ElMessageBox.prompt('请填写现场核实依据。操作将记录在审计日志中。', '强制换绑原因',
+      {inputPattern: /\S/, inputErrorMessage: '原因必填'})
+    body = forceBindBody(row, device.device_id, value, other)
+    if (!body) return
+    const removed = row.replace_required ? '\n同时解除 ' + other.node_id + ' 路' + other.slot : ''
+    await ElMessageBox.confirm(associationConfirmText('rebind', row, device) + removed +
+      '\n强制操作会覆盖原归属，离线端口仍不可用。原因 ' + body.reason, '再次确认强制换绑',
+      {type: 'warning', confirmButtonText: '确认强制换绑'})
+  } catch { return }
+  wlAssocDlg.saving = true
+  try {
+    await api('/api/wirelog/nodes/' + encodeURIComponent(row.node_id) + '/force-bind',
+      {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+    ElMessage.success('已强制换绑')
+  } catch (e) {
+    ElMessage.error(e.apiMessage || e.message)
+  } finally {
+    wlAssocDlg.saving = false
+    await Promise.allSettled([loadWirelogAssociation(), loadDevices(), loadComresResources(0), refreshVirtualBindings(true)])
+    const affected = [row.owner_device_id, device.device_id]
+    if (devicePage.value && affected.includes(devicePage.value.device_id)) refreshDevicePage()
+    if (wlBindDlg.visible && affected.includes(wlBindDlg.device?.device_id)) openDeviceWlBindings(wlBindDlg.device)
+  }
+}
+
 async function loadWirelogAssociation() {
+  replacementRevision.value = ''
   const device = wlAssocDlg.device
   if (!device || !device.device_id) return
   wlAssocDlg.loading = true
   try {
     const r = await api('/api/wirelog/association-options?device_id=' + encodeURIComponent(device.device_id))
+    if (device.device_id !== wlAssocDlg.device?.device_id) return
     wlAssocDlg.rows = Array.isArray(r && r.items) ? r.items : []
   } catch (e) {
     wlAssocDlg.rows = []
@@ -7278,6 +7328,7 @@ async function openWirelogAssociation(row) {
   }
   if (!row || !row.device_id) return
   wlAssocDlg.visible = true
+  forceSource.value = null
   wlAssocDlg.device = row
   wlAssocDlg.keyword = ''
   wlAssocDlg.rows = []
@@ -10173,6 +10224,8 @@ const legendRole = [
             </el-table-column>
             <el-table-column label="操作" width="200" fixed="right">
               <template #default="{ row }">
+                <el-button v-if="canManageWirelogAssociation()" size="small" link type="danger"
+                  @click="selectPortTarget(row)">强制换绑</el-button>
                 <el-tooltip :content="portHasFingerprint(row) ? '查看设备指纹' : '该端口未上报指纹'" placement="top">
                   <span style="display:inline-block">
                     <el-button size="small" type="primary" link
@@ -12503,6 +12556,19 @@ const legendRole = [
 
       <el-dialog v-model="wlAssocDlg.visible" width="1080px" :close-on-click-modal="false"
                  :title="'串口接线 · ' + (wlAssocDlg.device ? (wlAssocDlg.device.display_name || wlAssocDlg.device.device_id) : '')">
+        <div v-if="forceSource">
+          {{ forceSource.node_id }} · 路{{ forceSource.slot }}
+          <el-select v-model="wlAssocDlg.device" value-key="device_id" filterable placeholder="选择目标设备"
+            style="width:360px" :disabled="wlAssocDlg.saving" @change="loadWirelogAssociation">
+            <el-option v-for="d in devices.filter(d => ['available','pending','offline'].includes(d.status) && !d.locked)"
+              :key="d.device_id" :value="d" :label="[d.display_name, d.device_id].join(' · ')" />
+          </el-select>
+        </div>
+        <el-select v-if="replacementOptions.length >= 3" v-model="replacementRevision" style="width:360px"
+          placeholder="目标已满三路，请选择要解除的端口">
+          <el-option v-for="r in replacementOptions" :key="r.revision" :value="r.revision"
+            :label="r.node_id + ' · 路' + r.slot + ' ' + (r.com_name || '')" />
+        </el-select>
         <el-alert v-if="isDeviceLeased(wlAssocDlg.device)" type="warning" :closable="false" show-icon
           title="设备在租，不能改绑" style="margin-bottom:10px" />
         <el-alert v-else type="info" :closable="false" show-icon style="margin-bottom:10px"
@@ -12512,7 +12578,7 @@ const legendRole = [
             style="width:min(320px,100%)" />
           <el-button size="small" :loading="wlAssocDlg.loading" @click="loadWirelogAssociation">刷新</el-button>
         </div>
-        <el-table :data="wlAssocRows" border size="small" v-loading="wlAssocDlg.loading || wlAssocDlg.saving" max-height="460">
+        <el-table :data="wlAssocRows.filter(r => !forceSource || (r.node_id === forceSource.node_id && r.slot === forceSource.slot))" border size="small" v-loading="wlAssocDlg.loading || wlAssocDlg.saving" max-height="460">
           <el-table-column label="节点/路" min-width="150">
             <template #default="{ row }">
               {{ row.node_name || row.node_id }} · 路{{ row.slot }}
@@ -12533,13 +12599,17 @@ const legendRole = [
           </el-table-column>
           <el-table-column label="状态" width="90">
             <template #default="{ row }">
-              <el-tag v-if="row.busy" size="small" type="warning">占用</el-tag>
+              <span v-if="row.runtime_busy">{{ row.busy_reasons.join('、') }}</span>
+              <span v-else-if="row.last_resource">虚拟设备最后一项</span>
               <el-tag v-else-if="wlAssocAction(row) === 'unbind'" size="small" type="success">本机</el-tag>
               <el-tag v-else size="small" type="info">空闲</el-tag>
             </template>
           </el-table-column>
           <el-table-column label="操作" width="100" fixed="right">
             <template #default="{ row }">
+              <el-button v-if="canManageWirelogAssociation() && wlAssocAction(row) !== 'unbind'"
+                size="small" link type="danger" :disabled="!row.can_force_rebind || wlAssocDlg.saving"
+                @click="forceAssociation(row)">强制换绑</el-button>
               <el-tooltip :disabled="canAssociatePort(row, wlAssocDlg.device)"
                 :content="wlAssocBlocked(row)" placement="top">
                 <span>

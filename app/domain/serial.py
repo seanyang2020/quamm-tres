@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app import serial_tcp
+from app.domain import serial_ownership
 from app.domain import audit
 from app.domain.catalog import DomainError
 from app.models import (
@@ -135,6 +136,7 @@ def list_ports(session: Session, device_id: str) -> list[dict]:
 
 # ---------------------------------------------------------------- 配置（admin）
 
+@serial_ownership.serialized
 def upsert_ports(
     session: Session,
     device_id: str,
@@ -192,6 +194,7 @@ def upsert_ports(
         if port is None:
             port = DeviceSerialPort(device_id=device_id, slot=slot, created_at=utcnow())
             session.add(port)
+        port.wirelog_binding_id = None
         port.role = role
         port.label = (str(raw.get("label") or "").strip() or None)
         port.transport = transport
@@ -274,6 +277,7 @@ def _upsert_action(session: Session, port: DeviceSerialPort, raw: dict) -> None:
     act.sort = int(raw.get("sort") or 0)
 
 
+@serial_ownership.serialized
 def delete_port(session: Session, device_id: str, slot: int, *, actor: str) -> dict:
     _device(session, device_id)
     port = (

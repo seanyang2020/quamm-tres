@@ -292,12 +292,15 @@ def res_list_devices(
     limit: int = 100,
     claimable_only: bool = True,
     device_type: str = "all",
+    include_force_claimable: bool = True,
 ) -> list[dict]:
     """列出普通设备和本人可见的虚拟设备，默认仅可申请。device_type 可选 all、physical、virtual。
+    默认含可离线上电申请的实体设备，include_force_claimable=false 关闭。
     查看在租设备传 claimable_only=false。虚拟设备 model_class 为 debug，使用完整 device_id 申请。
     """
     return _guard(
         device_queries.list_devices, _serial_list_devices, device_type=device_type,
+        include_force_claimable=include_force_claimable,
         model_class=model_class,
         status=status,
         limit=limit,
@@ -359,8 +362,12 @@ def res_apply(
     expected_minutes: int | None = None,
     priority: int = 0,
     require: dict | None = None,
+    force_offline: bool = False,
 ) -> dict:
     """申请设备（两种方式二选一）。
+
+    force_offline=True 仅限显式实体 device_id，适用于 force_claimable 离线设备。
+    不排队，获得租约后按 power_hint 调用 res_serial_action(action_key="power_on", slot=有效槽位)。
 
     - product_type="moto_ld"：按机型池申请，该机型任意 available 设备空闲即分配；
       全被占则进该机型的等待队列（同机型的人共用一个队列）。
@@ -377,12 +384,13 @@ def res_apply(
     使用 source.slot、source.node_id 和 lease.lease_id 调用列出的工具，纯 TCP 通道无端侧控制。
     power_channels[].note 是用户备注，可供选择操作参考。
     """
-    if (device_id or target or "").startswith("DBG-"):
+    if not force_offline and (device_id or target or "").startswith("DBG-"):
         from app.domain import debug
         return _guard(debug.apply, device_id=device_id or target, purpose=purpose,
                       minutes=expected_minutes, agent_info=agent_info)
     return _guard(
         leasing.apply,
+        force_offline=force_offline,
         target=target,
         product_type=product_type,
         device_id=device_id,
@@ -1388,10 +1396,10 @@ def _serial_list_devices(
     model_class=None,
     status=None,
     limit=100,
-    claimable_only=True,
+    claimable_only=True, include_force_claimable=True, auth=None,
 ):
     rows = catalog.list_devices(
-        session,
+        session, auth=auth, include_force_claimable=include_force_claimable,
         model_class=model_class,
         status=status,
         limit=limit,

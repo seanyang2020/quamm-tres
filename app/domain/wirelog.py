@@ -14,6 +14,7 @@ import time
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.domain import serial_ownership as ownership
 from app.models import (
     Device,
     PowerResBinding,
@@ -294,6 +295,7 @@ def uart_register(session, node_id, slot, actor=None,
         raise DomainError("WL_UART_NO_IDENTITY",
                           "uart 未取到 MAC/SN，无法注册",
                           {"extra": res.extra})
+    ownership.lock_nodes(session, [node_id])
     shell_ip = (res.extra or {}).get("shell_ip")
     now = utcnow()
 
@@ -334,7 +336,8 @@ def uart_register(session, node_id, slot, actor=None,
         matched = "new"
 
     binding = _get_or_create_binding(session, node_id, int(slot))
-    binding.bound_device_id = device.device_id
+    ownership.require_free(session, binding, device.device_id)
+    binding.auto_device_id = binding.bound_device_id = device.device_id
     binding.shell_reachable = True
     if res.mac:
         binding.shell_mac = res.mac
@@ -357,6 +360,7 @@ def _get_or_create_binding(session, node_id, slot):
     return binding
 
 
+@ownership.serialized
 def reconcile_identity(session, node_id, slot, observed, actor=None):
     """全量探测后按 MAC/SN 锚定身份，处理 IP 漂移与物理串口换位（ADR-9）。
 
@@ -367,6 +371,23 @@ def reconcile_identity(session, node_id, slot, observed, actor=None):
     binding.shell_reachable = bool(observed.get("reachable"))
     binding.last_checked_at = now
     device_id = binding.bound_device_id
+    if ownership.protected(session, binding):
+        binding.probe_json = json.dumps({"identity": observed})
+        if binding.com_name:
+            from app.models import PortIdentity
+            rec = session.get(PortIdentity, (node_id, binding.com_name))
+            if rec:
+                rec.observed = binding.probe_json
+        binding.shell_mac = observed.get("mac")
+        from app.domain import association, network_identity
+        device = session.get(Device, device_id) if device_id else None
+        session.flush()
+        info = association.inspect_port(session, binding, device, network_identity.active_ids(session)) if device else {}
+        session.commit()
+        if not device_id:
+            return {"action": "unbound", "reason": "reserved wiring"}
+        verified = info.get("match_level") == "verified" and not info.get("owner_conflicts")
+        return {"action": "kept" if verified else "conflict", "reason": info.get("reason", "reserved wiring")}
     if device_id is None:
         if observed.get("mac"):
             binding.shell_mac = observed["mac"]
@@ -539,19 +560,28 @@ def _upsert_binding(session, node, port):
         binding.endpoint = ep or None
     com = port.get("com") or port.get("port_name") or port.get("com_name")
     if com:
-        binding.com_name = str(com).strip()
+        normalized = ownership.port_name(str(com))
+        if any(p.slot != slot and ownership.normalize(p.com_name) == ownership.normalize(normalized)
+               for p in session.query(WireLogPortBinding).filter_by(node_id=node.node_id)):
+            raise DomainError("WL_PORT_CONFLICT", "COM 已存在于其他路")
+        ownership.guard_name(session, binding, normalized)
+        binding.com_name = normalized
     if port.get("health_state"):
         binding.health_state = str(port["health_state"])
     if port.get("probe") is not None:
         binding.probe_json = json.dumps(port["probe"], ensure_ascii=False)[:8000]
     binding.last_checked_at = utcnow()
+    session.flush()
     return binding
 
 
 # ------------------------------------------------------------- 注册/心跳
 
+
+@ownership.serialized
 def register(session, token, payload):
     node = _auth_node(session, token)
+    ownership.lock_nodes(session, [node.node_id])
     now = utcnow()
     node.ip = payload.get("ip")
     node.sw_version = payload.get("sw_version")
@@ -571,8 +601,10 @@ def register(session, token, payload):
     }
 
 
+@ownership.serialized
 def heartbeat(session, token, payload):
     node = _auth_node(session, token)
+    ownership.lock_nodes(session, [node.node_id])
     node.last_heartbeat_at = utcnow()
     node.status = "online"
     if payload.get("ip"):
@@ -629,14 +661,17 @@ def _maybe_auto_bind(session, binding, port):
     if len(hits) == 1:
         device = hits[0]
         info = association.inspect_port(session, binding, device, network_identity.active_ids(session))
-        if info["busy"] or info["detached"] or info["conflict"]:
+        if ownership.protected(session, binding) or not info["can_bind"] or info["conflict"]:
             return
         binding.bound_device_id = device.device_id
+        binding.auto_device_id = device.device_id
         binding.health_state = "ok"
         _audit(session, binding.node_id, "auto_bind",
                detail={"slot": binding.slot, "device": device.device_id})
 
 
+@ownership.serialized
+@ownership.guard_holders
 def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False, *, expected=None, unbind=False):
     binding = (session.query(WireLogPortBinding)
                .filter_by(node_id=node_id, slot=int(slot)).one_or_none())
@@ -660,13 +695,10 @@ def bind_port(session, node_id, slot, device_id=None, actor=None, confirm=False,
     if unbind:
         device_id = None
     old = binding.bound_device_id
-    binding.auto_device_id = None
-    binding.bound_device_id = device_id
-    if (binding.allocated_by or "").startswith("auto:"):
-        binding.allocated_by = binding.allocated_at = binding.allocated_expire = None
+    ownership.mark(session, binding, device_id)
     reconcile_devices(session, [old, device_id])
     _audit(session, node_id, "bind_port", actor=actor,
-           detail={"slot": slot, "device": device_id, "previous": old, "evidence": evidence})
+           detail={"slot": slot, "device": device_id, "previous": old, "force": False, "evidence": evidence})
     session.commit()
     return {"node_id": node_id, "slot": slot, "device_id": device_id}
 
@@ -1132,6 +1164,7 @@ def list_serial_resources(session, node_id=None):
     return out
 
 
+@ownership.serialized
 def create_device_from_binding(session, node_id, slot, owner=None,
                                display_name=None, position_code=None,
                                actor=None, model_class=None,
@@ -1222,7 +1255,8 @@ def create_device_from_binding(session, node_id, slot, owner=None,
         # （人工入口不拦；心跳自动建档路径不走本函数）
         from app.domain.catalog import _clear_tombstones_for_device
         _clear_tombstones_for_device(session, existing, actor or "manual-enroll")
-        binding.bound_device_id = existing.device_id
+        ownership.require_free(session, binding, existing.device_id)
+        ownership.mark(session, binding, existing.device_id)
         if existing.ip is None and use_ip:
             existing.ip = use_ip
         # MAC 单向：空/占位 + 可用 probe 才写
@@ -1247,7 +1281,8 @@ def create_device_from_binding(session, node_id, slot, owner=None,
         session, mac=use_mac, sn=use_sn, ip=None,
     )
     if collided is not None:
-        binding.bound_device_id = collided.device_id
+        ownership.require_free(session, binding, collided.device_id)
+        ownership.mark(session, binding, collided.device_id)
         if collided.ip is None and use_ip:
             collided.ip = use_ip
         if collided.model_class is None and mc:
@@ -1299,7 +1334,8 @@ def create_device_from_binding(session, node_id, slot, owner=None,
     session.add(device)
     _apply_share(device, share_scope, allowed_emails, allowed_agent_labels)
     session.flush()
-    binding.bound_device_id = device.device_id
+    ownership.require_free(session, binding, device.device_id)
+    ownership.mark(session, binding, device.device_id)
     _audit(session, node_id, "create_device_from_serial", actor=actor,
            detail={"slot": slot, "device": device.device_id,
                    "endpoint": binding.endpoint, "com": binding.com_name,
@@ -1311,19 +1347,77 @@ def create_device_from_binding(session, node_id, slot, owner=None,
             "identity": {"mac": use_mac, "sn": use_sn, "ip": use_ip}}
 
 
+@ownership.serialized
+@ownership.guard_holders
 def detach_binding(session, node_id, slot, actor=None):
     """解绑：把该路串口从设备上摘下来（设备本体不删）。"""
     binding = _get_binding_or_raise(session, node_id, slot)
     old = binding.bound_device_id
+    evidence = None
     if old:
         from app.domain import association
         from app.domain.serial_link import reconcile_devices
-        association.guard(session, binding, old, None, True, True)
-        binding.auto_device_id = binding.bound_device_id = None
-        if (binding.allocated_by or "").startswith("auto:"):
-            binding.allocated_by = binding.allocated_at = binding.allocated_expire = None
+        evidence = association.guard(session, binding, old, None, True, True)
+        ownership.mark(session, binding, None)
         reconcile_devices(session, [old])
     _audit(session, node_id, "detach_serial_slot", actor=actor,
-           detail={"slot": slot, "detached_device_id": old})
+           detail={"slot": slot, "detached_device_id": old, "force": False, "evidence": evidence})
     session.commit()
     return {"node_id": node_id, "slot": slot, "detached_device_id": old}
+
+
+@ownership.serialized
+@ownership.guard_holders
+def force_bind(session, node_id, body, actor):
+    from app.domain import association, endpoint_update, network_identity, serial_link
+    from app.models import DebugDevice
+    did, reason = body.get("device_id"), body.get("reason")
+    replace = body.get("replace")
+    if (body.get("force") is not True or body.get("confirm") is not True
+            or not isinstance(reason, str) or not reason.strip() or not isinstance(did, str)
+            or "expected_owner_device_id" not in body or type(body.get("slot")) is not int
+            or replace is not None and (not isinstance(replace, dict)
+                or type(replace.get("slot")) is not int or not isinstance(replace.get("node_id"), str))):
+        raise DomainError("BAD_PARAM", "请确认归属、目标及操作原因")
+    nodes = {node_id}
+    if replace:
+        nodes.add(replace["node_id"])
+    ownership.lock_nodes(session, nodes)
+    for nid in sorted(nodes):
+        endpoint_update.require_available(session, nid)
+    b = _get_binding_or_raise(session, node_id, body["slot"])
+    old = b.bound_device_id
+    virtual = ownership.virtual(session, b)
+    profile = None
+    if virtual:
+        session.refresh(virtual[0], with_for_update=True)
+        profile = (session.query(DebugDevice).filter_by(device_id=virtual[0].device_id)
+                   .with_for_update().populate_existing().first())
+    target = network_identity.lock_idle(session, {old, did} - {None})[did]
+    for device in sorted({old, did} - {None}):
+        endpoint_update.require_device_available(session, device)
+    active = network_identity.active_ids(session)
+    info = association.inspect_port(session, b, target, active)
+    if any(body.get("expected_" + k) != info[k] for k in ("owner_type", "owner_device_id", "revision")):
+        raise DomainError("WL_PORT_CONFLICT", "归属或证据已变化，请刷新")
+    if info["last_resource"]:
+        raise DomainError("DEBUG_LAST_RESOURCE", "不能移除虚拟设备最后一项资源")
+    if not info["can_force_rebind"] or bool(replace) != info["replace_required"]:
+        raise DomainError("WL_PORT_CONFLICT", "资源不可换绑或需选择替换端口")
+    if replace:
+        other = _get_binding_or_raise(session, replace["node_id"], replace["slot"])
+        check = association.inspect_port(session, other, target, active)
+        if (other.bound_device_id != did or not check["can_force_rebind"]
+                or replace.get("expected_revision") != check["revision"]):
+            raise DomainError("WL_PORT_CONFLICT", "替换端口已变化")
+        ownership.mark(session, other, None)
+    if profile:
+        ownership.detach_virtual(session, profile, virtual[0])
+    ownership.mark(session, b, did)
+    session.flush()
+    serial_link.reconcile_devices(session, [old, did])
+    _audit(session, node_id, "force_bind", actor=actor, detail=dict(
+        slot=b.slot, device=did, previous=info["owner_device_id"], force=True, reason=reason.strip(),
+        revision=info["revision"], version=b.ownership_version, evidence=info, replace=replace))
+    session.commit()
+    return dict(node_id=node_id, slot=b.slot, device_id=did)

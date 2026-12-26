@@ -23,6 +23,7 @@ from app.constants import (
     QueueState,
 )
 from app.config import settings
+from app.domain import serial_ownership as ownership
 from app.domain import audit, flash
 from app.domain import device_acl, devicelock
 from app.domain.probe import probe_device
@@ -117,6 +118,7 @@ def _lease_dict(lease: Lease, device: Device | None = None) -> dict:
         "lease_id": lease.lease_id,
         "device_id": lease.device_id,
         "state": lease.state,
+        "force_offline": bool(lease.force_offline),
         "adb_address": lease.adb_address,
         "expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
         "ttl_minutes": lease.ttl_minutes,
@@ -351,6 +353,7 @@ def _find_available(
     agent_label: str | None = None,
     is_admin: bool = False,
     require: dict | None = None,
+    offline=False,
 ) -> tuple[Device | None, bool, dict | None]:
     """按可用池口径找设备，并做 v0.14 固件版本门禁。
 
@@ -371,6 +374,8 @@ def _find_available(
         Device.health_level.in_(claimable_levels),
         Device.locked != True,  # noqa: E712  v0.27 手动锁定的设备不进候选池
     )
+    if offline and target_type == "device":
+        q = session.query(Device).filter(Device.status.in_(("offline", "available")), Device.locked.is_(False))
     if target_type == "device":
         q = q.filter(Device.device_id == target_code)
     else:
@@ -387,14 +392,15 @@ def _find_available(
     from app.domain.device_review import pending
     candidates = [
         d for d in candidates
-        if not pending(d) and can_apply(session, d) and not _consistency.find_adb_duplicate_ids(session, d)
+        if not pending(d) and (offline or can_apply(session, d)) and not _consistency.find_adb_duplicate_ids(session, d)
     ]
     if not candidates:
         return None, False, None
     if require:
         matched, rejected = [], {}
         for d in candidates:
-            ok, why = _device_matches_require(d, product, require)
+            model = product or (session.get(ProductType, d.model_class) if d.model_class else None)
+            ok, why = _device_matches_require(d, model, require)
             if ok:
                 matched.append(d)
             else:
@@ -567,6 +573,8 @@ def _reclaim(session: Session, lease: Lease, new_state: str, end_reason: str, ac
         if device.status == DeviceStatus.PENDING_REMOVAL:
             device.status = DeviceStatus.RETIRED
             device.retired_at = utcnow()
+        elif lease.force_offline and not _recovered(session, device, lease):
+            device.status = DeviceStatus.OFFLINE
         else:
             _wake_queue(session, device)
     # 物理闸门：服务端兜底删设备锁并断开 ADB（best-effort，不依赖 Agent 自觉）
@@ -604,6 +612,10 @@ def _reclaim(session: Session, lease: Lease, new_state: str, end_reason: str, ac
         logger.error("serial token revoke failed for %s (%s)", lease.lease_id, lease.device_id)
 
 
+class _GrantRace(DomainError):
+    """Ordinary MCP applications may enqueue after losing the device lock."""
+
+
 def _grant_if_free(
     session: Session,
     *,
@@ -614,13 +626,27 @@ def _grant_if_free(
     ttl: int,
     agent_info: str | None = None,
     origin: str = "agent",
+    force_offline: bool = False,
 ) -> Lease:
     """设备空闲时签发 GRANTED 租约；调用方负责 commit / IntegrityError 回退。"""
+    ownership.lock(session)
+    principal = session.query(Principal).filter_by(id=principal.id).with_for_update().populate_existing().one()
+    if not principal.is_admin and count_active_leases(session, principal.id) >= principal.quota:
+        raise DomainError("QUOTA_EXCEEDED", "已达配额")
     now = utcnow()
     origin_norm = (origin or "agent").strip()[:16] or "agent"
     from app.domain.endpoint_update import require_device_available
     require_device_available(session, device.device_id)
+    admitted_status = device.status
+    session.flush()
+    session.refresh(device, with_for_update=True)
+    from app.domain.serial_link import can_apply
+    if not force_offline and device.status == DeviceStatus.OCCUPIED:
+        raise _GrantRace("DEVICE_BUSY", "设备刚被申请")
+    if not force_offline and (device.status != admitted_status or device.locked or not can_apply(session, device)):
+        raise DomainError("DEVICE_BUSY", "设备就绪状态已变化，请刷新")
     lease = Lease(
+        force_offline=force_offline,
         lease_id=new_lease_id(),
         device_id=device.device_id,
         principal_id=principal.id,
@@ -645,7 +671,7 @@ def _grant_if_free(
         action="apply",
         device_id=device.device_id,
         lease_id=lease.lease_id,
-        detail={"purpose": purpose},
+        detail={"purpose": purpose, "force_offline": force_offline},
     )
     return lease
 
@@ -679,6 +705,86 @@ def ensure_web_admin_lease(
     )
 
 
+def _recovered(session, device, lease):
+    from app.domain import serial_link
+    fresh = device.last_seen_at and device.last_seen_at >= lease.granted_at
+    if serial_link.serial_required(device):
+        fresh = any(serial_link.binding_link_ok(b, n) and
+                    any(t and t >= lease.granted_at for t in (b.link_checked_at, b.last_checked_at, b.reach_checked_at))
+                    for b, n in serial_link.links(session, device.device_id))
+    return bool(device.health_level == HealthLevel.L3 and fresh and serial_link.can_apply(session, device))
+
+
+def _existing(lease):
+    if lease.state == LeaseState.RESERVED:
+        raise DomainError("OFFER_PENDING", "请先确认排队邀请")
+    if lease.state != LeaseState.GRANTED or not lease.expires_at or lease.expires_at <= utcnow():
+        raise DomainError("LEASE_EXPIRING", "租约已到期或处于宽限期，请续约")
+
+
+@ownership.guard_holders
+def _force_apply(session, auth, did, agent, ttl, purpose, origin, require=None):
+    from app.domain import endpoint_update, network_identity, offline_power, serial_link
+    if not isinstance(did, str) or not did.strip() or did.strip().upper().startswith("DBG-"):
+        raise DomainError("BAD_PARAM", "离线申请仅支持显式实体设备 ID")
+    principal = auth.principal
+    principal = session.query(Principal).filter_by(id=principal.id).with_for_update().populate_existing().one()
+    d = session.query(Device).filter_by(device_id=did).with_for_update().populate_existing().first()
+    if not d or not device_acl.can_use_device(session, d, principal.email, agent, auth.is_admin):
+        raise DomainError("ACCESS_DENIED", "设备不存在或无权申请")
+    existing = session.query(Lease).filter(Lease.device_id == did, Lease.state.in_(LeaseState.ACTIVE)).first()
+    if existing:
+        if existing.principal_id != principal.id:
+            raise DomainError("DEVICE_BUSY", "设备在租")
+        _existing(existing)
+        return dict(state="GRANTED", lease=_lease_dict(existing, d), serial_channels=_serial_channels(session, existing),
+                    power_channels=_power_channels(session, existing))
+    if not auth.is_admin and count_active_leases(session, principal.id) >= principal.quota:
+        raise DomainError("QUOTA_EXCEEDED", "已达配额")
+    from app.domain import consistency, device_review
+    if consistency.find_adb_duplicate_ids(session, d):
+        raise DomainError("DEVICE_ADB_CONFLICT", "存在重复登记")
+    if device_review.pending(d):
+        raise DomainError("DEVICE_PENDING_REVIEW", "串口发现的设备尚未确认品类")
+    if d.locked:
+        raise DomainError("DEVICE_LOCKED", "设备已锁定")
+    if d.status not in ("offline", "available"):
+        raise DomainError("DEVICE_NOT_READY", "设备状态不允许申请")
+    endpoint_update.require_device_available(session, did)
+    network_identity.lock_idle(session, {did})
+    offline = d.status == "offline" or not serial_link.can_apply(session, d)
+    slots = {}
+    if offline:
+        _, valid = offline_power.snapshot(session, [d], auth=auth, agent=agent, lost={did}, discovery=False)
+        slots = valid.get(did)
+        if not slots:
+            raise DomainError("OFFLINE_FORCE_UNSUPPORTED", "没有可执行上电动作的空闲电源通道")
+    elif d.health_level != HealthLevel.L3:
+        raise DomainError("DEVICE_NOT_READY", "设备未就绪")
+    device, _, verdict = _find_available(session, "device", did, email=principal.email, agent_label=agent,
+                                        is_admin=auth.is_admin, require=require, offline=offline)
+    if not device:
+        raise DomainError("NO_MATCHING_DEVICE" if (verdict or {}).get("require_miss") else "NO_COMPATIBLE_DEVICE",
+                          "审核、重复登记、能力或固件校验未通过", verdict)
+    try:
+        lease = _grant_if_free(session, device=d, principal=principal, credential_id=auth.credential.id,
+                               purpose=purpose, ttl=ttl, agent_info=agent, origin=origin, force_offline=offline)
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise DomainError("DEVICE_BUSY", "设备被并发申请") from exc
+    result = dict(state="GRANTED", lease=_lease_dict(lease, d), serial_channels=_serial_channels(session, lease),
+                  power_channels=_power_channels(session, lease),
+                  heartbeat=dict(tool="res_heartbeat", required=bool(get_runtime_value(session, "heartbeat_required")),
+                                 interval_minutes=get_runtime_value(session, "heartbeat_interval_minutes")))
+    if slots:
+        slot = min(slots, key=lambda k: (slots[k] != "ok", k))
+        result["power_channels"] = [p for p in result["power_channels"] if p["slot"] in slots]
+        result["power_hint"] = (("电源状态陈旧，请核实。 " if slots[slot] == "stale_unknown" else "") +
+            f'res_serial_action(device_id="{did}", lease_id="{lease.lease_id}", action_key="power_on", slot={slot})')
+    return result
+
+
 def web_apply(
     session: Session,
     auth: AuthContext,
@@ -687,6 +793,7 @@ def web_apply(
     ttl_minutes: int = 5,
     purpose: str | None = None,
     origin: str = "web",
+    force_offline: bool = False,
 ) -> dict:
     """Web 人工短租：他人持有 → DEVICE_BUSY(409) 且不建 QueueEntry；TTL 严格夹 max。
 
@@ -705,6 +812,9 @@ def web_apply(
     # ACL 裁决仍用 WebUI/ 前缀身份（与看板展示的 agent_label 解耦）
     acl_agent = (auth.credential.agent_label or "").strip() or agent_info
 
+    if force_offline:
+        ttl = max(1, min(int(ttl_minutes), int(get_runtime_value(session, "lease_max_minutes"))))
+        return _force_apply(session, auth, device_id, acl_agent, ttl, purpose, origin)
     device = session.get(Device, device_id)
     if device is None:
         raise DomainError("NOT_FOUND", f"设备 {device_id} 不存在")
@@ -720,6 +830,7 @@ def web_apply(
         .first()
     )
     if existing is not None:
+        _existing(existing)
         return {"state": "GRANTED", "lease": _lease_dict(existing, device)}
 
     # 他人持有 → 409，绝不建 QueueEntry
@@ -847,6 +958,7 @@ def apply(
     priority: int = 0,
     agent_info: str | None = None,
     require: dict | None = None,
+    force_offline: bool = False,
 ) -> dict:
     principal = auth.principal
     credential_id = auth.credential.id
@@ -862,16 +974,11 @@ def apply(
     # 回写到凭据，看板/凭据页可识别该 token 用的是哪个 Agent。
     auth.credential.agent_label = agent_info
 
-    # v0.54.13：admin 在 seed 里 quota=0（不占普通用户配额），租约入口必须对 admin 豁免，
-    # 否则管理员无法申请设备做验证，被 QUOTA_EXCEEDED 0/0 挡住。
-    active = count_active_leases(session, principal.id)
-    if not auth.is_admin and active >= principal.quota:
-        raise DomainError(
-            "QUOTA_EXCEEDED",
-            f"已占用 {active}/{principal.quota} 台，达到配额上限",
-            {"active": active, "quota": principal.quota},
-        )
-
+    if force_offline:
+        if target is not None or product_type is not None:
+            raise DomainError("BAD_PARAM", "离线申请仅支持 device_id")
+        return _force_apply(session, auth, device_id, agent_info, _ttl_minutes(session, expected_minutes),
+                            purpose, "agent", require)
     target_type, target_code = _resolve_target(session, target, product_type, device_id)
 
     # 幂等兜底：同一人对同一目标已有活跃租约则直接返回（02 R-B10）
@@ -886,9 +993,20 @@ def apply(
             .first()
         )
         if existing is not None:
+            _existing(existing)
             return {"state": "GRANTED", "lease": _lease_dict(existing),
                     "serial_channels": _serial_channels(session, existing),
                     "power_channels": _power_channels(session, existing)}
+
+    # v0.54.13：admin 在 seed 里 quota=0（不占普通用户配额），租约入口必须对 admin 豁免，
+    # 否则管理员无法申请设备做验证，被 QUOTA_EXCEEDED 0/0 挡住。
+    active = count_active_leases(session, principal.id)
+    if not auth.is_admin and active >= principal.quota:
+        raise DomainError(
+            "QUOTA_EXCEEDED",
+            f"已占用 {active}/{principal.quota} 台，达到配额上限",
+            {"active": active, "quota": principal.quota},
+        )
 
     # v0.26：指定设备先做 ACL 裁决；若处于 pending/未就绪，再重新探测 + 敲门拉起，不直接拒绝。
     if target_type == "device":
@@ -1041,13 +1159,14 @@ def apply(
             elif state == "PATCH_BEHIND":
                 result["firmware_hint"] = (verdict or {}).get("recommendation", "")
             return result
-        except IntegrityError:
+        except (IntegrityError, _GrantRace):
             # 并发下这台设备已被别人抢先（数据库唯一索引兜底）
             session.rollback()
             # 落回排队分支
             device = None
 
     # 无空闲 -> 排队
+    ownership.lock(session)
     entry = enqueue(session, principal, credential_id, target_type, target_code, purpose, priority)
     pos = position(session, entry)
     session.commit()
@@ -1352,6 +1471,11 @@ def orphan_scan(session: Session) -> int:
                 .count()
             )
         if pending_offer:
+            continue
+        last = session.query(Lease).filter_by(device_id=d.device_id).order_by(Lease.created_at.desc()).first()
+        if last and last.force_offline and not _recovered(session, d, last):
+            d.status = DeviceStatus.OFFLINE
+            fixed += 1
             continue
         if d.health_level != HealthLevel.L3:
             continue

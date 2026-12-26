@@ -142,7 +142,9 @@ def run_patrol_round(
                     session, actor="system", action="pending_knock_recover",
                     device_id=d.device_id, detail=knock_detail,
                 )
-        d = session.get(Device, did, populate_existing=True)
+        from app.domain import serial_ownership
+        serial_ownership.lock(session)
+        d = session.get(Device, did, populate_existing=True, with_for_update=True)
         if d is None or (d.ip, d.adb_port, d.status, d.locked, d.last_probe_at) != before:
             session.rollback()
             continue

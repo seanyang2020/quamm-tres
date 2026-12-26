@@ -7,6 +7,7 @@ import secrets
 from sqlalchemy.exc import IntegrityError
 
 from app import serial_tcp
+from app.domain import serial_ownership as ownership
 from app.domain import audit, endpoint_update, network_identity as net, serial
 from app.domain.catalog import DomainError
 from app.domain.identity import board_sn, is_usable_mac, mac_match_key
@@ -36,12 +37,17 @@ def observe(session, b, p):
         rec.observed = None
     rec.usb = usb
     fp = snapshot(p.get("fingerprint"))
-    if fp or p.get("identity_state") == "unknown":
+    if fp or p.get("identity_state") in ("unknown", "fresh") or b.manual_state:
         # Diagnostic evidence only. Never use the previous sample for matching.
         previous = json.loads(rec.observed or "{}")
         if not fp and previous:
             fp = {"last_observed": previous.get("last_observed") or previous}
         rec.observed = json.dumps(fp, ensure_ascii=False)
+    if rec.reason in ("manual_binding", "manual_detach") and not b.manual_state:
+        b.manual_state = rec.reason
+    if b.manual_state or ownership.virtual(session, b):
+        p["_decision"] = "manual" if b.manual_state else "virtual_device"
+        return True
     if b.bound_device_id and b.allocated_by != "auto:corrected":
         if rec.correction:
             rec.reason = "manual_binding"
@@ -110,9 +116,10 @@ def validate(fields):
     return result
 
 
+@ownership.serialized
 def handle(session, node_id, body):
     from app.domain import comres, comres_apply, node_res
-    com = str(body.get("com") or "")
+    com = ownership.port_name(str(body.get("com") or ""))
     usb = str(body.get("usb") or "").strip()
     action = body.get("action")
     endpoint_update.require_available(session, node_id)
@@ -160,6 +167,8 @@ def handle(session, node_id, body):
         result = {"ticket": rec.ticket}
         session.commit()
         return result
+    if action in ("preview", "associate") and (ownership.virtual(session, b) or b.manual_state == "manual_detach"):
+        reject("串口已有固定归属或人工解绑")
     if action in ("preview", "associate"):
         from app.domain import association, wirelog
         fields = validate(body.get("fields"))
@@ -191,6 +200,8 @@ def handle(session, node_id, body):
             expected["expected_revision"] = body["revision"]
         return wirelog.bind_port(session, node_id, b.slot, d.device_id, node_id, confirm=True,
                                  expected=expected)
+    if ownership.virtual(session, b) or b.manual_state:
+        reject("串口已有固定归属或人工解绑")
     if action not in ("save", "clear"):
         reject("未知操作")
     promote = action == "save" and b.allocated_by == "auto:provisional" and not rec.correction

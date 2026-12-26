@@ -2,6 +2,7 @@
 from datetime import timedelta
 import json
 
+from app.domain import serial_ownership as ownership
 from app.constants import LeaseState
 from app.domain import audit, device_acl
 from app.domain.catalog import DomainError
@@ -255,6 +256,7 @@ def _annotate_rewire(selected, profile, fields):
     return [row for row, _ in selected]
 
 
+@ownership.serialized
 def manage(session, auth, device_id, action, minutes=None, **fields):
     from app.domain.debug import require, _text, _ids, _select
     admin_manage = action in ("edit", "delete") and auth.is_admin

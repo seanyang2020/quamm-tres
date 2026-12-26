@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlsplit
 import hashlib
 import hmac
+from app.domain import serial_ownership as ownership
 from app.session_key import get_session_secret
 import json
 import secrets
@@ -218,7 +219,7 @@ def _ids(rows):
 def _select(inventory, ids, *, creating=True):
     require(
         isinstance(ids, list)
-        and 1 <= len(ids) <= 19
+        and 1 <= len(ids) <= ownership.MAX_DEBUG_RESOURCES
         and all(isinstance(i, str) for i in ids)
         and len(set(ids)) == len(ids),
         "请选择不重复的资源",
@@ -229,6 +230,8 @@ def _select(inventory, ids, *, creating=True):
     )
     selected = [inventory[i] for i in ids]
     if creating:
+        require(sum(r["kind"] == SERIAL for r, _ in selected) <= ownership.MAX_SERIAL_PORTS,
+                "最多三路串口", "BAD_PARAM")
         require(
             len({r["node_id"] for r, _ in selected}) <= 2,
             "最多选择两个节点",
@@ -358,7 +361,7 @@ def _start(session, lease, selected, actor, profile=None, *, force_target=None, 
     guarding = False
     pending = set()
     try:
-        debug_binding.replace(session, lease.device_id, lease.resources)
+        debug_binding.replace(session, lease.device_id, lease.resources, reuse=profile is not None)
         _extend_rows(session, lease, selected, True)
         _event(
             session,
@@ -520,6 +523,7 @@ def _describe(selected, payload):
     return name
 
 
+@ownership.serialized
 def _create(session, node, payload):
     nid = node.node_id
     purpose = _text(payload, "purpose", 256)
@@ -697,6 +701,7 @@ def copy_invitation(session, auth, device_id):
     return result
 
 
+@ownership.serialized
 def cancel_invitation(session, auth, device_id, lease_id):
     if auth.is_admin:
         require(isinstance(device_id, str) and isinstance(lease_id, str),
@@ -715,6 +720,7 @@ def cancel_invitation(session, auth, device_id, lease_id):
     return dict(ok=True, state=lease.state, lease_id=lease.lease_id)
 
 
+@ownership.serialized
 def claim(session, auth, device_id, claim_code, agent_info="", minutes=None, web=False):
     from app.domain import leasing
 
@@ -824,6 +830,7 @@ def force_release(session, auth, device_id, reason, confirm=False, *, expected_l
     return force_lease(session, auth, row.lease_id, reason)
 
 
+@ownership.serialized
 def force_lease(session, auth, lid, reason):
     """Retry exactly the selected lease, even if its device has since been reused."""
     require(auth.is_admin, "仅管理员可回收", "FORBIDDEN")
@@ -1078,6 +1085,7 @@ def _extend_rows(session, lease, selected, create=False):
             )
 
 
+@ownership.serialized
 def apply(
     session,
     auth,
@@ -1146,7 +1154,7 @@ def apply(
         resource_ids = [by_key.get(row.get("reuse_key"), row["resource_id"]) for row in profile.resources]
     if not profile:
         debug_binding.check_unavailable(session, inventory, resource_ids)
-    first = _select(inventory, resource_ids)
+    first = _select(inventory, resource_ids, creating=profile is None)
     if not profile:
         existing = debug_binding.lookup(session, [r for r, _ in first], auth, agent_label=agent_label)
         if existing:
@@ -1158,7 +1166,7 @@ def apply(
     refreshed = _inventory(session, {r["node_id"] for r, _ in first})
     if not profile:
         debug_binding.check_unavailable(session, refreshed, resource_ids)
-    selected = _select(refreshed, resource_ids)
+    selected = _select(refreshed, resource_ids, creating=profile is None)
     force_target = None
     if force_tcp_resource_id is not None:
         force_target = next((row for row, _ in selected if row["kind"] == SERIAL
@@ -1527,6 +1535,7 @@ def _close(session, lease, actor, state):
         session.delete(invite)
 
 
+@ownership.serialized
 def release(session, auth, lid, web=False):
     lease = _locked(session, lid)
     _check(lease, auth, owner=web)
@@ -1571,6 +1580,7 @@ def extend(session, auth, lid, extra=None, web=False):
     )
 
 
+@ownership.serialized
 def sweep(session):
     now = utcnow()
     window = sum(

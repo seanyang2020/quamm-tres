@@ -231,6 +231,12 @@ def association_options(device_id: str, session: Session = Depends(get_session),
     return _domain_http(association.options, session, device_id)
 
 
+@router.post("/nodes/{node_id}/force-bind")
+def force_bind(node_id: str, payload: dict = Body(...), session: Session = Depends(get_session),
+               identity=Depends(web_auth.require_admin)):
+    return _domain_http(wirelog.force_bind, session, node_id, payload, identity.email)
+
+
 @router.post("/nodes/{node_id}/bind")
 def post_bind(node_id: str, payload: dict = Body(default={}),
               session: Session = Depends(get_session),

@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    event,
+    inspect,
     BigInteger,
     Boolean,
     DateTime,
@@ -264,6 +266,7 @@ class Credential(Base):
 
 class Lease(Base):
     __tablename__ = "lease"
+    force_offline = mapped_column(Boolean, nullable=True)
 
     lease_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("device.device_id"), nullable=False)
@@ -570,6 +573,7 @@ class DeviceSerialPort(Base):
     """一台设备的一路串口（设备级配置，同机型不同接线各自配）。"""
 
     __tablename__ = "device_serial_port"
+    wirelog_binding_id = mapped_column(Integer, nullable=True)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     device_id: Mapped[str] = mapped_column(
@@ -777,6 +781,8 @@ class WireLogPortBinding(Base):
     """日志机某路串口与被测设备的绑定（含 shell 实测 MAC/IP 与就绪态）。"""
 
     __tablename__ = "wl_port_binding"
+    manual_state = mapped_column(String(24), nullable=True)
+    ownership_version = mapped_column(Integer, nullable=True)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     node_id: Mapped[str] = mapped_column(
@@ -1227,3 +1233,11 @@ class RemovedPowerDevice(Base):
     node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     power_dev: Mapped[str] = mapped_column(String(64), primary_key=True)
     removed_at: Mapped[datetime] = mapped_column(DateTime())
+
+
+@event.listens_for(WireLogPortBinding, "before_update")
+def _wiring_version(mapper, connection, binding):
+    state = inspect(binding)
+    if any(state.attrs[k].history.has_changes() for k in (
+            "bound_device_id", "manual_state", "detached_by_node", "com_name", "slot", "endpoint")):
+        binding.ownership_version = (binding.ownership_version or 0) + 1

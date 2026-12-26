@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app import serial_tcp
+from app.domain import serial_ownership as ownership
 from app.config import settings
 from app.domain import audit
 from app.domain.catalog import DomainError
@@ -1209,6 +1210,7 @@ def _validate_sync_shape(devices: list, removed: list) -> None:
         _channel_number(rem.get("channel"))
 
 
+@ownership.serialized
 def sync_inventory(
     session: Session,
     node_id: str,
@@ -1644,6 +1646,7 @@ def _restore_binding_for_channel(
     )
 
 
+@ownership.serialized
 def bind(
     session: Session,
     node_id: str,
@@ -1665,6 +1668,8 @@ def bind(
     device = session.get(Device, device_id)
     if device is None:
         raise DomainError("NOT_FOUND", f"device {device_id} not found")
+    if device.status in ("retired", "ignored", "pending_removal"):
+        raise DomainError("BAD_PARAM", "设备状态不允许绑定电源")
 
     power_dev = str(power_dev or "").strip()
     if not power_dev:
@@ -1773,6 +1778,7 @@ def bind(
         # 复用原 slot；若换了 device 则转到新 device（仍复用 slot 号语义在原 device 上）
         use_slot = existing.slot
         if existing.device_id != device_id:
+            _protect_offline_lease(session, existing.device_id)
             # 旧 device 端口禁用，新 device 重新分配/占用同语义
             _disable_power_port(session, existing.device_id, existing.slot)
             use_slot = _allocate_slot(session, device_id, prefer=slot, reuse=None)
@@ -1844,6 +1850,15 @@ def bind(
     }
 
 
+def _protect_offline_lease(session, device_id):
+    from app.models import Lease
+    from app.constants import LeaseState
+    if session.query(Lease).filter_by(device_id=device_id, force_offline=True).filter(
+            Lease.state.in_(LeaseState.ACTIVE)).first():
+        raise DomainError("DEVICE_BUSY", "离线申请租约期间禁止解绑电源")
+
+
+@ownership.serialized
 def unbind(session: Session, node_id: str, power_dev: str, channel: int) -> dict:
     power_dev = str(power_dev or "").strip()
     try:
@@ -1862,6 +1877,7 @@ def unbind(session: Session, node_id: str, power_dev: str, channel: int) -> dict
             f"powerres binding not found: {node_id}/{power_dev}/ch{channel}",
         )
 
+    _protect_offline_lease(session, binding.device_id)
     port = _disable_power_port(session, binding.device_id, binding.slot)
     brief = _binding_dict(binding)
     session.delete(binding)

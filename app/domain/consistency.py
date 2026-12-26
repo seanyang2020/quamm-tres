@@ -115,7 +115,7 @@ def find_adb_duplicate_ids(session: Session, d: Device) -> list[str]:
     return sorted(set(dup_ids))
 
 
-def devices_with_adb_duplicates(session: Session) -> set[str]:
+def duplicate_index(session: Session) -> dict[str, list[str]]:
     """一次查询标出所有「存在 ADB/MAC 重复」的非 retired device_id。
 
     与 ``find_adb_duplicate_ids`` 同口径，供 ``list_devices(claimable_only=True)``
@@ -135,14 +135,16 @@ def devices_with_adb_duplicates(session: Session) -> set[str]:
         mac_n = (mac or "").strip().lower()
         if mac_n:
             by_mac[mac_n].append(did)
-    dup: set[str] = set()
-    for ids in by_addr.values():
-        if len(ids) > 1:
-            dup.update(ids)
-    for ids in by_mac.values():
-        if len(ids) > 1:
-            dup.update(ids)
-    return dup
+    dup = defaultdict(set)
+    for group in (*by_addr.values(), *by_mac.values()):
+        if len(group) > 1:
+            for did in group:
+                dup[did].update(group)
+    return {did: sorted(others - {did}) for did, others in dup.items()}
+
+
+def devices_with_adb_duplicates(session: Session) -> set[str]:
+    return set(duplicate_index(session))
 
 
 def _xos_fingerprint_state(d: Device, bi: dict, defconfig: str | None) -> str:
@@ -161,6 +163,7 @@ def check_device(
     d: Device,
     *,
     baseline_index: dict | None = None,
+    duplicates=None,
 ) -> dict[str, Any]:
     """返回单台设备的配置检查结果（给 API 与前端消费）。
 
@@ -276,7 +279,7 @@ def check_device(
     verdict = "unknown"
 
     # ---- 重复登记：同 ADB 地址 / 同 MAC ----
-    dup_ids = find_adb_duplicate_ids(session, d)
+    dup_ids = find_adb_duplicate_ids(session, d) if duplicates is None else duplicates.get(d.device_id, [])
     if dup_ids:
         issues.append("重复登记：" + "、".join(sorted(set(dup_ids))))
         verdict = "duplicate"

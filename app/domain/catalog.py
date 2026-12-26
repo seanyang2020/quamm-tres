@@ -481,6 +481,7 @@ def _public_device(
     lease_info: dict | None = None,
     viewer_email: str | None = None,
     baseline_index: dict | None = None,
+    power_snapshot=None, duplicates=None,
 ) -> dict:
     """设备公开视图；for_agent=True 时脱敏（不给占用人身份，见 11 §7.5）。
 
@@ -541,11 +542,15 @@ def _public_device(
         "source": d.source,
         "simulated": bool(d.simulated),
     }
+    if power_snapshot is None:
+        from app.domain.offline_power import snapshot
+        power_snapshot = snapshot(session, [d], email=viewer_email, lost={d.device_id} if lost else ())
+    data.update(power_controlled=d.device_id in power_snapshot[0], force_claimable=d.device_id in power_snapshot[1])
     if capabilities_summary is not None:
         data["capabilities_summary"] = capabilities_summary
     # v0.31：工程配置指纹与一致性结论（Agent 视图也给精简版，便于申请前自查）
     data["config"] = consistency.check_device(
-        session, d, baseline_index=baseline_index
+        session, d, baseline_index=baseline_index, duplicates=duplicates
     )
     # v0.54.35：重复登记闸——同 ADB 地址/MAC 存在其它非 retired 设备时不可申请。
     # 与 leasing._find_available 的过滤同口径（consistency.find_adb_duplicate_ids），
@@ -559,6 +564,7 @@ def _public_device(
             data["review"] = dict(candidates=codes, basis=basis, created_at=d.created_at.isoformat(),
                                   duplicates=dup_ids)
     if dup_ids:
+        data["force_claimable"] = False
         data["claimable"] = False
         data["duplicate_of"] = dup_ids[0]
         data["claimable_reason"] = "duplicate_adb"
@@ -634,6 +640,7 @@ def list_devices(
     for_agent: bool = True,
     claimable_only: bool = False,
     viewer_email: str | None = None,
+    auth=None, include_force_claimable=False,
 ) -> list[dict]:
     q = session.query(Device)
     if model_class:
@@ -651,17 +658,22 @@ def list_devices(
     if status:
         devices = [d for d in devices if _visible_status(
             d, _serial_lost(d, serial_map[d.device_id])) == status]
+    from app.domain.offline_power import snapshot
+    from app.domain.consistency import duplicate_index
+    duplicates = duplicate_index(session) if status != DeviceStatus.RETIRED else None
+    power_snapshot = snapshot(session, devices, auth=auth, email=viewer_email,
+                              lost={d.device_id for d in devices if _serial_lost(d, serial_map[d.device_id])})
     if claimable_only:
         # 只把"当前真正可申请"的设备返回给 Agent，避免拿到连不上的机器。
         # 与 _public_device 同口径：status/health/locked + 排除 ADB/MAC 重复登记（0.54.35 / 1.1.1）。
         allow_suspect = bool(get_runtime_value(session, "allow_apply_when_suspect"))
-        from app.domain import consistency as _consistency
-        dup_ids = _consistency.devices_with_adb_duplicates(session)
+        dup_ids = duplicates or {}
         from app.domain.device_review import pending
         devices = [
             d for d in devices
-            if not pending(d) and is_claimable(d.status, d.health_level, allow_suspect)
-            and not d.locked and not _serial_lost(d, serial_map[d.device_id])
+            if not pending(d) and not d.locked and (
+                is_claimable(d.status, d.health_level, allow_suspect) and not _serial_lost(d, serial_map[d.device_id])
+                or include_force_claimable and d.device_id in power_snapshot[1])
             and d.device_id not in dup_ids
         ]
     devices = devices[:limit]
@@ -686,6 +698,7 @@ def list_devices(
             lease_info=lease_map.get(d.device_id),
             viewer_email=viewer_email,
             serial_rows=serial_map[d.device_id],
+            power_snapshot=power_snapshot, duplicates=duplicates,
             baseline_index=baseline_index,
         )
         for d in devices
@@ -2515,11 +2528,10 @@ def _release_serial_bindings_for_device(session: Session, device_id: str) -> lis
 
     返回 released_bindings 明细，供 unregister / 存量清理审计复用。
     """
-    rows = (
-        session.query(WireLogPortBinding)
-        .filter(WireLogPortBinding.bound_device_id == device_id)
-        .all()
-    )
+    from app.domain import serial_ownership
+    serial_ownership.lock(session)
+    rows = (session.query(WireLogPortBinding).filter_by(bound_device_id=device_id)
+            .order_by(WireLogPortBinding.id).with_for_update().populate_existing().all())
     released: list[dict] = []
     for b in rows:
         released.append({
@@ -2530,7 +2542,8 @@ def _release_serial_bindings_for_device(session: Session, device_id: str) -> lis
             "endpoint": b.endpoint,
             "previous_device_id": b.bound_device_id,
         })
-        b.bound_device_id = None
+        serial_ownership.cleanup(session, b)
+        b.manual_state = b.auto_device_id = b.bound_device_id = None
         b.allocated_by = None
         b.allocated_at = None
         b.allocated_expire = None

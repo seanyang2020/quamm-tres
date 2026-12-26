@@ -5,6 +5,7 @@ import json
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
+from app.domain import serial_ownership as ownership
 from app.domain.catalog import DomainError
 from app.domain.debug_device import BUSY, IDLE
 from app.models import DebugDevice, DebugLease, DebugResourceBinding as Binding
@@ -13,7 +14,8 @@ from app.utils import utcnow
 
 def key(row):
     # TCP addresses, inventory row IDs, display names and purpose are mutable.
-    parts = [row["node_id"], row["kind"], row["key"].strip().casefold()]
+    value = ownership.normalize(row["key"]) if row["kind"] == "tcp-com" else row["key"].strip()
+    parts = [row["node_id"], row["kind"], value.casefold()]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
@@ -27,6 +29,7 @@ def create(did, row):
                    created_at=utcnow(), updated_at=utcnow())
 
 
+@ownership.serialized
 def backfill(session):
     """Reconcile old releases after upgrades/rollback without editing a profile or lease."""
     # API and worker may run startup migrations concurrently.
@@ -49,18 +52,23 @@ def backfill(session):
     for b in session.query(Binding).with_for_update():
         new = wanted.pop(b.resource_key, None)
         if not new:
+            ownership.touch_virtual(session, b.resource_identity)
             session.delete(b)
         elif ids(b) != ids(new) or b.resource_identity != new.resource_identity:
             b.device_id, b.conflicts = new.device_id, new.conflicts
             b.resource_identity, b.updated_at = new.resource_identity, utcnow()
+    for binding in wanted.values():
+        ownership.touch_virtual(session, binding.resource_identity)
     session.add_all(wanted.values())
     session.flush()
 
 
+@ownership.serialized
 def drop(session, did, keep=()):
     for b in session.query(Binding).order_by(Binding.resource_key).with_for_update().populate_existing():
         if did not in ids(b) or b.resource_key in keep:
             continue
+        ownership.touch_virtual(session, b.resource_identity)
         others = [d for d in ids(b) if d != did]
         if not others:
             session.delete(b)
@@ -82,7 +90,28 @@ def reject(detail=None):
     raise DomainError("RESOURCE_ALREADY_BOUND", message, info)
 
 
-def replace(session, did, rows):
+@ownership.serialized
+def replace(session, did, rows, *, reuse=False):
+    from app.models import WireLogPortBinding as Port
+    from app.domain import powerres
+    serial_rows = [r for r in rows if r["kind"] == "tcp-com"]
+    if reuse and len(serial_rows) > ownership.MAX_SERIAL_PORTS:
+        profile = session.get(DebugDevice, did)
+        if not profile or {key(r) for r in profile.resources} != {key(r) for r in rows}:
+            reject()
+    if (not rows or len(rows) > ownership.MAX_DEBUG_RESOURCES or
+            (not reuse and len(serial_rows) > ownership.MAX_SERIAL_PORTS) or
+            sum(r["kind"] == "powercom" for r in rows) > powerres.MAX_POWER_CHANNELS):
+        raise DomainError("BAD_PARAM", "最多三路串口和三路电源")
+    ownership.lock_nodes(session, {r["node_id"] for r in rows})
+    from app.domain import comres, serial
+    from app import serial_tcp
+    for p in session.query(Port).filter(Port.node_id.in_({r["node_id"] for r in serial_rows})):
+        hits = [r for r in serial_rows if r["node_id"] == p.node_id and ownership.normalize(r["key"]) in ownership.aliases(p)]
+        if hits and (len(hits) > 1 or p.bound_device_id or p.detached_by_node or comres._is_allocated(p)
+                     or serial_tcp.holder_of(serial._dict_hold_key(dict(endpoint=p.endpoint, slot=p.slot))) or
+                     any(ids(v) != [did] for v in ownership.virtual(session, p))):
+            reject()
     wanted = {key(r): r for r in rows}
     if len(wanted) != len(rows):
         reject()
@@ -95,6 +124,7 @@ def replace(session, did, rows):
     for k, row in sorted(wanted.items()):
         b = session.get(Binding, k)
         if b is None:
+            ownership.touch_virtual(session, row)
             session.add(create(did, row))
         elif ids(b) != [did]:
             reject()
@@ -192,9 +222,7 @@ def lookup(session, rows, auth=None, agent_label=None):
 
 
 def serial_bound(session, port):
-    from app.domain.node_res import KIND_TCP_COM
-    return bool(port.com_name and session.get(Binding, key(dict(
-        node_id=port.node_id, kind=KIND_TCP_COM, key=port.com_name))))
+    return bool(ownership.virtual(session, port))
 
 
 def check_unavailable(session, inventory, requested):

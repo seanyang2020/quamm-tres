@@ -13,6 +13,10 @@ from app.utils import utcnow
 
 
 def _common(row, virtual, now, *, catalog):
+    row.setdefault("force_offline", False)
+    if catalog:
+        row.setdefault("power_controlled", False)
+        row.setdefault("force_claimable", False)
     row["device_type"] = "virtual" if virtual else "physical"
     row.setdefault("display_name", row.get("name"))
     row.setdefault("name", row["display_name"])
@@ -125,6 +129,7 @@ def _physical(session, rows, now, *, viewer=None):
                     "granted_at",
                     "expires_at",
                     "ttl_minutes",
+                    "force_offline",
                     "serial_token_state",
                     "serial_release_pending",
                 ):
@@ -307,7 +312,7 @@ def list_devices(
     model_class=None,
     status=None,
     limit=100,
-    claimable_only=True,
+    claimable_only=True, include_force_claimable=True,
 ):
     if device_type not in ("all", "physical", "virtual"):
         raise DomainError("BAD_PARAM", "device_type 必须为 all、physical 或 virtual")
@@ -317,7 +322,8 @@ def list_devices(
     rows = []
     if device_type != "virtual":
         rows = physical_list(
-            session, model_class=model_class, status=status, limit=limit, claimable_only=claimable_only
+            session, model_class=model_class, status=status, limit=limit, claimable_only=claimable_only,
+            auth=auth, include_force_claimable=include_force_claimable
         )
         _physical(session, rows, now, viewer=auth.principal.id)
     if device_type != "physical" and model_class in (None, "debug") and len(rows) < limit:

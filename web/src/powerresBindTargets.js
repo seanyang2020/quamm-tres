@@ -8,7 +8,7 @@ export const SLOT_MAX = 16
 /** 同一设备最多绑定的 enabled PowerCom 通道数（与后端 MAX_POWER_CHANNELS 对齐） */
 export const MAX_POWER_CHANNELS = 3
 
-const EXCLUDED_STATUS = new Set(['retired', 'disabled'])
+const EXCLUDED_STATUS = new Set(['retired', 'disabled', 'ignored', 'pending_removal'])
 
 /**
  * 是否可出现在绑定下拉（排除 retired / 已停用）。

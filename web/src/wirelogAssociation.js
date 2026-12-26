@@ -17,6 +17,9 @@ export function isDeviceLeased(device) {
 }
 
 export function associationOwnerText(row) {
+  if (row?.owner_type === 'conflict') return '历史冲突 · ' + row.owner_conflicts.join(' / ')
+  if (row?.owner_type === 'virtual') return '虚拟设备 · ' + row.owner_device_id
+  if (row?.owner_type === 'physical') return '实体设备 · ' + [row.bound_name, row.owner_device_id].filter(Boolean).join(' · ')
   const id = associationDeviceId(row && row.bound_device_id)
   if (!id) return '未绑定'
   const name = row && row.bound_name != null ? String(row.bound_name).trim() : ''
@@ -55,6 +58,7 @@ export function associationActionLabel(action) {
 
 export function associationBlockedReason(row, device) {
   if (isDeviceLeased(device)) return '设备在租，不能改绑'
+  if (row?.can_bind === false && row.bound_device_id !== device?.device_id) return '请核实归属及占用状态，必要时使用强制换绑'
   if (row && row.busy) return '串口占用中，不能改绑'
   return ''
 }
@@ -140,4 +144,17 @@ export function filterAssociationOptions(items, keyword) {
     ].map((x) => (x == null ? '' : String(x))).join('\n').toLowerCase()
     return hay.includes(kw)
   })
+}
+
+export function forceBindBody(row, deviceId, reason, replacement) {
+  if (!row.can_force_rebind || row.runtime_busy || !row.revision || !reason?.trim()) return null
+  if (row.replace_required && (!replacement?.revision || replacement.bound_device_id !== deviceId ||
+      !replacement.can_force_rebind)) return null
+  return {
+    slot: row.slot, device_id: deviceId, force: true, confirm: true, reason: reason.trim(),
+    expected_revision: row.revision, expected_owner_type: row.owner_type,
+    expected_owner_device_id: row.owner_device_id ?? null,
+    ...(row.replace_required ? {replace: {node_id: replacement.node_id, slot: replacement.slot,
+      expected_revision: replacement.revision}} : {}),
+  }
 }

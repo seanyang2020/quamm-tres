@@ -1384,6 +1384,8 @@ def web_lease_apply(
     device_id = str(payload.get("device_id") or "").strip()
     if not device_id:
         raise HTTPException(status_code=400, detail="device_id 必填")
+    if payload.get("force_offline") is True and any(k in payload for k in ("product_type", "target")):
+        raise HTTPException(status_code=400, detail="离线申请仅支持 device_id")
     ttl = payload.get("ttl_minutes")
     if ttl is None:
         ttl = payload.get("expected_minutes")
@@ -1400,6 +1402,7 @@ def web_lease_apply(
             auth,
             device_id,
             ttl_minutes=ttl_int,
+            force_offline=payload.get("force_offline") is True,
             purpose=payload.get("purpose"),
         )
     except DomainError as e:
