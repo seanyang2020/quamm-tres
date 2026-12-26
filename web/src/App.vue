@@ -44,7 +44,7 @@ import {
   bumpChipUse,
 } from './productChips.js'
 import {
-  forceBindBody,
+  forceBindBody, replacementState,
   associationAction,
   associationActionLabel,
   associationBindBody,
@@ -7258,8 +7258,8 @@ function canManageWirelogAssociation() {
 
 const forceSource = ref(null)
 const replacementRevision = ref('')
-const replacementOptions = computed(() => wlAssocDlg.rows.filter(r =>
-  r.bound_device_id === wlAssocDlg.device?.device_id && r.can_force_rebind))
+const replacement = computed(() => replacementState(wlAssocDlg.rows, wlAssocDlg.device?.device_id))
+const replacementOptions = computed(() => replacement.value.options)
 
 async function selectPortTarget(row) {
   if (!canManageWirelogAssociation()) return
@@ -12565,7 +12565,9 @@ const legendRole = [
               :key="d.device_id" :value="d" :label="[d.display_name, d.device_id].join(' · ')" />
           </el-select>
         </div>
-        <el-select v-if="replacementOptions.length >= 3" clearable v-model="replacementRevision" style="width:360px"
+        <el-alert v-if="replacement.required && !replacementOptions.length" type="warning" :closable="false"
+          title="目标已满三路，所有端口均被占用或受保护，当前无可替换端口" />
+        <el-select v-else-if="replacement.required" clearable v-model="replacementRevision" style="width:360px"
           placeholder="目标已满三路，请选择要解除的端口">
           <el-option v-for="r in replacementOptions" :key="r.revision" :value="r.revision"
             :label="r.node_id + ' · 路' + r.slot + ' ' + (r.com_name || '')" />
@@ -12629,7 +12631,7 @@ const legendRole = [
           <el-table-column label="操作" width="100" fixed="right">
             <template #default="{ row }">
               <el-button v-if="canManageWirelogAssociation() && wlAssocAction(row) !== 'unbind'"
-                size="small" link type="danger" :disabled="!row.can_force_rebind || wlAssocDlg.saving"
+                size="small" link type="danger" :disabled="!row.can_force_rebind || wlAssocDlg.saving || (row.replace_required && !replacementOptions.length)"
                 @click="forceAssociation(row)">强制换绑</el-button>
               <el-tooltip :disabled="canAssociatePort(row, wlAssocDlg.device)"
                 :content="wlAssocBlocked(row)" placement="top">

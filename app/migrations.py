@@ -954,7 +954,7 @@ def _backfill_admin_role(session: Session) -> None:
     session.execute(
         text(
             "UPDATE credential SET role = 'admin' "
-            "WHERE principal_id IN (SELECT id FROM principal WHERE email = :admin OR is_admin = 1)"
+            "WHERE principal_id IN (SELECT id FROM principal WHERE email = :admin OR is_admin = TRUE)"
         ),
         {"admin": ADMIN_EMAIL},
     )
@@ -1001,18 +1001,18 @@ def _ensure_is_admin_column(session: Session) -> None:
     if "is_admin" not in columns:
         # SQLite ALTER TABLE ADD COLUMN（既有行默认 0 / false）
         session.execute(
-            text("ALTER TABLE principal ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
+            text("ALTER TABLE principal ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT FALSE")
         )
         session.commit()
 
 
 def _fix_admin_flags(session: Session) -> None:
     session.execute(
-        text("UPDATE principal SET is_admin = 0 WHERE email != :admin"),
+        text("UPDATE principal SET is_admin = FALSE WHERE email != :admin"),
         {"admin": ADMIN_EMAIL},
     )
     session.execute(
-        text("UPDATE principal SET is_admin = 1 WHERE email = :admin"),
+        text("UPDATE principal SET is_admin = TRUE WHERE email = :admin"),
         {"admin": ADMIN_EMAIL},
     )
     session.commit()

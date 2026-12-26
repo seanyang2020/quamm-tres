@@ -1405,10 +1405,16 @@ def power(session, auth, lid, resource_id, action, confirm=False, hold_ms=None):
     return result
 
 
+@ownership.serialized
 def device_power(session, auth, device_id, resource_id, action, confirm=False, hold_ms=None):
     """按虚拟设备 ID 操作电源能力：持有自身有效租约走调试保护通道，空闲态由所有者/管理员走 PowerRes 短租约操作。"""
     did = str(device_id or "").strip()
     require(did.startswith("DBG-"), "虚拟设备 ID 无效", "BAD_PARAM")
+    snapshot = session.query(DebugDevice.resources).filter_by(device_id=did).scalar() or []
+    ownership.lock_nodes(session, {r["node_id"] for r in snapshot})
+    # Prelock the profile before locked() resolves and locks its current lease.
+    profile = session.query(DebugDevice).filter_by(device_id=did).populate_existing().with_for_update().first()
+    require(profile and profile.resources == snapshot, "设备资源已变化，请刷新", "FORBIDDEN")
     profile, lease = debug_device.locked(session, auth, did, allow_admin=True)
     row = next(
         (r for r in profile.resources if r.get("resource_id") == resource_id and r.get("kind") == POWER),
@@ -1423,6 +1429,10 @@ def device_power(session, auth, device_id, resource_id, action, confirm=False, h
         and lease.principal_id == auth.principal.id
         and lease.credential_id == auth.credential.id
     )
+    if own_active or action == "power_query":
+        # Active power() re-locks and verifies the lease and resource itself.
+        # Do not serialize all wiring while waiting for the controller.
+        session.commit()
     if action == "power_query":
         if own_active:
             try:
@@ -1448,7 +1458,7 @@ def device_power(session, auth, device_id, resource_id, action, confirm=False, h
             out = dict(out)
             out.setdefault("lease_id", lease.lease_id)
         return out
-    if lease.state == LeaseState.GRANTED and lease.expires_at > utcnow():
+    if lease.state not in debug_device.IDLE:
         raise DomainError("POWER_BUSY", "设备正在使用中，仅租约持有人可操作电源")
     require(
         profile.principal_id == auth.principal.id or auth.is_admin,
@@ -1459,8 +1469,10 @@ def device_power(session, auth, device_id, resource_id, action, confirm=False, h
     node_id, power_dev, channel = row["node_id"], row["power_dev"], row["channel"]
     powerres_lease.acquire(
         session, node_id, power_dev, channel, holder,
-        ttl_sec=30, created_by=holder, reason=f"虚拟设备 {did} 电源操作",
+        ttl_sec=30, created_by=holder, reason=f"虚拟设备 {did} 电源操作", commit=False,
     )
+    # Publish the reservation atomically, then release wiring locks before I/O.
+    session.commit()
     try:
         out = powerres.channel_action(
             session, node_id, power_dev, channel, action,

@@ -363,9 +363,12 @@ def test_device_lease_history_window_and_visibility(client, session, db, monkeyp
     assert client.get("/api/devices/missing/lease-history", cookies=admin).status_code == 404
 
 
-def test_web_offline_power_lease(client, session, db):
+@pytest.mark.parametrize("lost", [False, True])
+def test_web_offline_power_lease(client, session, db, lost):
     from test_offline_power_1279 import setup_device
     d = setup_device(session)
+    if lost:
+        d.source, d.status, d.health_level = "serial", "available", "L3"
     d.model_class = "QM102V"
     session.commit()
     cookies = _cookie(db, "user01@corp.com")
@@ -379,3 +382,4 @@ def test_web_offline_power_lease(client, session, db):
     grant = client.post("/api/leases/apply", cookies=cookies, json=payload).json()
     assert grant["lease"]["force_offline"] and grant["power_channels"]
     assert "power_on" in grant["power_hint"]
+    assert not session.query(QueueEntry).count()

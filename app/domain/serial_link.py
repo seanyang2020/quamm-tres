@@ -97,11 +97,19 @@ def current_binding(binding):
     return (binding.health_state or "").lower() not in ("offline", "superseded") and not is_tcp_com_detached(binding)
 
 
-def binding_link_ok(binding, node, *, port=None):
+def binding_link_ok(binding, node, *, port=None, since=None):
     from app.domain.comres_prune import node_effectively_online
     if (not node_effectively_online(node) or not current_binding(binding)
             or not (binding.endpoint or "").strip() or binding.health_state in ("no_listen", "stale")):
         return False
+    if since is not None:
+        # Recovery only accepts dated observations. Never pair a retained
+        # success with registration time or the debounced shell flag.
+        reach, link = binding.reach_checked_at, binding.link_checked_at
+        state = (binding.link_state or "").lower()
+        if link and link >= since and (not reach or link > reach) and state:
+            return _is_fresh(link) and state in ("ok", "up", "online")
+        return bool(binding.reach_ok is True and reach and reach >= since)
     port = port or {}
     state = str(port.get("link_state") or binding.link_state or "").lower()
     checked = binding.link_checked_at or _parse_ts(port.get("link_checked_at")) or binding.last_checked_at
@@ -157,10 +165,12 @@ def record_adb_probe(device: Device, verified_at: datetime | None, result=None) 
         device.eng_config = json.dumps(data, ensure_ascii=False)
 
 
-def adb_verified_recently(device: Device) -> bool:
+def adb_verified_recently(device: Device, *, since=None) -> bool:
     data = _json_obj(device.eng_config) or {}
     stamp = data.get("adb_verified_at")
     if not device.ip or not isinstance(stamp, str) or not _is_fresh(_parse_ts(stamp)):
+        return False
+    if since is not None and (_parse_ts(stamp) < since or "adb_verified_ip" not in data):
         return False
     if "adb_verified_ip" not in data and "adb_verified_port" not in data:
         # 旧数据库只有时间戳，仍沿用严格匹配，直至下一次巡检。
@@ -179,6 +189,21 @@ def can_apply(session, device):
     return not serial_required(device) or any(
         binding_link_ok(b, n) for b, n in links(session, device.device_id)
     )
+
+
+def recovery_verified(session, device, lease):
+    since = lease.granted_at
+    if since is None:
+        return False
+    return adb_verified_recently(device, since=since) or any(
+        binding_link_ok(b, n, since=since) for b, n in links(session, device.device_id)
+    )
+
+
+def permits_offline_recovery(session, device):
+    # A later ordinary heartbeat must not undo a forced lease's reclaim decision.
+    last = session.query(Lease).filter_by(device_id=device.device_id).order_by(Lease.created_at.desc()).first()
+    return not last or not last.force_offline or recovery_verified(session, device, last)
 
 
 def reconcile_devices(session, ids):
@@ -279,8 +304,10 @@ def recover_device_if_offline(
 
     if _has_active_lease(session, device.device_id):
         device.status = DeviceStatus.OCCUPIED
-    else:
+    elif permits_offline_recovery(session, device):
         device.status = DeviceStatus.AVAILABLE
+    else:
+        return False
     device.consecutive_failures = 0
     device.last_seen_at = utcnow()
     # 事件驱动恢复不强制抬 health_level；链路 ok 时至少不低于 L1 展示

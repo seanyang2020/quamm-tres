@@ -1,7 +1,7 @@
 """Shared transaction boundary for physical and virtual wiring mutations."""
 from functools import wraps
 
-from sqlalchemy import text, update
+from sqlalchemy import func, text, update
 from app.models import (DebugResourceBinding, DeviceSerialPort, PortIdentity, SerialAction,
                         WireLogNode, WireLogPortBinding as Port)
 
@@ -134,20 +134,58 @@ def require_free(session, b, did):
     network_identity.lock_idle(session, {b.bound_device_id, did} - {None})
 
 
+def endpoint_match(column, endpoint):
+    value = endpoint.strip().lower().removeprefix("tcp://").removeprefix("telnet://")
+    return func.lower(func.trim(column)).in_((value, "tcp://" + value, "telnet://" + value))
+
+
 def configurations(session, b, did):
     if not b.endpoint:
         return []
-    return session.query(DeviceSerialPort).filter_by(endpoint=b.endpoint, transport="tcp").filter(
-        DeviceSerialPort.role != "power", DeviceSerialPort.device_id != did).all()
+    return session.query(DeviceSerialPort).filter(
+        DeviceSerialPort.transport == "tcp", endpoint_match(DeviceSerialPort.endpoint, b.endpoint),
+        DeviceSerialPort.device_id != did).populate_existing().all()
+
+
+def disposable(session, b, port):
+    return (port.wirelog_binding_id == b.id and port.role != "power"
+            and not session.query(SerialAction.id).filter_by(port_id=port.id).first())
 
 
 def cleanup(session, b):
     if not b.bound_device_id:
         return
-    for p in session.query(DeviceSerialPort).filter_by(
-            device_id=b.bound_device_id, wirelog_binding_id=b.id, transport="tcp"):
-        if p.role != "power" and not session.query(SerialAction).filter_by(port_id=p.id).first():
+    ports = session.query(DeviceSerialPort).filter_by(
+        device_id=b.bound_device_id, transport="tcp", wirelog_binding_id=b.id)
+    for p in ports:
+        if disposable(session, b, p):
             session.delete(p)
+        else:
+            quarantine(p)
+
+
+def quarantine(port):
+    port.enabled = False
+    port.health_state = "conflict"
+    port.health_error = "configuration_conflict：串口归属已变化，请核实接线后重新配置"
+
+
+def derive_log(session, b, did):
+    # Only a new, unambiguous log slot is managed by WireLog. Never adopt
+    # a pre-existing manual configuration based on an endpoint coincidence.
+    if not did or not b.endpoint or not 1 <= b.slot <= 16:
+        return
+    from app.models import PowerResBinding
+    if session.query(PowerResBinding.id).filter_by(device_id=did, slot=b.slot).first():
+        return
+    ports = session.query(DeviceSerialPort).filter_by(device_id=did)
+    if ports.filter((DeviceSerialPort.slot == b.slot) |
+                    endpoint_match(DeviceSerialPort.endpoint, b.endpoint)).first():
+        return
+    from app.utils import utcnow
+    session.add(DeviceSerialPort(device_id=did, slot=b.slot, role="log", transport="tcp",
+                                 endpoint=b.endpoint, baudrate=b.baud or 115200,
+                                 wirelog_binding_id=b.id, created_at=utcnow()))
 
 
 def detach_virtual(session, profile, binding):
@@ -165,6 +203,10 @@ def detach_virtual(session, profile, binding):
 def mark(session, b, did):
     if did != b.bound_device_id:
         cleanup(session, b)
+        session.flush()
+        for port in configurations(session, b, did):
+            quarantine(port)
+        derive_log(session, b, did)
     b.manual_state = "manual_binding" if did else "manual_detach"
     b.auto_device_id = None
     b.bound_device_id = did

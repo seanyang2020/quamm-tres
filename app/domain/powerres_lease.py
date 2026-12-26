@@ -79,11 +79,11 @@ def _record_lease_event(session: Session, lease: PowerResLease, event: str) -> N
     from app.domain import powerres
 
     try:
-        powerres.record_change_event(
-            session, lease.node_id, lease.power_dev, lease.channel, "lease", event,
-        )
+        with session.begin_nested():
+            powerres.record_change_event(
+                session, lease.node_id, lease.power_dev, lease.channel, "lease", event,
+            )
     except Exception:
-        session.rollback()
         logger.warning(
             "powerres lease change event failed: %s ch=%s/%s/%s",
             event, lease.node_id, lease.power_dev, lease.channel,
@@ -94,6 +94,7 @@ def _record_lease_event(session: Session, lease: PowerResLease, event: str) -> N
 def expire_lazy(
     session: Session,
     node_id: str | None = None,
+    *, commit: bool = True,
 ) -> int:
     """惰性失效：expire_at < now 的 active 行置 expired（可限定单节点）。
 
@@ -119,7 +120,9 @@ def expire_lazy(
             lease_id=lease.lease_id,
         )
         _record_lease_event(session, lease, "expire")
-    if n:
+    if n and not commit:
+        session.flush()
+    elif n:
         try:
             session.commit()
         except Exception:
@@ -141,6 +144,7 @@ def acquire(
     ttl_sec: int | None = None,
     created_by: str | None = None,
     reason: str | None = None,
+    commit: bool = True,
 ) -> dict:
     """获取/续约租约；被他人持有 → 409 POWERRES_LEASE_HELD（detail 带 holder/expire_at）。"""
     node_id = str(node_id or "").strip()
@@ -161,7 +165,7 @@ def acquire(
     if ttl < 1 or ttl > 86400:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 ttl_sec: {ttl}")
 
-    expire_lazy(session, node_id=node_id)
+    expire_lazy(session, node_id=node_id, commit=False)
     now = utcnow()
     from app.domain import endpoint_update
     endpoint_update.require_available(session, node_id)
@@ -213,7 +217,10 @@ def acquire(
             lease_id=lease.lease_id, ttl_sec=ttl,
         )
         _record_lease_event(session, lease, "acquire")
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     return _lease_dict(lease)
 
 

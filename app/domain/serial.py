@@ -195,6 +195,8 @@ def upsert_ports(
             port = DeviceSerialPort(device_id=device_id, slot=slot, created_at=utcnow())
             session.add(port)
         port.wirelog_binding_id = None
+        if port.health_state == "conflict":
+            port.health_state, port.health_error = "unknown", None
         port.role = role
         port.label = (str(raw.get("label") or "").strip() or None)
         port.transport = transport
@@ -745,6 +747,7 @@ def run_action(
                 },
             ) from e
         acquired = True
+        node_res_svc.ensure_serial_port_accessible(session, device_id, port)
         if action_key == "power_cycle" and not act.steps:
             # 组合动作：power_off -> 保持 -> power_on
             off_act = (
@@ -994,6 +997,7 @@ def read_serial(
             {"port_slot": port.slot, "role": port.role, **(e.detail or {})},
         ) from e
     try:
+        node_res_svc.ensure_serial_port_accessible(session, device_id, port)
         r = serial_tcp.read_stream(
             _port_target(port), seconds=seconds, max_bytes=max_bytes,
             baudrate=port.baudrate or 115200,
@@ -1047,6 +1051,7 @@ def probe_port(
             continue
         serial_tcp.acquire(key, by, 30)
         try:
+            node_res_svc.ensure_serial_port_accessible(session, device_id, p)
             r = serial_tcp.probe_target(
                 _port_target(p), baudrate=p.baudrate or 115200, seconds=seconds
             )

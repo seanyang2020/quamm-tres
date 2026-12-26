@@ -153,7 +153,7 @@ def test_api_confirmation_holder_and_config(session, db):
             serial_tcp.release(key, "test")
         result = client.post(url, json=body, cookies=admin)
         assert result.status_code == 200, result.text
-    assert {p.slot for p in s.query(DeviceSerialPort)} == {1, 14}
+    assert {p.slot for p in s.query(DeviceSerialPort).filter_by(device_id=a.device_id)} == {1, 14}
 
 
 def test_virtual_limits_and_legacy(session):
@@ -241,3 +241,159 @@ def test_association_options_node_and_keyword(session):
         assert association_options(**args, node_id=first, q=q) == {"items": expected}
     assert association_options(**args, node_id=second, q="COM19") == {"items": []}
     assert association_options(**args, node_id="missing") == {"items": []}
+
+
+def test_migrated_serial_access(session):
+    from app.domain import serial
+    from app.models import DeviceSerialPort, SerialAction
+    s = session
+    n = _prov(s)["node_id"]
+    a, d = _seed_device(s), _seed_device(s)
+    p = _make_binding(s, n)
+    p.endpoint = "tcp://127.0.0.1:9211"
+    s.commit()
+    wirelog.bind_port(s, n, 1, a.device_id)
+    derived = s.query(DeviceSerialPort).one()
+    assert derived.wirelog_binding_id == p.id
+    for slot, role, source in [(2, "mode", None), (3, "log", p.id), (4, "power", None)]:
+        port = DeviceSerialPort(device_id=a.device_id, slot=slot, role=role, wirelog_binding_id=source,
+                                endpoint="127.0.0.1:9211", created_at=utcnow())
+        s.add(port)
+        s.flush()
+        s.add(SerialAction(port_id=port.id, action_key="test", steps=[{"data":"01","encoding":"hex"}]))
+    s.commit()
+    assert serial.run_action(s, a.device_id, "test", by="a", slot=2, dry_run=True)["steps"]
+    assert association.options(s, d.device_id)["items"][0]["configuration_conflict"]
+    wirelog.force_bind(s, n, request(s, p, d), "admin")
+    old = s.query(DeviceSerialPort).filter_by(device_id=a.device_id).all()
+    assert {p.slot for p in old} == {2, 3, 4}
+    assert s.query(SerialAction).count() == 3
+    for port in old:
+        assert not port.enabled and port.health_state == "conflict"
+        # A stale client re-enabling the row cannot override live ownership.
+        port.enabled, port.health_state = True, "unknown"
+        s.flush()
+        for fn, args, kw in [(serial.run_action, ["test"], dict(dry_run=True)),
+                             (serial.read_serial, [], {}), (serial.probe_port, [], {})]:
+            with pytest.raises(DomainError, match="归属"):
+                fn(s, a.device_id, *args, by="old", slot=port.slot, **kw)
+
+
+def test_bulk_aba(session):
+    from app.models import WireLogNode
+    n = _prov(session)["node_id"]
+    node = session.get(WireLogNode, n)
+    d = _seed_device(session)
+
+    def update(name):
+        comres._bulk_upsert_comres_bindings(session, node, [
+            dict(com=name, endpoint="tcp://10.0.0.51:9234", slot=1)], "10.0.0.51")
+        session.commit()
+        return session.query(WireLogPortBinding).one()
+
+    p = update("COM1")
+    body = request(session, p, d)
+    update("COM2")
+    update("COM1")
+    assert p.ownership_version >= 2
+    with pytest.raises(DomainError, match="刷新"):
+        wirelog.force_bind(session, n, body, "admin")
+
+
+def test_concurrent_force_admins(db, session):
+    n = _prov(session)["node_id"]
+    p = _make_binding(session, n)
+    bodies = [request(session, p, _seed_device(session)) for _ in range(2)]
+    barrier = Barrier(2, timeout=5)
+
+    def bind(body):
+        with db.session() as s:
+            barrier.wait()
+            try:
+                wirelog.force_bind(s, n, body, "admin")
+                return True
+            except DomainError as exc:
+                assert exc.code == "WL_PORT_CONFLICT"
+                return False
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(bind, bodies)) == 1
+
+
+def test_concurrent_idle_power_and_force(db, session, monkeypatch):
+    from app.domain import debug
+    from app.models import DebugLease, PowerResLease
+    from test_powerres import _seed_multi
+    n = _prov(session)["node_id"]
+    _seed_multi(session, n)
+    p, d = _make_binding(session, n), _seed_device(session)
+    auth = db.auth("user01@corp.com")
+    power = dict(resource(n, "relay1:CH1"), kind=debug.POWER, power_dev="relay1", channel=1)
+    rows = [resource(n, "slot1"), power]
+    now = utcnow()
+    did = "DBG-POWER"
+    session.add(DebugDevice(device_id=did, principal_id=auth.principal.id, lease_id="idle", purpose="test",
+                            resources=rows, expires_at=now + timedelta(days=1)))
+    session.add(DebugLease(device_id=did, principal_id=auth.principal.id, credential_id=auth.credential.id,
+                           lease_id="idle", state="RELEASED", purpose="test", origin="web", resources=rows,
+                           created_at=now, last_heartbeat_at=now, expires_at=now))
+    debug_binding.backfill(session)
+    session.commit()
+    body = request(session, p, d)
+    barrier = Barrier(2, timeout=5)
+
+    def action(*args, **kwargs):
+        with db.session() as check:
+            assert check.query(PowerResLease).one().state == debug.powerres_lease.STATE_ACTIVE
+        return {"result": "ok"}
+
+    monkeypatch.setattr(debug.powerres, "channel_action", action)
+
+    def run(write):
+        with db.session() as s:
+            s.connection()
+            barrier.wait()
+            if write:
+                return debug.device_power(s, auth, did, power["resource_id"], "power_on", True)["ok"]
+            return wirelog.force_bind(s, n, body, "admin")["device_id"] == d.device_id
+
+    with ThreadPoolExecutor(2) as pool:
+        assert all(pool.map(run, [True, False]))
+    session.expire_all()
+    assert session.get(DebugDevice, did).resources == [power]
+    assert p.bound_device_id == d.device_id
+    assert session.query(PowerResLease).one().state != debug.powerres_lease.STATE_ACTIVE
+
+
+def test_short_lease_expiry_does_not_commit_reservation(session):
+    from app.domain import powerres_lease
+    from app.models import PowerResLease
+    from test_powerres import _seed_multi
+    n = _prov(session)["node_id"]
+    _seed_multi(session, n)
+    powerres_lease.acquire(session, n, "relay1", 1, "expired")
+    session.query(PowerResLease).one().expire_at = utcnow() - timedelta(minutes=1)
+    session.commit()
+    powerres_lease.acquire(session, n, "relay1", 1, "new", commit=False)
+    session.rollback()
+    original = session.query(PowerResLease).one()
+    assert original.holder == "expired" and original.state == powerres_lease.STATE_ACTIVE
+
+
+def test_independent_powercom_survives_force(session):
+    from app.domain import serial
+    from app.models import PowerResBinding
+    from test_powerres_binding_note import _bind
+    n = _prov(session)["node_id"]
+    old, new = _seed_device(session), _seed_device(session)
+    _bind(session, n, old)
+    binding = session.query(PowerResBinding).one()
+    p = _make_binding(session, n, 5)
+    p.endpoint = "tcp://127.0.0.1:9233"
+    session.commit()
+    wirelog.bind_port(session, n, 5, old.device_id)
+    wirelog.force_bind(session, n, request(session, p, new), "admin")
+    session.refresh(binding)
+    assert binding.enabled and binding.device_id == old.device_id
+    plan = serial.run_action(session, old.device_id, "power_on", slot=binding.slot, by="test", dry_run=True)
+    assert plan["steps"] and plan["port"]["endpoint"] == binding.endpoint

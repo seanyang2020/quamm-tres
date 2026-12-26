@@ -35,3 +35,26 @@ test('offline PowerCom target remains selectable', () => {
   }
   assert.equal(MAX_POWER_CHANNELS,3)
 })
+
+import { replacementState } from '../src/wirelogAssociation.js'
+
+test('full device offers two idle replacements and submits the selected revision', () => {
+  const owned = [1, 2, 3].map(slot => ({node_id:'old', slot, revision:'r'+slot,
+    bound_device_id:'dev', can_force_rebind:slot !== 1}))
+  const source = {...row, replace_required:true}
+  const state = replacementState([source, ...owned], 'dev')
+  assert.equal(state.required, true)
+  assert.deepEqual(state.options, owned.slice(1))
+  assert.deepEqual(forceBindBody(source, 'dev', 'checked', state.options[1]).replace,
+    {node_id:'old',slot:3,expected_revision:'r3'})
+  assert.equal(replacementState(owned, 'dev').required, true)
+})
+
+test('full device with no eligible replacement explains the block', () => {
+  const source = {...row, replace_required:true}
+  assert.deepEqual(replacementState([source], 'dev'), {required:true, options:[]})
+  assert.equal(forceBindBody(source, 'dev', 'checked'), null)
+  const src = readFileSync(new URL('../src/App.vue', import.meta.url),'utf8')
+  assert.match(src, /replacement.required && !replacementOptions.length[^]*当前无可替换端口/)
+  assert.match(src, /el-select v-else-if="replacement.required"/)
+})

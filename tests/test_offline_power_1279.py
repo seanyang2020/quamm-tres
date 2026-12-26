@@ -89,6 +89,8 @@ def test_power_gates(db, session):
             apply(**bad)
     result = apply()
     d.last_seen_at, d.health_level = utcnow(), "L3"
+    from app.domain import serial_link
+    serial_link.record_adb_probe(d, utcnow())
     session.commit()
     leasing.release(session, auth, result["lease"]["lease_id"])
     assert d.status == "available"
@@ -221,3 +223,132 @@ def test_busy_power(db, session, key):
         assert not session.query(Lease).count()
     finally:
         serial_tcp.release(key, "other")
+
+
+@pytest.mark.parametrize("web", [True, False])
+@pytest.mark.parametrize("powered,status", [(True, "available"), (False, "available"), (False, "offline")])
+def test_display_offline_direct_never_queues(db, session, web, powered, status):
+    from app.models import QueueEntry
+    d = setup_device(session) if powered else _add_device(session)
+    d.source, d.status, d.health_level = "serial", status, "L3"
+    session.commit()
+    if powered:
+        row, = db.call(USER, res_list_devices)
+        assert row["status"] == "offline" and row["force_claimable"]
+    if web:
+        if powered:
+            result = leasing.web_apply(session, db.auth(USER), d.device_id)
+        else:
+            with pytest.raises(DomainError, match="电源"):
+                leasing.web_apply(session, db.auth(USER), d.device_id)
+    else:
+        result = db.call(USER, res_apply, device_id=d.device_id)
+        if not powered:
+            assert result["error"] == "OFFLINE_FORCE_UNSUPPORTED"
+    if powered:
+        assert result["state"] == "GRANTED" and result["lease"]["force_offline"]
+    assert not session.query(QueueEntry).count()
+
+
+@pytest.mark.parametrize("event,end", [
+    ("heartbeat", "release"), ("heartbeat", "expire"), ("heartbeat", "timeout"),
+    ("failure", "release"), ("tcp", "release"), ("link", "release"),
+])
+def test_recovery_evidence(db, session, event, end):
+    from app.models import WireLogPortBinding
+    from app.runtime_config import set_runtime_value
+    d = setup_device(session)
+    d.source, d.health_level = "serial", "L3"
+    b = WireLogPortBinding(node_id=session.query(WireLogNode).one().node_id, slot=1,
+                           bound_device_id=d.device_id, endpoint="tcp://127.0.0.1:9100",
+                           health_state="online", reach_ok=True,
+                           reach_checked_at=utcnow() - timedelta(days=2))
+    session.add(b)
+    session.commit()
+    auth = db.auth(USER)
+    lid = leasing.web_apply(session, auth, d.device_id)["lease"]["lease_id"]
+    l = session.get(Lease, lid)
+    b.last_checked_at = d.last_seen_at = utcnow()
+    if event in ("failure", "tcp"):
+        b.reach_ok, b.reach_checked_at = event == "tcp", utcnow()
+    if event == "link":
+        b.link_state, b.link_checked_at = "ok", utcnow()
+    recovered = event in ("tcp", "link")
+    if not recovered:
+        other = db.auth("user02@corp.com")
+        q = leasing.enqueue(session, other.principal, other.credential.id, "device", d.device_id, None)
+    if end == "expire":
+        l.expires_at = utcnow() - timedelta(hours=1)
+        session.commit()
+        leasing.expire_scan(session)
+        leasing.expire_scan(session)
+    elif end == "timeout":
+        set_runtime_value(session, "heartbeat_required", True)
+        l.last_heartbeat_at = utcnow() - timedelta(days=1)
+        session.commit()
+        assert leasing.heartbeat_scan(session) == 1
+    else:
+        session.commit()
+        leasing.release(session, auth, lid)
+    session.refresh(d)
+    assert d.status == ("available" if recovered else "offline")
+    if not recovered:
+        from app.domain import serial_link
+        serial_link.reconcile_devices(session, [d.device_id])
+        assert d.status == "offline"
+        session.refresh(q)
+        assert q.state == "QUEUED" and session.query(Lease).count() == 1
+
+
+def test_concurrent_quota(db, session):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app.models import Principal, QueueEntry
+    d = setup_device(session)
+    other = _add_device(session, "second")
+    other.ip, other.status = "10.0.0.51", "offline"
+    session.query(Principal).filter_by(email=USER).one().quota = 1
+    session.commit()
+    node = _add_node(session, "second-node")["node_id"]
+    _bind(session, node, other, ch=3, endpoint="tcp://127.0.0.1:9263")
+    hub = session.get(WireLogNode, node)
+    hub.status, hub.last_heartbeat_at = "online", utcnow()
+    session.commit()
+    assert len(db.call(USER, res_list_devices)) == 2
+    barrier = Barrier(2, timeout=5)
+
+    def claim(did):
+        barrier.wait()
+        return db.call(USER, res_apply, device_id=did)
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(claim, [d.device_id, other.device_id]))
+    assert {r.get("error", r.get("state")) for r in results} == {"GRANTED", "QUOTA_EXCEEDED"}
+    assert session.query(Lease).count() == 1 and not session.query(QueueEntry).count()
+
+
+def test_web_online_require(db, session):
+    d = _add_device(session)
+    d.model_class = "QM102V"
+    session.commit()
+    with pytest.raises(DomainError, match="能力"):
+        leasing.web_apply(session, db.auth(USER), d.device_id, require={"screen": False})
+
+
+@pytest.mark.parametrize("event", ["old", "wrong_ip", "heartbeat"])
+def test_adb_recovery_requires_verified_target(db, session, event):
+    from app.domain import serial_link
+    d = setup_device(session)
+    auth = db.auth(USER)
+    serial_link.record_adb_probe(d, utcnow() - timedelta(seconds=10))
+    session.commit()
+    lid = leasing.web_apply(session, auth, d.device_id)["lease"]["lease_id"]
+    d.last_seen_at, d.health_level = utcnow(), "L3"
+    if event == "wrong_ip":
+        serial_link.record_adb_probe(d, utcnow())
+        d.ip = "10.0.0.52"
+    elif event == "heartbeat":
+        serial_link.record_adb_probe(d, None)
+    session.commit()
+    leasing.release(session, auth, lid)
+    assert d.status == "offline"

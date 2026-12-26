@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, not_, or_, update
+from sqlalchemy import case, func, and_, not_, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1373,7 +1373,7 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
 def _link_timestamp(port, now):
     from app.domain.serial_link import _parse_ts
     if "link_checked_at" not in port:
-        return now
+        return None
     stamp = _parse_ts(port["link_checked_at"])
     return min(stamp, now) if stamp else datetime.min
 
@@ -1654,6 +1654,12 @@ def _bulk_upsert_comres_bindings(
         stmt = stmt.on_conflict_do_update(
             index_elements=["node_id", "com_key"],
             set_={
+                "ownership_version": case(
+                    (or_(*(getattr(WireLogPortBinding, field).is_distinct_from(getattr(excluded, field))
+                           for field in ("slot", "endpoint", "com_name"))),
+                     func.coalesce(WireLogPortBinding.ownership_version, 0) + 1),
+                    else_=WireLogPortBinding.ownership_version,
+                ),
                 "slot": excluded.slot,
                 "endpoint": excluded.endpoint,
                 "tcp_port": excluded.tcp_port,
@@ -2615,6 +2621,7 @@ def _plan_identity_batch(session, node, touched, ports):
             b.shell_ip = b.shell_mac = None
             b.shell_reachable = bool(p.get("shell_reachable"))
             b.link_state = p.get("link_state")
+            b.link_checked_at = _link_timestamp(p, utcnow())
             if decision:
                 b.fingerprint_json = b.probe_json = None
             else:

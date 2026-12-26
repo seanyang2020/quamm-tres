@@ -709,12 +709,8 @@ def ensure_web_admin_lease(
 
 def _recovered(session, device, lease):
     from app.domain import serial_link
-    fresh = device.last_seen_at and device.last_seen_at >= lease.granted_at
-    if serial_link.serial_required(device):
-        fresh = any(serial_link.binding_link_ok(b, n) and
-                    any(t and t >= lease.granted_at for t in (b.link_checked_at, b.last_checked_at, b.reach_checked_at))
-                    for b, n in serial_link.links(session, device.device_id))
-    return bool(device.health_level == HealthLevel.L3 and fresh and serial_link.can_apply(session, device))
+    return (device.health_level == HealthLevel.L3
+            and serial_link.recovery_verified(session, device, lease))
 
 
 def _existing(lease):
@@ -787,10 +783,11 @@ def _force_apply(session, auth, did, agent, ttl, purpose, origin, require=None):
 
 
 def _offline_power_target(session, device):
-    """仅将离线且有电源绑定的实体设备转入加锁复核，保留普通设备的探测流程。"""
-    from app.models import PowerResBinding
-    return (device is not None and device.status == DeviceStatus.OFFLINE
-            and session.query(PowerResBinding.id).filter_by(device_id=device.device_id).first() is not None)
+    from app.domain import serial_link
+    return device is not None and (
+        device.status == DeviceStatus.OFFLINE or
+        (device.status == DeviceStatus.AVAILABLE and not serial_link.can_apply(session, device))
+    )
 
 
 def web_apply(
@@ -894,6 +891,10 @@ def web_apply(
     from app.domain.device_review import pending
     if pending(device):
         raise DomainError("DEVICE_PENDING_REVIEW", "串口发现的设备尚未确认品类")
+    if require:
+        model = session.get(ProductType, device.model_class) if device.model_class else None
+        if not _device_matches_require(device, model, require)[0]:
+            raise DomainError("NO_MATCHING_DEVICE", "设备能力不符合申请要求")
     if not can_apply(session, device):
         raise DomainError("DEVICE_NOT_READY", "无有效串口链路")
     if not (
@@ -1180,6 +1181,12 @@ def apply(
 
     # 无空闲 -> 排队
     ownership.lock(session)
+    if device_id and target is None and product_type is None:
+        # The link may have gone down between candidate selection and admission.
+        current = session.get(Device, device_id, populate_existing=True)
+        if _offline_power_target(session, current):
+            return _force_apply(session, auth, device_id, agent_info, _ttl_minutes(session, expected_minutes),
+                                purpose, "agent", require)
     entry = enqueue(session, principal, credential_id, target_type, target_code, purpose, priority)
     pos = position(session, entry)
     session.commit()

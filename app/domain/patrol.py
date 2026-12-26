@@ -176,7 +176,7 @@ def run_patrol_round(
             if d.status == DeviceStatus.PENDING and not d.locked and not serial_link.serial_required(d):
                 d.status = DeviceStatus.AVAILABLE  # 转正（10 §5）
                 audit.record(session, actor="system", action="auto_promote", device_id=d.device_id)
-            elif was_offline and not d.locked:
+            elif was_offline and not d.locked and serial_link.permits_offline_recovery(session, d):
                 if _has_active_lease(session, d.device_id):
                     d.status = DeviceStatus.OCCUPIED
                 else:

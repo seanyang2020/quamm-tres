@@ -115,13 +115,13 @@ def inspect_port(session, b, target, active):
                                                   DebugLease.state.in_(debug_device.BUSY)).first():
         reasons.append("虚拟设备占用或释放中")
     configs = ownership.configurations(session, b, target.device_id)
-    configuration = any(p.wirelog_binding_id != b.id for p in configs)
+    configuration = any(not ownership.disposable(session, b, p) for p in configs)
     if any(p.device_id in active for p in configs):
         reasons.append("同地址的串口配置仍在租用")
     if any(serial_tcp.holder_of(serial._hold_key(p)) for p in configs):
         reasons.append("历史配置仍有串口任务")
     if configuration:
-        reason += "，另有独立或来源不明的配置，需核实并保留"
+        reason += "，存在独立配置或动作，换绑将保留并禁用冲突配置"
     if b.manual_state == "manual_binding" and not strong:
         conflict = True
         level = "conflict"

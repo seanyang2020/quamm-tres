@@ -172,6 +172,14 @@ export function filterAssociationOptions(items, keyword, nodeId, slot) {
   })
 }
 
+export function replacementState(rows, deviceId) {
+  const owned = rows.filter(r => deviceId && r.bound_device_id === deviceId)
+  return {
+    required: !!deviceId && (owned.length >= 3 || rows.some(r => r.replace_required)),
+    options: owned.filter(r => r.can_force_rebind && !r.runtime_busy),
+  }
+}
+
 export function forceBindBody(row, deviceId, reason, replacement) {
   if (!row.can_force_rebind || row.runtime_busy || !row.revision || !reason?.trim()) return null
   if (row.replace_required && (!replacement?.revision || replacement.bound_device_id !== deviceId ||
