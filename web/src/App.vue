@@ -2086,11 +2086,12 @@ async function navigateAppRoute(partial, opts = {}) {
 function resolveLegacyRoute(dry = false, fromHistory = false) {
   try {
     let parsed = parseTresRoute(window.location.hash, window.location.pathname)
-    if (parsed.passthrough && dry) {
+    if (parsed.passthrough) {
+      // 登录扫码 hash 必须留给 PhoneAssist 读取，登录后也不能改写成 #/devices。
       lastAppliedHash = String(window.location.hash || '')
+      if (!dry) loadAppRoute(parseTresRoute('#/devices', window.location.pathname))
       return true
     }
-    if (parsed.passthrough) parsed = parseTresRoute('#/devices', window.location.pathname)
     applyingAppRoute = true
     try {
       applyParsedRouteState(parsed)

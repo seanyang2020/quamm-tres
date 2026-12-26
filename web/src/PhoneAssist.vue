@@ -24,6 +24,8 @@ const pending = ref(null), hours = ref(1), code = ref(''), busy = ref(false)
 const digits = computed(() => loginDigits(code.value))
 const validCode = computed(() => /^[0-9]{6}$/.test(digits.value))
 const cameraHint = ref(''), capture = ref()
+// 只探测能力，不在非安全页面调用 getUserMedia。
+const liveScanSupported = !!(window.isSecureContext && navigator.mediaDevices?.getUserMedia)
 function submitNumber() {
   if (validCode.value && mode.value === 'number') lookup(digits.value)
 }
@@ -99,14 +101,12 @@ function decode(jsQR, source, w, h) {
   return true
 }
 async function camera() {
-  change('camera')
-  const current = epoch
-  if (!navigator.mediaDevices?.getUserMedia) {
-    cameraHint.value = window.isSecureContext
-      ? '浏览器不支持实时扫码。请拍摄电脑登录二维码或从相册选择。'
-      : '当前连接不支持实时扫码。请拍摄电脑登录二维码，或在可信 HTTPS 页面打开。'
+  if (!liveScanSupported) {
+    change('number')
     return
   }
+  change('camera')
+  const current = epoch
   try {
     await nextTick()
     if (current !== epoch) return
@@ -178,7 +178,7 @@ async function manage(id) {
 }
 function open() {
   modal.value.showModal()
-  if (navigator.mediaDevices?.getUserMedia) camera()
+  if (liveScanSupported) camera()
   else change('number')
 }
 </script>
@@ -195,7 +195,7 @@ function open() {
     </header>
     <p v-if="mode==='loading'" role="status">正在读取电脑登录请求…</p>
     <template v-else-if="['camera','number'].includes(mode)">
-      <nav>
+      <nav v-if="liveScanSupported">
         <button :class="{on:mode==='camera'}" @click="camera">扫码</button>
         <button :class="{on:mode==='number'}" @click="change('number')">数字码</button>
       </nav>
@@ -203,7 +203,6 @@ function open() {
         <template v-if="cameraHint">
           <p role="status">{{ cameraHint }}</p>
           <button class="primary" :disabled="busy" @click="capture.click()">拍照识别二维码</button>
-          <input hidden type="file" capture="environment" accept="image/*" ref="capture" @change="fromAlbum">
           <button class="link" :disabled="busy" @click="camera">重试实时扫码</button>
         </template>
         <template v-else>
@@ -219,7 +218,9 @@ function open() {
         <small id="assist-digits" role="status">{{ /[^0-9]/.test(digits) || digits.length > 6
           ? '请输入恰好 6 位数字' : '已输入 ' + digits.length + ' / 6 位' }}</small>
         <button class="primary" :disabled="!validCode || busy">下一步</button>
+        <button v-if="!liveScanSupported" type="button" class="link" :disabled="busy" @click="capture.click()">拍照识别二维码</button>
       </form>
+      <input hidden type="file" capture="environment" accept="image/*" ref="capture" @change="fromAlbum">
       <input hidden type="file" ref="album" accept="image/*" @change="fromAlbum">
       <button class="link" :disabled="busy" @click="album.click()">从相册识别</button>
       <button class="link" @click="manage()">已授权电脑</button>
@@ -268,6 +269,7 @@ nav .on{background:white;color:#145abb!important;box-shadow:0 2px 5px #18395a18}
 video{width:100%;height:100%;object-fit:cover}
 p{font-size:14px;color:#566a82}
 .assist .primary{display:block;width:100%;color:white;background:#1662cd;font-weight:600;margin-top:14px}
+form .link{display:block;width:100%}
 button:disabled{opacity:.5}
 #assist-digits{display:block;margin-top:6px;color:#52647a}
 input[type=text]{width:100%;box-sizing:border-box;padding:14px;border:1px solid #a6bcd5;border-radius:10px;text-align:center;letter-spacing:6px;font:600 26px monospace;color:#23496e}

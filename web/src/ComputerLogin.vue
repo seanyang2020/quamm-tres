@@ -90,7 +90,7 @@ onUnmounted(reset)
       <span v-if="qr"> · {{ Math.floor(remaining/60) }}:{{ String(remaining%60).padStart(2,'0') }}</span>
     </div>
     <div v-if="state==='waiting'" class="backup">
-      <span>无法扫码？在手机 TRES「扫一扫 → 数字码」输入</span>
+      <span>无法扫码？在手机 TRES「扫一扫」输入数字码</span>
       <b>{{ code }}</b>
     </div>
     <p v-else-if="state==='scanned'">请勿将校验数字告诉其他人</p>
