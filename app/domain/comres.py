@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import case, func, and_, not_, or_, update
+from sqlalchemy import literal, case, func, and_, not_, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1349,8 +1349,8 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
-    (binding.link_checked_at, binding.link_rejected_until,
-     binding.link_rejected_at, invalidate) = _link_observation(port, binding.last_checked_at, binding)
+    stamp, rejected, boundary, invalidate = _link_observation(port, binding.last_checked_at, binding)
+    binding.link_checked_at = stamp
 
     # 新建或 endpoint/tcp_port 变化 → 需要即时探测；变化时先清旧 reach_*，避免残留
     endpoint_changed = (
@@ -1359,11 +1359,33 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         or old_tcp_port != binding.tcp_port
     )
     needs_probe = bool((endpoint_changed or invalidate) and (binding.endpoint or "").strip())
-    if (needs_probe or invalidate) and not is_new:
-        binding.reach_ok = None
-        binding.reach_error = None
-        binding.reach_checked_at = None
+    if is_new:
+        binding.link_rejected_until, binding.link_rejected_at = rejected, boundary
+    else:
+        session.flush()
+        values = _heartbeat_evidence(literal(stamp), literal(binding.last_checked_at), endpoint_changed)
+        session.execute(update(WireLogPortBinding).where(WireLogPortBinding.id == binding.id)
+                        .values(**values).execution_options(synchronize_session=False))
+        session.refresh(binding, attribute_names=list(values))
     return binding, needs_probe
+
+
+def _heartbeat_evidence(stamp, now, moved):
+    """Evaluate against the row at UPDATE time, including ON CONFLICT retries."""
+    b = WireLogPortBinding
+    future = stamp > now
+    legacy = and_(b.link_rejected_until.isnot(None), b.link_rejected_at.is_(None))
+    advance = and_(future, or_(b.link_rejected_at.is_(None), now > b.link_rejected_at))
+    clear = or_(moved, legacy, and_(future, or_(b.reach_checked_at.is_(None),
+                                               b.reach_checked_at <= now)))
+    return {
+        "link_rejected_until": case(
+            (and_(future, or_(b.link_rejected_until.is_(None), stamp > b.link_rejected_until)), stamp),
+            else_=b.link_rejected_until),
+        "link_rejected_at": case((or_(legacy, advance), now), else_=b.link_rejected_at),
+        **{field: case((clear, None), else_=getattr(b, field))
+           for field in ("reach_ok", "reach_checked_at", "reach_error")},
+    }
 
 
 def _link_observation(port, now, binding):
@@ -1612,7 +1634,6 @@ def _bulk_upsert_comres_bindings(
         )
         stamp, rejected, boundary, invalidate = _link_observation(port, now, binding)
         needs_probe = bool((endpoint_changed or invalidate) and (endpoint_for_row or "").strip())
-        clear_reach = is_new or needs_probe or invalidate
         probe_flags[idx] = needs_probe
 
         upsert_rows.append({
@@ -1639,11 +1660,6 @@ def _bulk_upsert_comres_bindings(
             "allocated_by": None if is_new else binding.allocated_by,
             "allocated_at": None if is_new else binding.allocated_at,
             "allocated_expire": None if is_new else binding.allocated_expire,
-            "reach_ok": None if clear_reach else binding.reach_ok,
-            "reach_error": None if clear_reach else binding.reach_error,
-            "reach_checked_at": (
-                None if clear_reach else binding.reach_checked_at
-            ),
             "probe_fail_streak": (
                 0 if is_new else int(getattr(binding, "probe_fail_streak", 0) or 0)
             ),
@@ -1685,13 +1701,12 @@ def _bulk_upsert_comres_bindings(
                 "shell_reachable": excluded.shell_reachable,
                 "link_state": excluded.link_state,
                 "link_checked_at": excluded.link_checked_at,
-                "link_rejected_until": excluded.link_rejected_until,
-                "link_rejected_at": excluded.link_rejected_at,
+                **_heartbeat_evidence(excluded.link_checked_at, excluded.last_checked_at, or_(
+                    WireLogPortBinding.endpoint.is_distinct_from(excluded.endpoint),
+                    WireLogPortBinding.tcp_port.is_distinct_from(excluded.tcp_port),
+                )),
                 "fingerprint_json": excluded.fingerprint_json,
                 "last_checked_at": excluded.last_checked_at,
-                "reach_ok": excluded.reach_ok,
-                "reach_error": excluded.reach_error,
-                "reach_checked_at": excluded.reach_checked_at,
             },
         )
         session.execute(stmt)
@@ -2635,7 +2650,8 @@ def _plan_identity_batch(session, node, touched, ports):
             b.shell_ip = b.shell_mac = None
             b.shell_reachable = bool(p.get("shell_reachable"))
             b.link_state = p.get("link_state")
-            b.link_checked_at, b.link_rejected_until, b.link_rejected_at, _ = _link_observation(p, utcnow(), b)
+            # Heartbeat already persisted the monotonic rejection fences.
+            b.link_checked_at = _link_observation(p, utcnow(), b)[0]
             if decision:
                 b.fingerprint_json = b.probe_json = None
             else:
@@ -3060,6 +3076,7 @@ def _write_reach_row(
 
     s = SessionLocal()
     try:
+        ownership.lock(s)
         result = s.execute(
             update(WireLogPortBinding)
             .where(WireLogPortBinding.id == int(binding_id))
@@ -3788,6 +3805,7 @@ def _bulk_write_reach(mappings: list[dict]) -> None:
 
     s = SessionLocal()
     try:
+        ownership.lock(s)
         from app.domain.serial_link import reconcile_devices
         affected = set()
         for row in mappings:

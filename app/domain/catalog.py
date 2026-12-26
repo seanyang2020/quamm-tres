@@ -788,6 +788,11 @@ def _apply_probe_result(
     置 offline（不等巡检失败阈值），但**有活跃租约的设备只更新健康度**，不动状态，
     避免破坏租约状态机。后台巡检仍走自己的阈值逻辑，不走这里。
     """
+    if session is not None:
+        target = (device.ip, device.adb_port, device.source)
+        device = link_status.lock_device(session, device.device_id)
+        if device is None or (device.ip, device.adb_port, device.source) != target:
+            return False, False
     before_status = device.status
     device.last_probe_at = utcnow()
     probed_version = (result.extra or {}).get("firmware_version")
@@ -802,7 +807,11 @@ def _apply_probe_result(
         from app.domain import serial_link
         serial_link.record_adb_probe(device, device.last_probe_at if result.reachable_l3 else None, result)
     promoted = demoted = False
-    if result.reachable_l3:
+    allowed = before_status != DeviceStatus.OFFLINE or (
+        session is not None and link_status.permits_offline_recovery(session, device))
+    if result.reachable_l3 and not allowed:
+        device.health_level = HealthLevel.L0
+    elif result.reachable_l3:
         device.health_level = HealthLevel.L3
         device.consecutive_failures = 0
         device.last_seen_at = utcnow()
@@ -811,8 +820,6 @@ def _apply_probe_result(
         if (
             before_status in (DeviceStatus.PENDING, DeviceStatus.OFFLINE)
             and not bool(device.locked)
-            and (before_status != DeviceStatus.OFFLINE
-                 or (session is not None and link_status.permits_offline_recovery(session, device)))
         ):
             device.status = DeviceStatus.AVAILABLE
             promoted = True
@@ -915,12 +922,20 @@ def _device_probe_serial_registered(
     reachable = level == HealthLevel.L3
     from app.domain.serial_link import binding_link_ok
 
-    node = session.get(WireLogNode, binding.node_id)
+    d = serial_link.lock_device(session, d.device_id)
+    session.refresh(binding)
+    if binding.bound_device_id != d.device_id:
+        raise DomainError("NO_BINDING", "探测期间串口归属发生变化")
+    node = session.get(WireLogNode, binding.node_id, populate_existing=True)
     link_ok = binding_link_ok(binding, node)
+    allowed = d.status != DeviceStatus.OFFLINE or serial_link.permits_offline_recovery(session, d)
     before = d.status
     promoted, demoted = False, False
     d.last_probe_at = utcnow()
-    if reachable:
+    if not allowed:
+        d.health_level = HealthLevel.L0
+        d.last_probe_error = "缺少有效的离线恢复证据"
+    elif reachable:
         d.health_level = HealthLevel.L3
         d.consecutive_failures = 0
         d.last_seen_at = utcnow()
@@ -1708,7 +1723,7 @@ def device_register(
     elif existing is not None and _has_active_lease(session, device.device_id):
         device.status = DeviceStatus.OCCUPIED
     elif device.status == DeviceStatus.OFFLINE and not link_status.permits_offline_recovery(session, device):
-        pass
+        device.health_level = HealthLevel.L0
     elif device.health_level == HealthLevel.L3:
         device.status = DeviceStatus.AVAILABLE
         device.consecutive_failures = 0

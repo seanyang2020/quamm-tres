@@ -97,6 +97,7 @@ def run_patrol_round(
             .first()
         ) is not None
         from app.domain import serial_link
+        serial_probe = False
         adb_ok = None
         if serial_link.serial_required(d) or d.source == "serial" or has_serial:
             result = None
@@ -109,7 +110,7 @@ def run_patrol_round(
                 if adb_ok:
                     result = adb
             if result is None:
-                result = _serial_device_result(session, d)
+                serial_probe = True
         elif not d.ip:
             continue
         # device 表的 ip/adb_port 即探测地址；端口缺失时按 ip:5555 组。
@@ -142,12 +143,12 @@ def run_patrol_round(
                     session, actor="system", action="pending_knock_recover",
                     device_id=d.device_id, detail=knock_detail,
                 )
-        from app.domain import serial_ownership
-        serial_ownership.lock(session)
-        d = session.get(Device, did, populate_existing=True, with_for_update=True)
+        d = serial_link.lock_device(session, did)
         if d is None or (d.ip, d.adb_port, d.status, d.locked, d.last_probe_at) != before:
             session.rollback()
             continue
+        if serial_probe:
+            result = _serial_device_result(session, d)
         d.last_probe_at = utcnow()
         # v0.14：真实设备探测顺带读到的固件版本回填（读不到则保留原值）
         probed_version = (result.extra or {}).get("firmware_version")
@@ -166,6 +167,9 @@ def run_patrol_round(
                 from app.domain.device_review import auto_classify
                 auto_classify(session, d, result)
 
+        if (result.reachable_l3 and d.status == DeviceStatus.OFFLINE
+                and not serial_link.permits_offline_recovery(session, d)):
+            result = ProbeResult(level=HealthLevel.L0, error="缺少有效的离线恢复证据")
         if result.reachable_l3:
             d.health_level = HealthLevel.L3
             was_offline = d.status == DeviceStatus.OFFLINE
@@ -176,7 +180,7 @@ def run_patrol_round(
             if d.status == DeviceStatus.PENDING and not d.locked and not serial_link.serial_required(d):
                 d.status = DeviceStatus.AVAILABLE  # 转正（10 §5）
                 audit.record(session, actor="system", action="auto_promote", device_id=d.device_id)
-            elif was_offline and not d.locked and serial_link.permits_offline_recovery(session, d):
+            elif was_offline and not d.locked:
                 if _has_active_lease(session, d.device_id):
                     d.status = DeviceStatus.OCCUPIED
                 else:

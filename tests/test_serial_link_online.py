@@ -508,3 +508,171 @@ def test_same_future_report_refreshes_boundary(session, monkeypatch, bulk):
         session.commit()
         now += timedelta(seconds=1)
     assert serial_link.maybe_recover_binding_device(session, b)
+
+
+def _heartbeat_before_lock(db, session, monkeypatch, host, report):
+    from app.domain import serial_ownership
+
+    lock = serial_ownership.lock
+    boundaries = []
+
+    def interleave(s):
+        if s is session and not boundaries:
+            with db.session() as other:
+                comres.heartbeat(other, host["node_token"], dict(
+                    node_id=host["node_id"], local_ip="127.0.0.1", ports=[report]))
+                row = other.query(WireLogPortBinding).filter_by(node_id=host["node_id"]).one()
+                assert row.link_rejected_at and row.reach_ok is None
+                boundaries.append(row.link_rejected_at)
+        lock(s)
+
+    monkeypatch.setattr(serial_ownership, "lock", interleave)
+    return boundaries
+
+
+@pytest.mark.parametrize("history", [None, "ordinary", "forced"])
+def test_patrol_concurrent_heartbeat(db, session, monkeypatch, history):
+    from app.domain import leasing
+    from app.models import Lease
+
+    host, did, bid = _seed_serial_device(session)
+    now = utcnow()
+    if history:
+        prior = Lease(lease_id="previous", device_id=did, state="RELEASED",
+                      force_offline=history == "forced", ttl_minutes=5,
+                      principal_id=db.auth("user01@corp.com").principal.id,
+                      granted_at=now - timedelta(seconds=10), created_at=now - timedelta(seconds=10))
+        session.add(prior)
+    auth = db.auth("user02@corp.com")
+    q = leasing.enqueue(session, auth.principal, auth.credential.id, "device", did, None)
+    b = session.get(WireLogPortBinding, bid)
+    b.reach_ok, b.reach_checked_at = True, now
+    session.commit()
+    rows = serial_link.links(session, did)
+    assert serial_link.binding_link_ok(*rows[0])
+    report = dict(com=b.com_name, endpoint=b.endpoint, health_state="online",
+                  link_state="ok", link_checked_at=(now + timedelta(days=1)).isoformat())
+    boundaries = _heartbeat_before_lock(db, session, monkeypatch, host, report)
+    patrol.run_patrol_round(session, [did])
+    d = session.get(Device, did)
+    assert boundaries and (d.status, d.health_level) == (DeviceStatus.OFFLINE, HealthLevel.L0)
+    assert not serial_link.permits_offline_recovery(session, d)
+    leasing._wake_queue(session, d)
+    session.commit()
+    assert q.state == "QUEUED" and d.status == DeviceStatus.OFFLINE
+    with db.session() as fresh:
+        assert not serial_link.recover_device_if_offline(fresh, did)
+        assert fresh.query(Lease).count() == int(bool(history))
+        assert fresh.get(WireLogPortBinding, bid).reach_ok is None
+    if history == "ordinary":
+        d.ip = "127.0.0.1"
+        serial_link.record_adb_probe(d, utcnow())
+        assert serial_link.recover_device_if_offline(session, did)
+    else:
+        monkeypatch.setattr(comres, "_tcp_probe", lambda *args: (True, None))
+        assert comres.probe_reach(session, node_id=host["node_id"])["ok"] == 1
+        session.refresh(d)
+    assert d.status == DeviceStatus.AVAILABLE
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_patrol_concurrent_legacy_backfill(db, session, monkeypatch, retain):
+    host, did, bid = _seed_serial_device(session)
+    b = session.get(WireLogPortBinding, bid)
+    stamp = utcnow() + timedelta(days=1)
+    b.link_checked_at = b.link_rejected_until = stamp
+    b.link_rejected_at = None
+    b.reach_ok, b.reach_checked_at = True, utcnow()
+    session.commit()
+    report = dict(com=b.com_name, endpoint=b.endpoint, health_state="online",
+                  link_state="ok", link_checked_at=stamp.isoformat())
+    assert not serial_link.link_evidence_fresh(b)
+    assert not session.dirty
+    if not retain:
+        del b
+    boundaries = _heartbeat_before_lock(db, session, monkeypatch, host, report)
+    patrol.run_patrol_round(session, [did])
+    with db.session() as fresh:
+        row = fresh.get(WireLogPortBinding, bid)
+        assert [row.link_rejected_at] == boundaries
+        assert row.reach_ok is None and row.reach_checked_at is None
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@pytest.mark.parametrize("future", [True, False])
+def test_concurrent_upsert_preserves_newer_evidence(db, session, monkeypatch, bulk, future):
+    host, did, bid = _seed_serial_device(session)
+    node = session.get(WireLogNode, host["node_id"])
+    b = session.get(WireLogPortBinding, bid)
+    now = utcnow()
+    stamp = now + timedelta(days=1)
+    report = dict(com=b.com_name, endpoint=b.endpoint, health_state="online", link_state="ok")
+    with db.session() as other:
+        comres.heartbeat(other, host["node_token"], dict(node_id=node.node_id, local_ip="127.0.0.1",
+                         ports=[dict(report, link_checked_at=stamp.isoformat())]))
+        new = other.get(WireLogPortBinding, bid)
+        boundary = new.link_rejected_at
+        new.reach_ok, new.reach_checked_at = True, utcnow()
+        other.commit()
+    assert b.link_rejected_at is None
+    monkeypatch.setattr(comres, "utcnow", lambda: now)
+    if future:
+        report["link_checked_at"] = (stamp - timedelta(hours=1)).isoformat()
+    if bulk:
+        comres._bulk_upsert_comres_bindings(session, node, [report], None)
+    else:
+        comres._upsert_comres_binding(session, node, report, None)
+    session.commit()
+    session.refresh(b)
+    assert b.link_rejected_at == boundary > now
+    assert b.link_rejected_until == stamp
+    assert b.reach_ok and b.reach_checked_at == new.reach_checked_at > boundary
+
+
+@pytest.mark.parametrize("change", ["node", "lease", "binding"])
+def test_concurrent_offer_refreshes_evidence(db, session, change):
+    from app.domain import leasing
+    from app.models import Lease
+
+    host, did, bid = _seed_serial_device(session)
+    d = session.get(Device, did)
+    auth = db.auth("user02@corp.com")
+    q = leasing.enqueue(session, auth.principal, auth.credential.id, "device", did, None)
+    now = utcnow()
+    lease = Lease(lease_id="prior", device_id=did, state="RELEASED", force_offline=False,
+                  ttl_minutes=5, principal_id=auth.principal.id, granted_at=now, created_at=now)
+    session.add(lease)
+    b, node = serial_link.links(session, did)[0]
+    b.reach_ok, b.reach_checked_at = True, now - timedelta(seconds=5)
+    session.commit()
+    with db.session() as other:
+        if change == "node":
+            other.get(WireLogNode, host["node_id"]).status = "offline"
+        elif change == "lease":
+            other.get(Lease, lease.lease_id).force_offline = True
+        else:
+            other.get(WireLogPortBinding, bid).reach_ok = False
+        other.commit()
+    assert node.status == "online" and not lease.force_offline and b.reach_ok
+    b.baud = 9600
+    assert leasing._offer_to(session, d, q) is None
+    session.commit()
+    assert d.status == DeviceStatus.OFFLINE and q.state == "QUEUED"
+    with db.session() as fresh:
+        assert fresh.get(WireLogPortBinding, bid).baud == 9600
+        assert fresh.query(Lease).count() == 1
+
+
+@pytest.mark.parametrize("hub", [False, True])
+def test_concurrent_manual_probe_rechecks_link(db, session, monkeypatch, hub):
+    host, did, bid = _seed_serial_device(session)
+    b = session.get(WireLogPortBinding, bid)
+    report = dict(com=b.com_name, endpoint=b.endpoint, health_state="online",
+                  link_state="ok", link_checked_at=(utcnow() + timedelta(days=1)).isoformat())
+    boundaries = _heartbeat_before_lock(db, session, monkeypatch, host, report)
+    cache = {"probe": {"status": "probed", "ts": utcnow().isoformat()}}
+    monkeypatch.setattr(serial_link, "fetch_hub_port_for_binding", lambda *_: cache if hub else None)
+    monkeypatch.setattr("app.domain.serial_probe.probe_binding", lambda *a, **kw: {"level": "L3"})
+    out = catalog.device_probe_registered(session, did, actor_email="admin@corp.com")
+    assert boundaries and out["status"] == DeviceStatus.OFFLINE
+    assert out["level"] == HealthLevel.L0 and not out["promoted"]
