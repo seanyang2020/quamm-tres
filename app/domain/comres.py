@@ -1459,6 +1459,7 @@ def _bulk_upsert_comres_bindings(
     # 与 ports_in 对齐的占位；批量写后再填 binding
     placeholders: list = [None] * len(ports_in)
     probe_flags: list[bool] = [False] * len(ports_in)
+    equivalent_pairs = set()
     upsert_rows: list[dict] = []
     upsert_indexes: list[int] = []  # ports_in 下标
     orm_indexes: list[int] = []
@@ -1627,11 +1628,10 @@ def _bulk_upsert_comres_bindings(
             int(tcp_port) if tcp_port is not None
             else (None if is_new else binding.tcp_port)
         )
-        endpoint_changed = (
-            is_new
-            or canonical_endpoint(old_endpoint) != canonical_endpoint(endpoint_for_row)
-            or old_tcp_port != tcp_for_row
-        )
+        endpoint_changed = is_new or canonical_endpoint(old_endpoint) != canonical_endpoint(endpoint_for_row)
+        if not endpoint_changed and old_endpoint != endpoint_for_row:
+            equivalent_pairs.add((old_endpoint, endpoint_for_row))
+        endpoint_changed = endpoint_changed or old_tcp_port != tcp_for_row
         stamp, rejected, boundary, invalidate = _link_observation(port, now, binding)
         needs_probe = bool((endpoint_changed or invalidate) and (endpoint_for_row or "").strip())
         probe_flags[idx] = needs_probe
@@ -1679,12 +1679,20 @@ def _bulk_upsert_comres_bindings(
     if upsert_rows:
         stmt = upsert(WireLogPortBinding).values(upsert_rows)
         excluded = stmt.excluded
+        # lock_nodes 刷新过历史写法。只豁免当前行与 excluded 仍符合的等价对，
+        # 不能把 Python 快照上的“未迁移”直接套到冲突行。
+        endpoint_moved = WireLogPortBinding.endpoint.is_distinct_from(excluded.endpoint)
+        if equivalent_pairs:
+            same = or_(*(and_(WireLogPortBinding.endpoint.is_not_distinct_from(old),
+                              excluded.endpoint.is_not_distinct_from(new))
+                         for old, new in equivalent_pairs))
+            endpoint_moved = and_(endpoint_moved, not_(same))
         stmt = stmt.on_conflict_do_update(
             index_elements=["node_id", "com_key"],
             set_={
                 "ownership_version": case(
-                    (or_(*(getattr(WireLogPortBinding, field).is_distinct_from(getattr(excluded, field))
-                           for field in ("slot", "endpoint", "com_name"))),
+                    (or_(endpoint_moved, WireLogPortBinding.slot.is_distinct_from(excluded.slot),
+                         WireLogPortBinding.com_name.is_distinct_from(excluded.com_name)),
                      func.coalesce(WireLogPortBinding.ownership_version, 0) + 1),
                     else_=WireLogPortBinding.ownership_version,
                 ),
@@ -1702,7 +1710,7 @@ def _bulk_upsert_comres_bindings(
                 "link_state": excluded.link_state,
                 "link_checked_at": excluded.link_checked_at,
                 **_heartbeat_evidence(excluded.link_checked_at, excluded.last_checked_at, or_(
-                    WireLogPortBinding.endpoint.is_distinct_from(excluded.endpoint),
+                    endpoint_moved,
                     WireLogPortBinding.tcp_port.is_distinct_from(excluded.tcp_port),
                 )),
                 "fingerprint_json": excluded.fingerprint_json,

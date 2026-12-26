@@ -676,3 +676,88 @@ def test_concurrent_manual_probe_rechecks_link(db, session, monkeypatch, hub):
     out = catalog.device_probe_registered(session, did, actor_email="admin@corp.com")
     assert boundaries and out["status"] == DeviceStatus.OFFLINE
     assert out["level"] == HealthLevel.L0 and not out["promoted"]
+
+
+@pytest.mark.parametrize("legacy_key", [False, True], ids=["core", "orm"])
+@pytest.mark.parametrize("scenario", [
+    "ordinary", "duplicate", "lower", "late", "invalid", "newer", "move", "port",
+])
+def test_mixed_endpoint_heartbeat(db, session, monkeypatch, legacy_key, scenario):
+    host, did, bid = _seed_serial_device(
+        session, status=DeviceStatus.AVAILABLE, health=HealthLevel.L3, health_state="online",
+    )
+    now = utcnow()
+    boundary = now - timedelta(seconds=5)
+    cutoff = now + timedelta(days=2)
+    probe = boundary if scenario == "invalid" else now - timedelta(seconds=2)
+    alias = "tcp://127.1:20027"
+    canonical = "tcp://127.0.0.1:20027"
+    with db.session() as writer:
+        b = writer.get(WireLogPortBinding, bid)
+        b.endpoint = "tcp://127.1:20028" if scenario == "move" else alias
+        b.com_key = alias if legacy_key else "127.0.0.1:20027"
+        b.tcp_port = 20028 if scenario == "port" else 20027
+        b.link_rejected_at, b.link_rejected_until = boundary, cutoff
+        b.reach_ok, b.reach_checked_at, b.reach_error = True, probe, None
+        writer.commit()
+        version = b.ownership_version or 0
+
+    received = now
+    report = dict(com="COM28", endpoint=canonical, health_state="online", link_state="ok")
+    if scenario in ("duplicate", "lower", "late", "invalid", "newer"):
+        received = boundary + timedelta(seconds={"late": -1, "invalid": -1, "newer": 5}.get(scenario, 1))
+        delta = {"duplicate": 0, "newer": 1}.get(scenario, -1)
+        report["link_checked_at"] = (cutoff + timedelta(hours=delta)).isoformat()
+    monkeypatch.setattr(comres, "utcnow", lambda: received)
+    session.expunge_all()
+    comres.heartbeat(session, host["node_token"], dict(
+        node_id=host["node_id"], local_ip="127.0.0.1", ports=[report],
+    ))
+    with db.session() as reader:
+        b = reader.get(WireLogPortBinding, bid)
+        d = reader.get(Device, did)
+        assert b.endpoint == canonical and b.tcp_port == 20027
+        assert b.com_key == "127.0.0.1:20027"
+        assert (b.ownership_version or 0) == version + (scenario == "move")
+        assert b.link_rejected_until == cutoff + timedelta(hours=int(scenario == "newer"))
+        assert b.link_rejected_at == (max(boundary, received) if "link_checked_at" in report else boundary)
+        if scenario in ("move", "port", "newer"):
+            assert (b.reach_ok, b.reach_checked_at, b.reach_error) == (None, None, None)
+        else:
+            assert b.reach_ok is True and b.reach_checked_at == probe
+        if scenario in ("move", "port", "newer", "invalid"):
+            assert (d.status, d.health_level) == (DeviceStatus.OFFLINE, HealthLevel.L0)
+        else:
+            assert (d.status, d.health_level) == (DeviceStatus.AVAILABLE, HealthLevel.L3)
+
+
+@pytest.mark.parametrize("change", ["probe", "endpoint", "tcp_port"])
+def test_mixed_endpoint_conflict_row(db, session, change):
+    host, _, bid = _seed_serial_device(session)
+    node = session.get(WireLogNode, host["node_id"])
+    stale = session.get(WireLogPortBinding, bid)
+    report = dict(com=stale.com_name, endpoint=stale.endpoint, health_state="online")
+    stale.endpoint = "tcp://127.1:20027"
+    stale.reach_ok = None
+    session.commit()
+    with db.session() as writer:
+        current = writer.get(WireLogPortBinding, bid)
+        if change == "endpoint":
+            current.endpoint = "tcp://127.0.0.2:20027"
+        elif change == "tcp_port":
+            current.tcp_port = 20028
+        current.reach_ok, current.reach_checked_at = True, utcnow()
+        writer.commit()
+        version = current.ownership_version or 0
+    # 直接进入批量路径，刻意绕过 heartbeat 的锁内刷新，检验 ON CONFLICT 条件。
+    assert stale.reach_ok is None
+    _, probes = comres._bulk_upsert_comres_bindings(session, node, [report], None)
+    assert not probes  # 计划阶段只看到等价别名
+    session.commit()
+    with db.session() as reader:
+        b = reader.get(WireLogPortBinding, bid)
+        assert (b.ownership_version or 0) == version + (change == "endpoint")
+        if change == "probe":
+            assert b.reach_ok is True and b.reach_checked_at == current.reach_checked_at
+        else:
+            assert b.reach_ok is None and b.reach_checked_at is None
