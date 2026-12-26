@@ -1397,3 +1397,83 @@ def test_05448_migrate_dedupe_and_label(session):
     }
     assert "uq_power_res_binding_device_enabled" not in idxs
     assert "uq_power_res_device_slot" in idxs
+
+
+@pytest.mark.parametrize("mode, enabled", [("full", True), ("delta", True), ("full", False)])
+def test_sync_reconcile_renamed_channel(session, monkeypatch, mode, enabled):
+    monkeypatch.setattr(powerres, "_CHANGE_MERGE_WINDOW_SEC", 0)
+    nid = _add_node(session)["node_id"]
+    device = _add_device(session)
+    ep = "tcp://172.16.10.82:20004"
+    old = "quam45-relay4-com9"
+    _seed(session, nid, 2, ep, old)
+    powerres.bind(session, nid, old, 2, ep, device_id=device.device_id, note="DT45")
+    binding = session.query(PowerResBinding).one()
+    port = session.query(DeviceSerialPort).one()
+    original = binding.id, binding.device_id, binding.slot, port.id
+    binding.enabled = port.enabled = enabled
+    session.commit()
+    devices = [{"id": "power_com12", "com": "COM12", "channels": [
+        {"ch": 1, "endpoint": "172.16.10.82:20004", "state": "on"},
+    ]}]
+    removed = [{"power_dev": old, "channel": 2}] if mode == "delta" else []
+    since = powerres.get_inventory(session, nid)["rev"]
+    for _ in range(2):
+        out = powerres.sync_inventory(session, nid, devices, mode=mode, removed=removed)
+        delta = powerres.changes(session, nid, since)
+        assert delta["removed"] == [{"node_id": nid, "power_dev": old, "channel": 2}]
+        assert delta["channels"][0]["bound_device_id"] == device.device_id
+        assert not out["disabled_bindings"]
+        session.expire_all()
+        binding = session.query(PowerResBinding).one()
+        port = session.query(DeviceSerialPort).one()
+        assert (binding.id, binding.device_id, binding.slot, port.id) == original
+        assert (binding.power_dev, binding.channel, binding.note) == ("power_com12", 1, "DT45")
+        assert binding.enabled is port.enabled is enabled
+        assert binding.label == port.label == "power_com12 CH1"
+        assert binding.endpoint == port.endpoint == "172.16.10.82:20004"
+        assert binding.com == port.port_name == "COM12"
+        assert port.channel == "ch1"
+        actions = session.query(SerialAction).filter_by(port_id=port.id).all()
+        assert len(actions) == 3
+        frames = {a.action_key: a.steps[0]["data"] for a in actions if a.steps}
+        assert frames == {"power_on": "A00101A2", "power_off": "A00100A1"}
+        assert powerres.list_inventory(session, nid)[0]["bound_device_id"] == device.device_id
+
+
+def test_sync_reconcile_occupied_target(session, caplog):
+    nid = _add_node(session)["node_id"]
+    ep = "tcp://127.0.0.1:9262"
+    devices = [{"id": name, "channels": [{"ch": 2, "endpoint": ep, "state": "on"}]}
+               for name in ("old", "new")]
+    powerres.sync_inventory(session, nid, devices)
+    for name in ("old", "new"):
+        _add_device(session, name)
+        powerres.bind(session, nid, name, 2, ep, device_id=name)
+    before = powerres.list_bindings(session, nid)
+    powerres.sync_inventory(session, nid, devices[1:])
+    assert powerres.list_bindings(session, nid) == before
+    assert "powerres reconcile conflict" in caplog.text
+
+
+def test_sync_reconcile_existing_orphans_on_empty_delta(session):
+    nid = _add_node(session, "DT45")["node_id"]
+    old = "quam45-relay4-com9"
+    channels = [{"ch": i, "endpoint": f"tcp://172.16.10.82:{20003+i}", "state": "on"}
+                for i in range(1, 5)]
+    _seed_multi(session, nid, old, channels)
+    devices = ["dev_5fe2152aa6", "dev_d9e90f9e2b"]
+    for device, ch in zip(devices, channels):
+        _add_device(session, device)
+        powerres.bind(session, nid, old, ch["ch"], ch["endpoint"], device_id=device)
+    # 模拟升级前已存在的新库存与旧绑定，下一次同步不再上报任何变动。
+    session.query(PowerResInventory).filter_by(node_id=nid).update({"power_dev": "power_com12"})
+    session.commit()
+    powerres.sync_inventory(session, nid, [], mode="delta")
+    inventory = powerres.list_inventory(session, nid)
+    assert [row["bound_device_id"] for row in inventory] == devices + [None, None]
+    strip, = powerres.aggregate_devices(inventory)
+    assert strip["bound_channels"] == powerres.overview(session)["nodes"][0]["bound"] == 2
+    assert [b.label for b in session.query(PowerResBinding).order_by(PowerResBinding.channel)] == [
+        "power_com12 CH1", "power_com12 CH2",
+    ]

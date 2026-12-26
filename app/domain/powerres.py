@@ -1482,6 +1482,7 @@ def sync_inventory(
             elif register and not prev_registered:
                 _restore_binding_for_channel(session, node_id, power_dev, channel, endpoint)
 
+    removed_keys = []
     if mode_s == "delta":
         # P0-2：delta 不自动清理；删除语义由显式 removed[] 承载（幂等）。
         for rem in removed:
@@ -1494,16 +1495,10 @@ def sync_inventory(
             )
             if r_row is None:
                 continue
-            disabled_bindings.extend(
-                _disable_binding_for_channel(session, node_id, r_power_dev, r_ch)
-            )
+            removed_keys.append((r_power_dev, r_ch))
             powerres_lease.release_forced_by_node(session, node_id, r_power_dev, r_ch)
             session.delete(r_row)
             removed_n += 1
-            _merge_change_row(
-                session, now, node_id, r_power_dev, r_ch, "remove",
-                _change_event_payload(node_id, r_power_dev, r_ch, "remove"),
-            )
     else:
         # full：清理本节点未再上报的 inventory 行（旧行为）
         existing = (
@@ -1519,6 +1514,16 @@ def sync_inventory(
                     session, now, node_id, row.power_dev, row.channel, "remove",
                     _change_event_payload(node_id, row.power_dev, row.channel, "remove"),
                 )
+
+    # 先对账最终快照，避免同批 delta 改名时按旧键禁用已迁移的绑定。
+    session.flush()
+    _reconcile_power_bindings(session, node_id)
+    for dev, ch in removed_keys:
+        disabled_bindings.extend(_disable_binding_for_channel(session, node_id, dev, ch))
+        _merge_change_row(
+            session, now, node_id, dev, ch, "remove",
+            _change_event_payload(node_id, dev, ch, "remove"),
+        )
 
     # 同一行只创建一次。Session 关闭了 autoflush，重复 get 看不到待插入行。
     if revision or any(v is not None for v in (
@@ -1554,6 +1559,76 @@ def sync_inventory(
     if mode_s == "full":
         out["inventory"] = list_inventory(session, node_id)
     return out
+
+
+def _endpoint_key(endpoint: str | None) -> tuple[str, int] | None:
+    try:
+        host, port = parse_endpoint(endpoint or "")
+    except SerialConfigError:
+        return None
+    return host.casefold(), port
+
+
+def _reconcile_power_bindings(session: Session, node_id: str) -> None:
+    """同节点内按唯一端点原地迁移绑定。调用方已持有节点锁。"""
+    from app.domain import powerres_lease
+
+    bindings = session.query(PowerResBinding).filter_by(node_id=node_id).all()
+    if not bindings:
+        return
+    occupied = {(b.power_dev, b.channel) for b in bindings}
+    targets = {}
+    current = set()
+    for row in session.query(PowerResInventory).filter_by(node_id=node_id):
+        current.add((row.power_dev, row.channel))
+        key = _endpoint_key(row.endpoint)
+        if key and row.registered and not row.detached_by_node:
+            # 多路共用一个端点时不能推断通道。
+            targets[key] = row if key not in targets else None
+
+    for binding in bindings:
+        old = binding.power_dev, binding.channel
+        key = _endpoint_key(binding.endpoint)
+        if key not in targets:
+            continue
+        row = targets[key]
+        if row is None:
+            _log.warning("powerres reconcile ambiguous node=%s endpoint=%s", node_id, key)
+            continue
+        new = row.power_dev, row.channel
+        if old == new:
+            continue
+        if new in occupied:
+            _log.warning("powerres reconcile conflict node=%s old=%s target=%s", node_id, old, new)
+            continue
+        held = powerres_lease._active_lease(session, node_id, *new)
+        if held and held.expire_at > utcnow():
+            continue
+        _lock_power_target(session, binding.device_id)
+        slot = dict(device_id=binding.device_id, slot=binding.slot)
+        port = session.query(DeviceSerialPort).filter_by(**slot).one_or_none()
+        other = session.query(PowerResBinding).filter_by(**slot).filter(
+            PowerResBinding.id != binding.id
+        ).first()
+        if other or (port and (port.role or "").strip().lower() != "power"):
+            _log.warning("powerres reconcile slot conflict node=%s binding=%s", node_id, binding.id)
+            continue
+
+        binding.power_dev, binding.channel = new
+        binding.endpoint = row.endpoint
+        binding.com = row.com
+        binding.label = f"{row.power_dev} CH{row.channel}"
+        binding.updated_at = utcnow()
+        port = _upsert_power_port(
+            session, **slot, endpoint=row.endpoint, channel=row.channel,
+            label=binding.label, com=row.com,
+        )
+        port.enabled = binding.enabled
+        _ensure_default_power_actions(session, port, row.channel)
+        occupied.add(new)
+        if old in current:
+            record_change_event(session, node_id, *old, "binding", "delete")
+        record_change_event(session, node_id, *new, "binding", "create")
 
 
 def _disable_binding_for_channel(

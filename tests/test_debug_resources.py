@@ -1754,3 +1754,21 @@ def test_http_debug_share_roundtrip(session, setup_debug, guest, client, db):
     session.expire_all()
     card = next(c for c in client.get("/api/debug/resources").json()["cards"] if c["device_id"] == did)
     assert card["share_scope"] == "restricted" and guest.email in card["allowed_emails"]
+
+
+@pytest.mark.parametrize("role, visible", [("power", True), ("PoWeR", True), ("", False), ("log", False)])
+def test_power_inventory_manual_port_filter(session, setup_debug, role, visible):
+    from test_powerres import _add_device
+    from app.models import DeviceSerialPort
+
+    node, _ = setup_debug
+    device = _add_device(session)
+    endpoint = "tcp://127.0.0.1:9261"
+    session.add(DeviceSerialPort(
+        device_id=device.device_id, slot=1, role=role, endpoint=endpoint,
+        enabled=True, created_at=utcnow(),
+    ))
+    session.flush()
+    resources = debug._inventory(session, [node["node_id"]])
+    assert any(item.get("power_dev") == "relay1" and item["channel"] == 1
+               for item, _ in resources.values()) is visible

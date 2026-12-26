@@ -143,7 +143,9 @@ def _inventory(session, nodes=None, owner=None):
     manual = {
         canonical_endpoint(ep)
         for (ep,) in session.query(DeviceSerialPort.endpoint).filter(
-            DeviceSerialPort.enabled.is_(True), DeviceSerialPort.endpoint.isnot(None)
+            DeviceSerialPort.enabled.is_(True),
+            DeviceSerialPort.endpoint.isnot(None),
+            func.lower(func.trim(func.coalesce(DeviceSerialPort.role, ""))) != "power",
         )
     }
     power_rows = (
