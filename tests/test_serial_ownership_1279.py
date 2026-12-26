@@ -246,11 +246,22 @@ def test_association_options_node_and_keyword(session):
 @pytest.mark.parametrize("binding,manual", [
     ("tcp://127.0.0.1:9211", "127.0.0.1:9211"),
     ("tcp://127.0.0.1:9211", "127.0.0.1:09211"),
+    ("tcp://127.0.0.1:9211", "127.1:09211"),
+    ("tcp://[2001:DB8::1]:9211", "2001:0db8:0:0:0:0:0:1:09211"),
+    ("tcp://[FE80::1%02]:9211", "fe80:0:0:0:0:0:0:1%2:09211"),
     (" TELNET:// Host.Example :009211 ", "tcp://host.example:9211"),
 ])
 def test_migrated_serial_access(session, binding, manual):
     from app.domain import serial
     from app.models import DeviceSerialPort, SerialAction
+    from app import serial_tcp
+    serial_tcp.acquire(binding, "owner")
+    try:
+        assert serial_tcp.holder_of(manual)["holder"] == "owner"
+        with pytest.raises(serial_tcp.SerialBusy):
+            serial_tcp.acquire(manual, "other")
+    finally:
+        serial_tcp.force_release(manual)
     s = session
     n = _prov(s)["node_id"]
     a, d = _seed_device(s), _seed_device(s)
@@ -465,3 +476,19 @@ def test_canonical_config_and_legacy_binding(session):
     session.commit()
     row = session.query(WireLogPortBinding).one()
     assert (row.id, row.endpoint, row.com_key) == (old_id, "tcp://mixed:9211", "mixed:9211")
+
+
+@pytest.mark.parametrize("host", ["127.08", "4294967296", "127.1 junk", "[::zz]", "127.0.0.1."])
+def test_invalid_numeric_host(host):
+    from app import serial_tcp
+    with pytest.raises(serial_tcp.SerialConfigError):
+        serial_tcp.parse_endpoint(f"{host}:9211")
+    with pytest.raises(serial_tcp.SerialConfigError):
+        serial_tcp.acquire(f"tcp:{host}:9211", "invalid")
+
+
+def test_scope_name_resolves_to_local_interface_index(monkeypatch):
+    from app import serial_tcp
+    monkeypatch.setattr(serial_tcp.socket, "if_nametoindex", {"Eth0": 7}.__getitem__)
+    assert serial_tcp.parse_endpoint(" [FE80::1%Eth0]:09211 ") == ("fe80::1%7", 9211)
+    assert serial_tcp.parse_endpoint("[::ffff:127.0.0.1]:9211") == ("127.0.0.1", 9211)

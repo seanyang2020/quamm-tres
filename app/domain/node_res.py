@@ -114,14 +114,14 @@ def ensure_tcp_com_accessible(binding: WireLogPortBinding) -> None:
 
 def ensure_powercom_accessible(
     session: Session, node_id: str, power_dev: str, channel: int
-) -> None:
+) -> PowerResInventory | None:
     inv = (
-        session.query(PowerResInventory)
+        session.query(PowerResInventory).populate_existing().with_for_update()
         .filter_by(node_id=node_id, power_dev=power_dev, channel=int(channel))
         .one_or_none()
     )
     if not is_powercom_detached(inv):
-        return
+        return inv
     key = powercom_key(power_dev, channel)
     raise resource_detached_error(
         kind=KIND_POWERCOM,
@@ -165,6 +165,11 @@ def ensure_serial_port_accessible(session: Session, device_id: str, port) -> Non
     endpoint = (getattr(port, "endpoint", None) or "").strip() or None
     com = (getattr(port, "port_name", None) or getattr(port, "channel", None) or "").strip() or None
     if getattr(port, "transport", None) == "tcp" and endpoint:
+        from app import serial_tcp
+        try:
+            serial_tcp.parse_endpoint(endpoint)
+        except serial_tcp.SerialConfigError as exc:
+            raise DomainError("SERIAL_CONFIG", exc.message) from exc
         bindings = session.query(WireLogPortBinding).filter(
             ownership.matching_endpoints(session, WireLogPortBinding.endpoint, [endpoint])).populate_existing().all()
         source = port.wirelog_binding_id

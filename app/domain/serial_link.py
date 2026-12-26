@@ -89,7 +89,7 @@ def _is_fresh(checked_at: datetime | None, *, window_s: int | None = None) -> bo
         return False
     win = int(window_s if window_s is not None else link_freshness_window_s())
     age = (utcnow() - checked_at).total_seconds()
-    return -5 <= age <= win
+    return 0 <= age <= win
 
 
 def current_binding(binding):
@@ -102,29 +102,35 @@ def binding_link_ok(binding, node, *, port=None, since=None):
     if (not node_effectively_online(node) or not current_binding(binding)
             or not (binding.endpoint or "").strip() or binding.health_state in ("no_listen", "stale")):
         return False
-    if since is not None:
-        # Recovery only accepts dated observations. Never pair a retained
-        # success with registration time or the debounced shell flag.
-        reach, link = binding.reach_checked_at, binding.link_checked_at
-        state = (binding.link_state or "").lower()
-        rejected = binding.link_rejected_until
-        if link and (link > utcnow() or (rejected and link <= rejected)):
-            link = None
-        if link and link >= since and (not reach or link > reach) and state:
-            return _is_fresh(link) and state in ("ok", "up", "online")
-        return bool(binding.reach_ok is True and reach and reach >= since)
+    return link_evidence_fresh(binding, port=port, since=since)
+
+
+def link_evidence_fresh(binding, *, port=None, since=None):
+    """Future hub stamps remain invalid after clock catch-up, including legacy fallbacks."""
     port = port or {}
     state = str(port.get("link_state") or binding.link_state or "").lower()
-    checked = binding.link_checked_at or _parse_ts(port.get("link_checked_at")) or binding.last_checked_at
-    reach_at = binding.reach_checked_at
-    if binding.reach_ok is not None and reach_at and (not checked or reach_at >= checked):
-        return bool(binding.reach_ok)
+    checked = binding.link_checked_at or _parse_ts(port.get("link_checked_at"))
+    rejected = binding.link_rejected_until
+    reach = binding.reach_checked_at
+    tcp_ok = binding.reach_ok is True
+    if since is not None or rejected or checked:
+        tcp_ok = bool(tcp_ok and reach and _is_fresh(reach) and (since is None or reach >= since))
+        if (not checked or checked > utcnow() or (rejected and checked <= rejected)
+                or (since is not None and checked < since)):
+            return tcp_ok
+    else:
+        # Only clean legacy nodes may report an undated shell/link signal.
+        checked = binding.last_checked_at
+    if binding.reach_ok is not None and reach and (not checked or reach >= checked):
+        return tcp_ok
     if _is_fresh(checked):
         if state in ("down", "failed", "offline", "error", "fail"):
             return False
-        if state in ("ok", "up", "online") or binding.shell_reachable:
+        if state in ("ok", "up", "online"):
             return True
-    return binding.reach_ok is True
+        if since is None and not rejected and binding.shell_reachable:
+            return True
+    return tcp_ok
 
 
 def links(session, device_id):
@@ -206,7 +212,12 @@ def recovery_verified(session, device, lease):
 def permits_offline_recovery(session, device):
     # A later ordinary heartbeat must not undo a forced lease's reclaim decision.
     last = session.query(Lease).filter_by(device_id=device.device_id).order_by(Lease.created_at.desc()).first()
-    return not last or not last.force_offline or recovery_verified(session, device, last)
+    if last and last.force_offline:
+        return recovery_verified(session, device, last)
+    rows = links(session, device.device_id)
+    if rows or serial_required(device):
+        return adb_verified_recently(device) or any(binding_link_ok(b, n) for b, n in rows)
+    return True
 
 
 def reconcile_devices(session, ids):
@@ -631,6 +642,7 @@ def apply_hub_probe_cache_to_device(
         if (
             device.status in (DeviceStatus.PENDING, DeviceStatus.OFFLINE)
             and not bool(device.locked)
+            and (device.status != DeviceStatus.OFFLINE or permits_offline_recovery(session, device))
         ):
             if _has_active_lease(session, device.device_id):
                 device.status = DeviceStatus.OCCUPIED

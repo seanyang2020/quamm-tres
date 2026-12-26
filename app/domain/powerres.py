@@ -1988,9 +1988,8 @@ def channel_action(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
-    # 1.2.0：节点已 detach 的通道拒绝动作（与 POWERRES_LEASE_HELD 分码）
-    from app.domain import node_res as node_res_svc
-    node_res_svc.ensure_powercom_accessible(session, node_id, power_dev, channel)
+    from app.domain import powerres_lease
+    inv, binding = powerres_lease.locked_channel(session, node_id, power_dev, channel)
 
     action_key = str(action or "").strip()
     # 0.54.44：前端「刷新状态」= power_query 且 refresh=true → 审计事件独立化
@@ -2035,11 +2034,6 @@ def channel_action(
             f"非法 action: {action!r}（允许 {', '.join(CHANNEL_ACTIONS)}）",
         )
 
-    inv = (
-        session.query(PowerResInventory)
-        .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
-        .one_or_none()
-    )
     if inv is None:
         _reject(
             "POWERRES_UNKNOWN_CHANNEL",
@@ -2052,11 +2046,6 @@ def channel_action(
             f"通道端点缺失: {node_id}/{power_dev}/ch{channel}",
         )
 
-    binding = (
-        session.query(PowerResBinding)
-        .filter_by(node_id=node_id, power_dev=power_dev, channel=channel)
-        .one_or_none()
-    )
     cadence = node_hub_cadence(session, node_id)
     # 不可用原因细分（unregistered > device_absent > device_missing > hub_offline）；
     # hub_absent 直接拒绝、不 probe；stale_unknown → 端点探测后细分错误码。
@@ -2242,13 +2231,10 @@ def channel_action(
     # 0.54.42：已绑定通道要求业务租约；无 binding → admin 直操作（保留审计）
     # 0.54.44（P1-6）：power_query 为只读「刷新状态」，豁免租约检查。
     if action_key != "power_query":
-        from app.domain import powerres_lease
         held = powerres_lease._active_lease(session, node_id, power_dev, channel)
         if held and held.expire_at > utcnow() and held.holder.startswith("debug:") and held.holder != by:
             _reject("POWERRES_LEASE_HELD", "电源正由调试租约占用")
     if binding is not None and action_key != "power_query":
-        from app.domain import powerres_lease
-
         lease = None
         if not force:
             lease = powerres_lease.active_lease_dict(session, node_id, power_dev, channel)
@@ -2268,7 +2254,8 @@ def channel_action(
                     "reason": str(reason).strip(),
                 },
             )
-            session.commit()
+            # Keep node admission locked through I/O so detach cannot overtake the action.
+            session.flush()
         elif lease is None:
             audit.record(
                 session,

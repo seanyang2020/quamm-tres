@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.domain import audit, endpoint_update, serial_ownership
 from app.domain.catalog import DomainError
-from app.models import PowerResLease
+from app.models import PowerResBinding, PowerResLease
 from app.utils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -152,6 +152,17 @@ def expire_lazy(
     return n
 
 
+def locked_channel(session, node_id, power_dev, channel):
+    """Read the channel only after serial ownership and node admission locks."""
+    from app.domain import node_res
+    _lock_node(session, node_id, admission=True)
+    inv = node_res.ensure_powercom_accessible(session, node_id, power_dev, channel)
+    binding = (session.query(PowerResBinding).filter_by(
+        node_id=node_id, power_dev=power_dev, channel=channel)
+        .populate_existing().with_for_update().one_or_none())
+    return inv, binding
+
+
 def acquire(
     session: Session,
     node_id: str,
@@ -176,10 +187,13 @@ def acquire(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
-    _lock_node(session, node_id, admission=True)
-    # 1.2.0：已 detach 通道不可新占（与 LEASE_HELD 分码）
-    from app.domain import node_res as node_res_svc
-    node_res_svc.ensure_powercom_accessible(session, node_id, power_dev, channel)
+    inv, binding = locked_channel(session, node_id, power_dev, channel)
+    if inv is None:
+        raise DomainError("POWERRES_UNKNOWN_CHANNEL", "通道不存在")
+    if not inv.registered:
+        raise DomainError("POWERRES_UNREGISTERED", "通道未注册")
+    if binding is not None and not binding.enabled:
+        raise DomainError("POWER_DISABLED", "通道已停用")
 
     ttl = default_ttl_sec() if ttl_sec in (None, "") else int(ttl_sec)
     if ttl < 1 or ttl > 86400:

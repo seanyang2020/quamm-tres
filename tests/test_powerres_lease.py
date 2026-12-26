@@ -537,3 +537,78 @@ def test_t13_offline_keeps_binding_recover(session, fast_exec):
     out = powerres.channel_action(
         session, nid, "relay1", 2, "power_on", by="web:a@x")
     assert out["result"] == "ok"
+
+
+@pytest.mark.parametrize("change", ["detach", "unregister", "reregister", "endpoint", "disabled"])
+def test_force_after_node_change(db, session, monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app.domain import node_res
+
+    node = _add_node(session)
+    nid = node["node_id"]
+    _add_device(session)
+    _sync(session, nid)
+    _bind(session, nid, "dev_ls")
+    powerres_lease.acquire(session, nid, "relay1", 2, "old")
+    # Strong references reproduce expire_on_commit=False identity-map reuse.
+    cached_inv = session.query(PowerResInventory).one()
+    cached_binding = session.query(PowerResBinding).one()
+    session.commit()
+    new = "tcp://127.0.0.1:9903"
+    targets = []
+    monkeypatch.setattr(serial_tcp, "execute_steps",
+                        lambda target, *a, **kw: targets.append(target) or _ok_result())
+    barrier = Barrier(2, timeout=5)
+    lock = powerres_lease._lock_node
+
+    waited = False
+
+    def wait_for_writer(s, *args, **kwargs):
+        nonlocal waited
+        if s is session and not waited:
+            waited = True
+            barrier.wait()
+        return lock(s, *args, **kwargs)
+
+    def update():
+        with db.session() as writer:
+            # Hold both locks before the reader enters admission. Its cached rows
+            # predate this transaction, even if the SELECT has to wait.
+            if change == "reregister":
+                _sync(writer, nid, register=False)
+            lock(writer, nid)
+            barrier.wait()
+            if change == "detach":
+                node_res.detach(writer, node["node_token"], kind="powercom",
+                                key="relay1:CH2", reason="local")
+            elif change == "disabled":
+                writer.query(PowerResBinding).one().enabled = False
+            elif change == "unregister":
+                _sync(writer, nid, register=False)
+            else:
+                _sync(writer, nid, endpoint=new)
+            writer.commit()
+
+    monkeypatch.setattr(powerres_lease, "_lock_node", wait_for_writer)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(update)
+        try:
+            powerres.channel_action(session, nid, "relay1", 2, "power_on",
+                                    by="admin", force=True, reason="test")
+        except DomainError as exc:
+            assert exc.code == {"detach": "resource_detached", "unregister": "POWERRES_UNREGISTERED",
+                                "disabled": "POWER_DISABLED"}[change]
+            session.rollback()
+        future.result(timeout=5)
+    assert waited
+    assert cached_inv.registered == (change != "unregister")
+    assert cached_binding.enabled == (change not in ("disabled", "unregister"))
+    active = session.query(PowerResLease).filter_by(state="active").one_or_none()
+    if change in ("endpoint", "reregister"):
+        assert targets == [("tcp", new)]
+        assert active.holder == "admin"
+    else:
+        assert not targets
+        assert (active.holder if active else None) == ("old" if change == "disabled" else None)
+        assert not _audit_actions(session, "powerres_force_action")

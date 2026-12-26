@@ -12,6 +12,7 @@ expect_mode: none（只发不等）| contains | regex | exact
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import socket
@@ -86,6 +87,35 @@ def encode_data(data: str, encoding: str = "hex") -> bytes:
     return cooked.encode("utf-8")
 
 
+def _canonical_host(host: str) -> str:
+    # Keep interface names case-sensitive. Resolve scopes locally, never via DNS.
+    if host.startswith("[") and host.endswith("]") and ":" in host:
+        host = host[1:-1]
+    if ":" in host:
+        addr, _, zone = host.partition("%")
+        try:
+            ip = ipaddress.IPv6Address(addr)
+            scope = 0
+            if "%" in host:
+                scope = int(zone) if re.fullmatch(r"[0-9]+", zone) else socket.if_nametoindex(zone)
+                if not 0 <= scope <= 0xffffffff:
+                    raise ValueError
+        except (ValueError, OSError, OverflowError) as exc:
+            raise SerialConfigError(f"非法 IPv6 地址或接口: {host!r}") from exc
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return f"{ip}%{scope}" if scope and (ip.is_link_local or ip.is_multicast) else str(ip)
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", host):
+        raise SerialConfigError(f"非法 TCP 主机: {host!r}")
+    host = host.lower()
+    if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]*))*", host):
+        try:
+            return socket.inet_ntoa(socket.inet_aton(host))
+        except OSError as exc:
+            raise SerialConfigError(f"非法数字 IPv4 地址: {host!r}") from exc
+    return host
+
+
 def parse_endpoint(endpoint: str) -> tuple[str, int]:
     """tcp://172.16.10.77:4001 或 172.16.10.77:4001 -> (host, port)。"""
     s = str(endpoint or "").strip()
@@ -97,7 +127,7 @@ def parse_endpoint(endpoint: str) -> tuple[str, int]:
     elif low.startswith("telnet://"):
         s = s[9:]
     host, sep, port = s.rpartition(":")
-    host = host.strip().lower()
+    host = host.strip()
     if not sep or not host or "://" in host:
         raise SerialConfigError(f"endpoint 需要 host:port 形式: {endpoint!r}")
     try:
@@ -106,7 +136,7 @@ def parse_endpoint(endpoint: str) -> tuple[str, int]:
         raise SerialConfigError(f"endpoint 端口不是数字: {endpoint!r}") from e
     if not (1 <= p <= 65535):
         raise SerialConfigError(f"endpoint 端口越界: {p}")
-    return host, p
+    return _canonical_host(host), p
 
 
 def canonical_endpoint(endpoint: str | None) -> str:
@@ -122,14 +152,10 @@ def _hold_key(key: str) -> str:
     key = key.strip()
     if key.lower().startswith(("local:", "powerres:")):
         return key
-    if key.lower().startswith(("tcp://", "telnet://")):
-        return "tcp:" + canonical_endpoint(key)
-    if key.lower().startswith("tcp:"):
-        return "tcp:" + canonical_endpoint(key[4:])
-    try:
-        host, port = parse_endpoint(key)
-    except SerialConfigError:
-        return key
+    value = key[4:] if key.lower().startswith("tcp:") and not key.lower().startswith("tcp://") else key
+    if ":" not in value:
+        return key  # Legacy opaque keys such as tcp:slot1.
+    host, port = parse_endpoint(value)
     return f"tcp:{host}:{port}"
 
 

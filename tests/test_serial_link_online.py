@@ -357,3 +357,52 @@ def test_real_adb_reregistration_restores_serial_device_without_detach(session):
     assert d.health_level == HealthLevel.L3
     assert serial_link.can_apply(session, d)
     assert session.get(WireLogPortBinding, bid).bound_device_id == did
+
+
+@pytest.mark.parametrize("history", [False, True])
+@pytest.mark.parametrize("skew", [3, 120])
+def test_ordinary_recovery_rejects_replay(db, session, monkeypatch, history, skew):
+    from app.models import Lease
+    host, did, bid = _seed_serial_device(session, reach_ok=False)
+    now = utcnow()
+    if history:
+        session.add(Lease(lease_id="ordinary", device_id=did, state="RELEASED", force_offline=False,
+                          principal_id=db.auth("user01@corp.com").principal.id,
+                          ttl_minutes=5, granted_at=now, created_at=now))
+        session.commit()
+    cached = session.get(WireLogPortBinding, bid)
+    cached.reach_ok, cached.reach_checked_at = True, now
+    session.commit()
+    stamp = now + timedelta(seconds=skew)
+    port = dict(com="COM28", endpoint="tcp://127.0.0.1:20027", health_state="online",
+                link_state="ok", shell_reachable=True, link_checked_at=stamp.isoformat())
+
+    def heartbeat(report):
+        comres.heartbeat(session, host["node_token"], dict(node_id=host["node_id"],
+                         local_ip="127.0.0.1", ports=[report.copy()]))
+        session.expire_all()
+        assert session.get(Device, did).status == DeviceStatus.OFFLINE
+        b = session.get(WireLogPortBinding, bid)
+        assert b.link_rejected_until == stamp
+        assert not serial_link.maybe_recover_binding_device(session, b)
+
+    heartbeat(port)
+    later = stamp + timedelta(seconds=1)
+    for module in (comres, serial_link, patrol):
+        monkeypatch.setattr(module, "utcnow", lambda: later)
+    heartbeat({k: v for k, v in port.items() if k != "link_checked_at"})
+    heartbeat(port)
+    patrol.run_patrol_round(session, [did])
+    d = session.get(Device, did)
+    assert d.status == DeviceStatus.OFFLINE
+    assert not serial_link.permits_offline_recovery(session, d)
+    b = session.get(WireLogPortBinding, bid)
+    if history:
+        d.ip = "127.0.0.1"
+        serial_link.record_adb_probe(d, later)
+        assert serial_link.recover_device_if_offline(session, did)
+    else:
+        b.reach_ok, b.reach_checked_at = True, later
+        session.flush()
+        assert serial_link.maybe_recover_binding_device(session, b)
+    assert d.status == DeviceStatus.AVAILABLE

@@ -1349,6 +1349,7 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
+    previous_rejection = binding.link_rejected_until
     binding.link_checked_at, binding.link_rejected_until = _link_observation(
         port, binding.last_checked_at, binding)
 
@@ -1358,7 +1359,9 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         or canonical_endpoint(old_endpoint) != canonical_endpoint(binding.endpoint)
         or old_tcp_port != binding.tcp_port
     )
-    needs_probe = bool(endpoint_changed and (binding.endpoint or "").strip())
+    # A newly rejected report invalidates TCP success cached before that report.
+    needs_probe = bool((endpoint_changed or binding.link_rejected_until != previous_rejection)
+                       and (binding.endpoint or "").strip())
     if needs_probe and not is_new:
         binding.reach_ok = None
         binding.reach_error = None
@@ -1603,10 +1606,11 @@ def _bulk_upsert_comres_bindings(
             or canonical_endpoint(old_endpoint) != canonical_endpoint(endpoint_for_row)
             or old_tcp_port != tcp_for_row
         )
-        needs_probe = bool(endpoint_changed and (endpoint_for_row or "").strip())
+        stamp, rejected = _link_observation(port, now, binding)
+        newly_rejected = binding is not None and rejected != binding.link_rejected_until
+        needs_probe = bool((endpoint_changed or newly_rejected) and (endpoint_for_row or "").strip())
         probe_flags[idx] = needs_probe
 
-        stamp, rejected = _link_observation(port, now, binding)
         upsert_rows.append({
             "node_id": node.node_id,
             "slot": slot,

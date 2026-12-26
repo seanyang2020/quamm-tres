@@ -275,8 +275,10 @@ def test_17_detach_tcp_com_other_com_ok(session):
 def test_17_detach_power_ch_other_ok(session):
     prov = _prov(session, "nr-multi-ch")
     nid = prov["node_id"]
-    _sync_power(session, nid, ch=1, power_dev="relay1")
-    _sync_power(session, nid, ch=2, power_dev="relay1")
+    # Full sync replaces the entire node inventory, so both channels must be present.
+    powerres.sync_inventory(session, nid, [{"id": "relay1", "channels": [
+        {"ch": ch, "endpoint": f"tcp://127.0.0.1:99{ch:02d}", "state": "on"} for ch in (1, 2)
+    ]}])
     powerres_lease.acquire(session, nid, "relay1", 1, "web:a@t")
     powerres_lease.acquire(session, nid, "relay1", 2, "web:b@t")
 

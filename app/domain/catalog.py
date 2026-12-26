@@ -811,6 +811,8 @@ def _apply_probe_result(
         if (
             before_status in (DeviceStatus.PENDING, DeviceStatus.OFFLINE)
             and not bool(device.locked)
+            and (before_status != DeviceStatus.OFFLINE
+                 or (session is not None and link_status.permits_offline_recovery(session, device)))
         ):
             device.status = DeviceStatus.AVAILABLE
             promoted = True
@@ -1705,6 +1707,8 @@ def device_register(
         pass
     elif existing is not None and _has_active_lease(session, device.device_id):
         device.status = DeviceStatus.OCCUPIED
+    elif device.status == DeviceStatus.OFFLINE and not link_status.permits_offline_recovery(session, device):
+        pass
     elif device.health_level == HealthLevel.L3:
         device.status = DeviceStatus.AVAILABLE
         device.consecutive_failures = 0
