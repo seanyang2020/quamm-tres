@@ -211,6 +211,7 @@ _WL_LINK_STATE_COLUMNS = {
     "link_state": "VARCHAR(16)",
     "link_checked_at": "TIMESTAMP",
     "link_rejected_until": "TIMESTAMP",
+    "link_rejected_at": "TIMESTAMP",
     "auto_device_id": "VARCHAR(32)",
 }
 
@@ -290,6 +291,14 @@ def migrate(session: Session) -> None:
     _ensure_columns(session, "wl_port_binding", _WL_COMRES_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_REACH_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_LINK_STATE_COLUMNS)
+    # Legacy rows cannot establish whether the cached probe followed rejection.
+    from app.models import WireLogPortBinding
+    from app.utils import utcnow
+    session.query(WireLogPortBinding).filter(
+        WireLogPortBinding.link_rejected_until.isnot(None),
+        WireLogPortBinding.link_rejected_at.is_(None),
+    ).update(dict(link_rejected_at=utcnow(), reach_ok=None, reach_checked_at=None, reach_error=None))
+    session.commit()
     _ensure_columns(session, "wl_port_binding", _WL_FP_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_PROBE_STREAK_COLUMNS)
     _ensure_columns(session, "wl_port_binding", _WL_DETACH_COLUMNS)

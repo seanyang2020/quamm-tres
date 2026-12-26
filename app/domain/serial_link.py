@@ -111,10 +111,19 @@ def link_evidence_fresh(binding, *, port=None, since=None):
     state = str(port.get("link_state") or binding.link_state or "").lower()
     checked = binding.link_checked_at or _parse_ts(port.get("link_checked_at"))
     rejected = binding.link_rejected_until
+    boundary = binding.link_rejected_at
+    if rejected and boundary is None:
+        # Fail closed on legacy rows encountered before backfill.
+        binding.link_rejected_at = boundary = utcnow()
+        binding.reach_ok = binding.reach_checked_at = binding.reach_error = None
     reach = binding.reach_checked_at
     tcp_ok = binding.reach_ok is True
-    if since is not None or rejected or checked:
-        tcp_ok = bool(tcp_ok and reach and _is_fresh(reach) and (since is None or reach >= since))
+    if since is not None or rejected or boundary or checked:
+        tcp_ok = bool(
+            tcp_ok and _is_fresh(reach)
+            and (since is None or reach >= since)
+            and (boundary is None or reach > boundary)
+        )
         if (not checked or checked > utcnow() or (rejected and checked <= rejected)
                 or (since is not None and checked < since)):
             return tcp_ok

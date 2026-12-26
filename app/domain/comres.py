@@ -1349,9 +1349,8 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
-    previous_rejection = binding.link_rejected_until
-    binding.link_checked_at, binding.link_rejected_until = _link_observation(
-        port, binding.last_checked_at, binding)
+    (binding.link_checked_at, binding.link_rejected_until,
+     binding.link_rejected_at, invalidate) = _link_observation(port, binding.last_checked_at, binding)
 
     # 新建或 endpoint/tcp_port 变化 → 需要即时探测；变化时先清旧 reach_*，避免残留
     endpoint_changed = (
@@ -1359,10 +1358,8 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         or canonical_endpoint(old_endpoint) != canonical_endpoint(binding.endpoint)
         or old_tcp_port != binding.tcp_port
     )
-    # A newly rejected report invalidates TCP success cached before that report.
-    needs_probe = bool((endpoint_changed or binding.link_rejected_until != previous_rejection)
-                       and (binding.endpoint or "").strip())
-    if needs_probe and not is_new:
+    needs_probe = bool((endpoint_changed or invalidate) and (binding.endpoint or "").strip())
+    if (needs_probe or invalidate) and not is_new:
         binding.reach_ok = None
         binding.reach_error = None
         binding.reach_checked_at = None
@@ -1377,9 +1374,16 @@ def _link_observation(port, now, binding):
     # Even a small positive skew can straddle a grant. Remember the largest
     # rejected stamp across missing fields and replays after wall-clock catch-up.
     rejected = binding.link_rejected_until if binding else None
-    if stamp and stamp > now and (not rejected or stamp > rejected):
-        rejected = stamp
-    return stamp, rejected
+    boundary = binding.link_rejected_at if binding else None
+    # Every future report invalidates cached probes, even repeated/lower stamps.
+    # After clock catch-up the stored cutoff still blocks replay of hub evidence.
+    future = stamp is not None and stamp > now
+    invalidate = future or (rejected is not None and boundary is None)
+    if future:
+        rejected = max(rejected or stamp, stamp)
+    if invalidate:
+        boundary = max(boundary or now, now)
+    return stamp, rejected, boundary, invalidate
 
 
 def _bulk_upsert_comres_bindings(
@@ -1606,9 +1610,9 @@ def _bulk_upsert_comres_bindings(
             or canonical_endpoint(old_endpoint) != canonical_endpoint(endpoint_for_row)
             or old_tcp_port != tcp_for_row
         )
-        stamp, rejected = _link_observation(port, now, binding)
-        newly_rejected = binding is not None and rejected != binding.link_rejected_until
-        needs_probe = bool((endpoint_changed or newly_rejected) and (endpoint_for_row or "").strip())
+        stamp, rejected, boundary, invalidate = _link_observation(port, now, binding)
+        needs_probe = bool((endpoint_changed or invalidate) and (endpoint_for_row or "").strip())
+        clear_reach = is_new or needs_probe or invalidate
         probe_flags[idx] = needs_probe
 
         upsert_rows.append({
@@ -1628,16 +1632,17 @@ def _bulk_upsert_comres_bindings(
             "link_state": link_state,
             "link_checked_at": stamp,
             "link_rejected_until": rejected,
+            "link_rejected_at": boundary,
             "fingerprint_json": fingerprint_json,
             "last_checked_at": now,
             "bound_device_id": None if is_new else binding.bound_device_id,
             "allocated_by": None if is_new else binding.allocated_by,
             "allocated_at": None if is_new else binding.allocated_at,
             "allocated_expire": None if is_new else binding.allocated_expire,
-            "reach_ok": None if (is_new or needs_probe) else binding.reach_ok,
-            "reach_error": None if (is_new or needs_probe) else binding.reach_error,
+            "reach_ok": None if clear_reach else binding.reach_ok,
+            "reach_error": None if clear_reach else binding.reach_error,
             "reach_checked_at": (
-                None if (is_new or needs_probe) else binding.reach_checked_at
+                None if clear_reach else binding.reach_checked_at
             ),
             "probe_fail_streak": (
                 0 if is_new else int(getattr(binding, "probe_fail_streak", 0) or 0)
@@ -1681,6 +1686,7 @@ def _bulk_upsert_comres_bindings(
                 "link_state": excluded.link_state,
                 "link_checked_at": excluded.link_checked_at,
                 "link_rejected_until": excluded.link_rejected_until,
+                "link_rejected_at": excluded.link_rejected_at,
                 "fingerprint_json": excluded.fingerprint_json,
                 "last_checked_at": excluded.last_checked_at,
                 "reach_ok": excluded.reach_ok,
@@ -2629,7 +2635,7 @@ def _plan_identity_batch(session, node, touched, ports):
             b.shell_ip = b.shell_mac = None
             b.shell_reachable = bool(p.get("shell_reachable"))
             b.link_state = p.get("link_state")
-            b.link_checked_at, b.link_rejected_until = _link_observation(p, utcnow(), b)
+            b.link_checked_at, b.link_rejected_until, b.link_rejected_at, _ = _link_observation(p, utcnow(), b)
             if decision:
                 b.fingerprint_json = b.probe_json = None
             else:
