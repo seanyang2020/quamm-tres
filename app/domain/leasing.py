@@ -438,7 +438,25 @@ def _find_available(
     return None, True, last_verdict
 
 
-def _offer_to(session: Session, device: Device, entry: QueueEntry) -> Lease:
+def _queue_ready(session, device):
+    from app.domain import serial_link
+    from app.domain.device_review import pending
+    device = serial_link.lock_device(session, device.device_id)
+    if not device or pending(device) or device.locked or serial_link._has_active_lease(session, device.device_id):
+        return False
+    if not serial_link.can_apply(session, device) or not serial_link.permits_offline_recovery(session, device):
+        device.status = DeviceStatus.OFFLINE
+        device.health_level = HealthLevel.L0
+        return False
+    return True
+
+
+def _offer_to(session: Session, device: Device, entry: QueueEntry) -> Lease | None:
+    if not _queue_ready(session, device):
+        return None
+    session.refresh(entry)
+    if entry.state != QueueState.QUEUED:
+        return None
     now = utcnow()
     ttl = int(get_runtime_value(session, "lease_ttl_minutes"))
     offer_window = int(get_runtime_value(session, "offer_window_seconds"))
@@ -474,20 +492,15 @@ def _offer_to(session: Session, device: Device, entry: QueueEntry) -> Lease:
 
 def _wake_queue(session: Session, device: Device) -> None:
     """设备空闲后，只向队首发 offer；无人排队则转 available。"""
-    from app.domain.serial_link import can_apply
-    from app.domain.device_review import pending
-    if pending(device):
-        return
-    if not can_apply(session, device):
-        device.status = DeviceStatus.OFFLINE
-        device.health_level = HealthLevel.L0
-        return
+    ownership.lock(session)
+    session.flush()
+    session.refresh(device)
     head = find_head(session, "device", device.device_id)
     if head is None and device.model_class:
         head = find_head(session, "product", device.model_class)
     if head is not None:
         _offer_to(session, device, head)
-    else:
+    elif _queue_ready(session, device):
         device.status = DeviceStatus.AVAILABLE
 
 
@@ -562,11 +575,15 @@ def _serial_access_public(res: dict) -> dict:
 
 def _reclaim(session: Session, lease: Lease, new_state: str, end_reason: str, actor: str) -> None:
     from app.domain import lease_serial
+    from app.domain.serial_link import lock_device
+    device = lock_device(session, lease.device_id)
+    session.refresh(lease)
+    if lease.state not in LeaseState.ACTIVE:
+        return
     lease_serial.lifecycle(session, lease, "release")
     lease.state = new_state
     lease.released_at = utcnow()
     lease.end_reason = end_reason
-    device = session.get(Device, lease.device_id)
     audit.record(
         session, actor=actor, action=end_reason,
         device_id=lease.device_id, lease_id=lease.lease_id,
@@ -577,6 +594,7 @@ def _reclaim(session: Session, lease: Lease, new_state: str, end_reason: str, ac
             device.retired_at = utcnow()
         elif lease.force_offline and not _recovered(session, device, lease):
             device.status = DeviceStatus.OFFLINE
+            device.health_level = HealthLevel.L0
         else:
             _wake_queue(session, device)
     # 物理闸门：服务端兜底删设备锁并断开 ADB（best-effort，不依赖 Agent 自觉）
@@ -730,7 +748,8 @@ def _force_apply(session, auth, did, agent, ttl, purpose, origin, require=None):
     d = session.query(Device).filter_by(device_id=did).with_for_update().populate_existing().first()
     if not d or not device_acl.can_use_device(session, d, principal.email, agent, auth.is_admin):
         raise DomainError("ACCESS_DENIED", "设备不存在或无权申请")
-    existing = session.query(Lease).filter(Lease.device_id == did, Lease.state.in_(LeaseState.ACTIVE)).first()
+    existing = (session.query(Lease).populate_existing()
+                .filter(Lease.device_id == did, Lease.state.in_(LeaseState.ACTIVE)).first())
     if existing:
         if existing.principal_id != principal.id:
             raise DomainError("DEVICE_BUSY", "设备在租")
@@ -1458,11 +1477,13 @@ def orphan_scan(session: Session) -> int:
     - 健康级别为 L3（非 L3 交给巡检决定 pending/offline）。
     """
     now = utcnow()
+    ownership.lock(session)
+    session.flush()
     live_device_ids = {
         row[0]
         for row in session.query(Lease.device_id).filter(Lease.state.in_(LeaseState.ACTIVE)).all()
     }
-    occupied = session.query(Device).filter(Device.status == DeviceStatus.OCCUPIED).all()
+    occupied = session.query(Device).populate_existing().filter(Device.status == DeviceStatus.OCCUPIED).all()
     fixed = 0
     for d in occupied:
         if d.device_id in live_device_ids:
@@ -1492,9 +1513,14 @@ def orphan_scan(session: Session) -> int:
             )
         if pending_offer:
             continue
-        last = session.query(Lease).filter_by(device_id=d.device_id).order_by(Lease.created_at.desc()).first()
-        if last and last.force_offline and not _recovered(session, d, last):
+        from app.domain import serial_link
+        last = (session.query(Lease).populate_existing().filter_by(device_id=d.device_id)
+                .order_by(Lease.created_at.desc()).first())
+        if ((last and last.force_offline and not _recovered(session, d, last))
+                or not serial_link.can_apply(session, d)
+                or not serial_link.permits_offline_recovery(session, d)):
             d.status = DeviceStatus.OFFLINE
+            d.health_level = HealthLevel.L0
             fixed += 1
             continue
         if d.health_level != HealthLevel.L3:

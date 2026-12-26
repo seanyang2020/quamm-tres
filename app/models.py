@@ -1239,7 +1239,13 @@ class RemovedPowerDevice(Base):
 
 @event.listens_for(WireLogPortBinding, "before_update")
 def _wiring_version(mapper, connection, binding):
+    from app.serial_tcp import canonical_endpoint
+
     state = inspect(binding)
-    if any(state.attrs[k].history.has_changes() for k in (
-            "bound_device_id", "manual_state", "detached_by_node", "com_name", "slot", "endpoint")):
+    endpoint = state.attrs.endpoint.history
+    moved = endpoint.has_changes() and (
+        not endpoint.deleted or canonical_endpoint(endpoint.deleted[0]) != canonical_endpoint(binding.endpoint)
+    )
+    if moved or any(state.attrs[k].history.has_changes() for k in (
+            "bound_device_id", "manual_state", "detached_by_node", "com_name", "slot")):
         binding.ownership_version = (binding.ownership_version or 0) + 1

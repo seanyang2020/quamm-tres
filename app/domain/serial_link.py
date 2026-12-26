@@ -113,9 +113,7 @@ def link_evidence_fresh(binding, *, port=None, since=None):
     rejected = binding.link_rejected_until
     boundary = binding.link_rejected_at
     if rejected and boundary is None:
-        # Fail closed on legacy rows encountered before backfill.
-        binding.link_rejected_at = boundary = utcnow()
-        binding.reach_ok = binding.reach_checked_at = binding.reach_error = None
+        return False  # Reads never stage a legacy backfill.
     reach = binding.reach_checked_at
     tcp_ok = binding.reach_ok is True
     if since is not None or rejected or boundary or checked:
@@ -142,8 +140,24 @@ def link_evidence_fresh(binding, *, port=None, since=None):
     return tcp_ok
 
 
+def lock_device(session, device_id):
+    """Serialize recovery with heartbeat, preserving this transaction's pending edits."""
+    from app.domain import serial_ownership
+    serial_ownership.lock(session)
+    session.flush()
+    port = WireLogPortBinding
+    session.query(port).filter(
+        port.bound_device_id == device_id, port.link_rejected_until.isnot(None),
+        port.link_rejected_at.is_(None),
+    ).update(dict(link_rejected_at=utcnow(), reach_ok=None, reach_checked_at=None,
+                  reach_error=None), synchronize_session=False)
+    return session.get(Device, device_id, populate_existing=True, with_for_update=True)
+
+
 def links(session, device_id):
-    rows = (session.query(WireLogPortBinding, WireLogNode)
+    # SessionLocal disables autoflush and keeps objects alive across commits.
+    session.flush()
+    rows = (session.query(WireLogPortBinding, WireLogNode).populate_existing()
             .outerjoin(WireLogNode, WireLogNode.node_id == WireLogPortBinding.node_id)
             .filter(WireLogPortBinding.bound_device_id == device_id)
             .order_by(WireLogPortBinding.slot).all())
@@ -210,6 +224,8 @@ def can_apply(session, device):
 
 
 def recovery_verified(session, device, lease):
+    session.flush()
+    session.refresh(lease)
     since = lease.granted_at
     if since is None:
         return False
@@ -220,7 +236,15 @@ def recovery_verified(session, device, lease):
 
 def permits_offline_recovery(session, device):
     # A later ordinary heartbeat must not undo a forced lease's reclaim decision.
-    last = session.query(Lease).filter_by(device_id=device.device_id).order_by(Lease.created_at.desc()).first()
+    device = lock_device(session, device.device_id)
+    if device is None:
+        return False
+    return _permits_locked(session, device)
+
+
+def _permits_locked(session, device):
+    last = (session.query(Lease).populate_existing().filter_by(device_id=device.device_id)
+            .order_by(Lease.created_at.desc()).first())
     if last and last.force_offline:
         return recovery_verified(session, device, last)
     rows = links(session, device.device_id)
@@ -232,13 +256,13 @@ def permits_offline_recovery(session, device):
 def reconcile_devices(session, ids):
     session.flush()
     for did in set(ids) - {None}:
-        d = session.get(Device, did)
+        d = lock_device(session, did)
         if not d or not serial_required(d) or d.status not in (
                 DeviceStatus.AVAILABLE, DeviceStatus.OCCUPIED, DeviceStatus.OFFLINE):
             continue
         if can_apply(session, d):
-            recover_device_if_offline(session, did)
-            d.health_level = HealthLevel.L3
+            if d.status != DeviceStatus.OFFLINE or recover_device_if_offline(session, did):
+                d.health_level = HealthLevel.L3
         else:
             d.health_level = HealthLevel.L0
             if d.status == DeviceStatus.AVAILABLE and not d.locked:
@@ -319,18 +343,16 @@ def recover_device_if_offline(
     """
     if not device_id:
         return False
-    device = session.get(Device, device_id)
+    device = lock_device(session, device_id)
     if device is None or device.status != DeviceStatus.OFFLINE:
         return False
     if bool(device.locked):
         return False
 
-    if _has_active_lease(session, device.device_id):
-        device.status = DeviceStatus.OCCUPIED
-    elif permits_offline_recovery(session, device):
-        device.status = DeviceStatus.AVAILABLE
-    else:
+    if not _permits_locked(session, device):
         return False
+    device.status = (DeviceStatus.OCCUPIED if _has_active_lease(session, device.device_id)
+                     else DeviceStatus.AVAILABLE)
     device.consecutive_failures = 0
     device.last_seen_at = utcnow()
     # 事件驱动恢复不强制抬 health_level；链路 ok 时至少不低于 L1 展示
@@ -361,8 +383,14 @@ def maybe_recover_binding_device(
     """若 binding 链路 ok 且绑了 offline 设备 → 立即恢复。"""
     if not binding.bound_device_id:
         return False
-    if node is None:
-        node = session.get(WireLogNode, binding.node_id)
+    did = binding.bound_device_id
+    device = lock_device(session, did)
+    if not device or device.status != DeviceStatus.OFFLINE:
+        return False
+    binding = session.get(WireLogPortBinding, binding.id, populate_existing=True)
+    if not binding or binding.bound_device_id != did:
+        return False
+    node = session.get(WireLogNode, binding.node_id, populate_existing=True)
     if not binding_link_ok(binding, node, port=port):
         return False
     return recover_device_if_offline(
@@ -592,6 +620,11 @@ def apply_hub_probe_cache_to_device(
     actor_email: str,
 ) -> dict:
     """用 hub 缓存 probe 回填设备字段，不占端口。"""
+    device = lock_device(session, device.device_id)
+    session.refresh(binding)
+    if binding.bound_device_id != device.device_id:
+        from app.domain.catalog import DomainError
+        raise DomainError("NO_BINDING", "探测期间串口归属发生变化")
     now = utcnow()
     probe = port.get("probe") if isinstance(port.get("probe"), dict) else {}
     fingerprint = port.get("fingerprint")
@@ -628,13 +661,16 @@ def apply_hub_probe_cache_to_device(
 
     device.last_probe_at = now
     promoted = demoted = False
-    link_ok = binding_link_ok(binding, session.get(WireLogNode, binding.node_id))
+    link_ok = binding_link_ok(binding, session.get(WireLogNode, binding.node_id, populate_existing=True))
+    allowed = device.status != DeviceStatus.OFFLINE or _permits_locked(session, device)
     has_useful_fp = (
         isinstance(fingerprint, dict)
         and fingerprint.get("verdict") not in (None, "", "empty", "failed")
     )
 
-    if status in ("probed", "ok") or has_useful_fp:
+    if not allowed:
+        device.health_level = HealthLevel.L0
+    elif status in ("probed", "ok") or has_useful_fp:
         device.health_level = HealthLevel.L3
         device.consecutive_failures = 0
         device.last_seen_at = now
@@ -651,7 +687,6 @@ def apply_hub_probe_cache_to_device(
         if (
             device.status in (DeviceStatus.PENDING, DeviceStatus.OFFLINE)
             and not bool(device.locked)
-            and (device.status != DeviceStatus.OFFLINE or permits_offline_recovery(session, device))
         ):
             if _has_active_lease(session, device.device_id):
                 device.status = DeviceStatus.OCCUPIED
