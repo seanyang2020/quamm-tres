@@ -330,8 +330,13 @@ def test_bind_clears_capabilities_no_binding(session):
     assert "NO_BINDING" not in power["status_reasons"]
     assert power["binding"] is not None
     assert power["binding"].get("source") == "powerres"
-    assert power["status"] in ("available", "degraded")
-    assert snap["summary"]["power"] in ("available", "degraded")
+    # 仅 provision 尚无节点心跳，绑定本身不足以确认可控。
+    assert power["status"] == snap["summary"]["power"] == "unavailable"
+    from app.models import WireLogNode
+    hub = session.get(WireLogNode, node["node_id"])
+    hub.status, hub.last_heartbeat_at = "online", utcnow()
+    session.commit()
+    assert cap_svc.build_snapshot(session, dev.device_id)["summary"]["power"] == "available"
     # 0.54.48：顶层透出 channel/power_dev，label = "{power_dev} CH{n}"
     assert power["channel"] == 2
     assert power["power_dev"] == "relay1"

@@ -24,9 +24,10 @@ def setup_device(s):
     return d
 
 
-def test_discovery_and_reclaim(db, session):
+@pytest.mark.parametrize("options", [{}, {"force_offline": True}])
+def test_discovery_and_reclaim(db, session, options):
     d = setup_device(session)
-    args = dict(device_id=d.device_id, force_offline=True)
+    args = dict(device_id=d.device_id, **options)
     row, = db.call(USER, res_list_devices, limit=1)
     assert row["force_claimable"] and row["power_controlled"] and not row["claimable"]
     assert not db.call(USER, res_list_devices, include_force_claimable=False)
@@ -65,8 +66,12 @@ def test_power_gates(db, session):
     session.commit()
     inv = session.query(PowerResInventory).one()
     act = session.query(SerialAction).filter_by(action_key="power_on").one()
+    node = session.get(WireLogNode, inv.node_id)
     for obj, field, value in [(d, "locked", True), (d, "share_scope", "private"),
                               (inv, "registered", False), (inv, "detached_by_node", True),
+                              (node, "status", "offline"), (inv, "state", "offline"),
+                              (inv, "state", "hub_offline"), (inv, "state", "hub_absent"),
+                              (act, "steps", []), (act, "steps", [{"hex": "A"}]),
                               (inv, "device_state", "absent"), (act, "enabled", False)]:
         original = getattr(obj, field)
         setattr(obj, field, value)
@@ -74,6 +79,9 @@ def test_power_gates(db, session):
         assert not catalog.list_devices(session, auth=auth)[0]["force_claimable"]
         with pytest.raises(DomainError):
             apply()
+        with pytest.raises(DomainError):
+            leasing.apply(session, auth, device_id=d.device_id, agent_info="tests")
+        assert not session.query(Lease).count()
         setattr(obj, field, original)
         session.commit()
     for bad in [dict(target=d.device_id), dict(product_type="QM102V")]:
@@ -86,7 +94,8 @@ def test_power_gates(db, session):
     assert d.status == "available"
 
 
-def test_force_requires_physical_target_and_firmware(db, session, monkeypatch):
+@pytest.mark.parametrize("force", [True, False])
+def test_force_requires_physical_target_and_firmware(db, session, monkeypatch, force):
     from app.domain import flash
     from app.models import QueueEntry
     d = setup_device(session)
@@ -94,7 +103,7 @@ def test_force_requires_physical_target_and_firmware(db, session, monkeypatch):
         assert db.call(USER, res_apply, force_offline=True, **selector)["error"] == "BAD_PARAM"
     d.model_class = "QM102V"
     session.commit()
-    args = dict(device_id=d.device_id, force_offline=True)
+    args = dict(device_id=d.device_id, force_offline=force)
     assert db.call(USER, res_apply, **args, require={"screen":False})["error"] == "NO_MATCHING_DEVICE"
     monkeypatch.setattr(flash, "evaluate_version", lambda *a: {"state":"INCOMPATIBLE"})
     assert db.call(USER, res_apply, **args)["error"] == "NO_COMPATIBLE_DEVICE"
@@ -148,3 +157,67 @@ def test_no_false_recovery(session, db, end):
         leasing.orphan_scan(session)
     session.refresh(d)
     assert d.status == "offline"
+
+
+@pytest.mark.parametrize("state,ch,frame", [("on", 4, "A00401A5"), ("degraded", 3, "A00301A4")])
+def test_offline_power_on(db, session, monkeypatch, state, ch, frame):
+    from unittest.mock import Mock
+    from app import serial_tcp
+    from app.domain import capabilities, powerres
+    from app.mcp.server import res_serial_action
+    from test_powerres import _seed
+
+    nid = _add_node(session)["node_id"]
+    d = _add_device(session)
+    session.commit()
+    endpoint = f"tcp://127.0.0.1:926{ch}"
+    _seed(session, nid, ch=ch, endpoint=endpoint, power_dev="bull1")
+    powerres.bind(session, nid, "bull1", ch, endpoint, device_id=d.device_id)
+    node = session.get(WireLogNode, nid)
+    node.status, node.last_heartbeat_at = "online", utcnow()
+    d.status, d.health_level = "offline", "L0"
+    inv = session.query(PowerResInventory).one()
+    inv.state = state
+    session.commit()
+    card, = [i for i in capabilities.build_snapshot(session, d.device_id)["items"] if i["kind"] == "power"]
+    expected = "available" if state == "on" else "degraded"
+    assert card["status"] == expected
+    from app.mcp.server import res_device_info
+    detail = db.call(USER, res_device_info, device_id=d.device_id)["capabilities"]
+    assert detail["summary"]["power"] == expected
+    assert detail["summary"]["adb"] in ("degraded", "unavailable")
+    row, = db.call(USER, res_list_devices)
+    assert row["force_claimable"] and row["capabilities_summary"]["power"] == expected
+    conn = Mock()
+    conn.recv.return_value = b""
+    monkeypatch.setattr(serial_tcp, "_open", lambda *a, **kw: (conn, "tcp"))
+    args = dict(device_id=d.device_id)
+    grant = db.call(USER, res_apply, **args)
+    assert grant["state"] == "GRANTED" and "power_on" in grant["power_hint"]
+    channel, = grant["power_channels"]
+    assert (channel["power_dev"], channel["channel"]) == ("bull1", ch)
+    assert db.call(USER, res_apply, **args)["power_channels"] == [channel]
+    result = db.call(USER, res_serial_action, device_id=d.device_id, lease_id=channel["lease_id"],
+                     action_key="power_on", slot=channel["slot"])
+    assert result["result"] == "ok"
+    conn.sendall.assert_called_once_with(bytes.fromhex(frame))
+    inv.detached_by_node = True
+    session.commit()
+    assert db.call(USER, res_apply, **args)["power_channels"] == []
+
+
+@pytest.mark.parametrize("key", ["tcp:127.0.0.1:9262", "powerres:{nid}:relay1:2"])
+def test_busy_power(db, session, key):
+    from app import serial_tcp
+    d = setup_device(session)
+    key = key.format(nid=session.query(PowerResInventory).one().node_id)
+    serial_tcp.acquire(key, "other")
+    try:
+        assert not catalog.list_devices(session, auth=db.auth(USER))[0]["force_claimable"]
+        from app.domain import capabilities
+        assert capabilities.build_snapshot(session, d.device_id)["summary"]["power"] == "unavailable"
+        for options in ({}, {"force_offline": True}):
+            assert "error" in db.call(USER, res_apply, device_id=d.device_id, **options)
+        assert not session.query(Lease).count()
+    finally:
+        serial_tcp.release(key, "other")

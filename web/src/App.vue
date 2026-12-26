@@ -1,4 +1,5 @@
 <script setup>
+import { capStatusTagType, capStatusLabel } from './capStatus.js'
 import NodeDiagnostics from './NodeDiagnostics.vue'
 import NodeUpdateCheck from './NodeUpdateCheck.vue'
 import EntityId from './EntityId.vue'
@@ -53,7 +54,7 @@ import {
   associationMatchText,
   associationOwnerText,
   canAssociatePort,
-  filterAssociationOptions,
+  associationFilters, updateAssociationFilters, associationNodes, filterAssociationOptions,
   isDeviceLeased,
   sortAssociationOptions,
 } from './wirelogAssociation.js'
@@ -4257,6 +4258,9 @@ function deviceLeaseBanner() {
       expiresAt: d.lease_expires_at,
     }
   }
+  if (d.status === 'offline' && d.force_claimable) {
+    return { kind: 'none', text: '设备离线，可申请租约后通过 PowerCom 上电' }
+  }
   return { kind: 'none', text: '操作前将自动申请 5 分钟短租' }
 }
 
@@ -4349,7 +4353,7 @@ async function applyManualDeviceLease() {
   const ttl = Number(deviceManualLeaseTtl.value) || 5
   leaseApplyBusy.value = true
   try {
-    await api('/api/leases/apply', {
+    const grant = await api('/api/leases/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -4363,7 +4367,7 @@ async function applyManualDeviceLease() {
     const tip = ttl > maxM
       ? ('已申请（后端夹至 lease_max=' + maxM + ' 分钟）')
       : ('已申请 ' + ttl + ' 分钟租约')
-    ElMessage.success(tip)
+    ElMessage.success(grant?.power_hint ? tip + '，请通过 PowerCom 上电' : tip)
   } catch (e) {
     if (e && (e.status === 409 || e.code === 'DEVICE_BUSY')) {
       const holder = (e.detail && e.detail.holder) || ''
@@ -5112,24 +5116,6 @@ function devicePageIp(dev) {
   const adb = String(dev.adb_address || '')
   const m = adb.match(/^([^:]+):/)
   return m ? m[1] : '—'
-}
-
-function capStatusTagType(item) {
-  const reasons = (item && item.status_reasons) || []
-  if (reasons.includes('NO_BINDING')) return 'warning'
-  const st = item && item.status
-  if (st === 'available' || st === 'ready') return 'success'
-  if (st === 'degraded') return 'warning'
-  return 'info'
-}
-
-function capStatusLabel(item) {
-  if (!item) return '—'
-  if (item.status_label) return item.status_label
-  const reasons = item.status_reasons || []
-  if (reasons.includes('NO_BINDING')) return 'NO_BINDING'
-  if (reasons.includes('DISABLED')) return 'disabled'
-  return item.status || reasons[0] || '—'
 }
 
 function capEndpointText(item) {
@@ -7248,12 +7234,23 @@ async function openDeviceWlBindings(row) {
 }
 
 const wlAssocDlg = reactive({
-  visible: false, loading: false, saving: false, device: null, rows: [], keyword: '',
+  visible: false, loading: false, saving: false, device: null, rows: [],
+  filters: associationFilters(),
 })
-const wlAssocRows = computed(() => filterAssociationOptions(
-  sortAssociationOptions(wlAssocDlg.rows, wlAssocDlg.device && wlAssocDlg.device.device_id),
-  wlAssocDlg.keyword,
-))
+const wlAssocNodes = computed(() => associationNodes(wlAssocDlg.rows))
+const wlAssocRows = computed(() => {
+  const { keyword, nodeId, slot } = wlAssocDlg.filters
+  const rows = filterAssociationOptions(wlAssocDlg.rows, keyword, nodeId, slot)
+  return sortAssociationOptions(rows, wlAssocDlg.device?.device_id)
+})
+
+function changeAssociationFilters(changes) {
+  wlAssocDlg.filters = updateAssociationFilters(wlAssocDlg.filters, changes)
+}
+
+function clearAssociationFilters() {
+  wlAssocDlg.filters = associationFilters()
+}
 
 function canManageWirelogAssociation() {
   return !!(me.value && me.value.role === 'admin')
@@ -7267,9 +7264,10 @@ const replacementOptions = computed(() => wlAssocDlg.rows.filter(r =>
 async function selectPortTarget(row) {
   if (!canManageWirelogAssociation()) return
   forceSource.value = row
+  replacementRevision.value = ''
   wlAssocDlg.device = null
   wlAssocDlg.rows = []
-  wlAssocDlg.keyword = ''
+  wlAssocDlg.filters = associationFilters(row)
   wlAssocDlg.visible = true
   await loadDevices()
 }
@@ -7306,19 +7304,22 @@ async function forceAssociation(row) {
   }
 }
 
+let associationRequest = 0
 async function loadWirelogAssociation() {
+  const request = ++associationRequest
   replacementRevision.value = ''
   const device = wlAssocDlg.device
   if (!device || !device.device_id) return
+  wlAssocDlg.rows = []
   wlAssocDlg.loading = true
   try {
     const r = await api('/api/wirelog/association-options?device_id=' + encodeURIComponent(device.device_id))
-    if (device.device_id !== wlAssocDlg.device?.device_id) return
+    if (request !== associationRequest || device.device_id !== wlAssocDlg.device?.device_id) return
     wlAssocDlg.rows = Array.isArray(r && r.items) ? r.items : []
   } catch (e) {
-    wlAssocDlg.rows = []
+    if (request !== associationRequest) return
     ElMessage.error(String(e.message || e))
-  } finally { wlAssocDlg.loading = false }
+  } finally { if (request === associationRequest) wlAssocDlg.loading = false }
 }
 
 async function openWirelogAssociation(row) {
@@ -7330,7 +7331,7 @@ async function openWirelogAssociation(row) {
   wlAssocDlg.visible = true
   forceSource.value = null
   wlAssocDlg.device = row
-  wlAssocDlg.keyword = ''
+  clearAssociationFilters()
   wlAssocDlg.rows = []
   await loadWirelogAssociation()
 }
@@ -12557,31 +12558,51 @@ const legendRole = [
       <el-dialog v-model="wlAssocDlg.visible" width="1080px" :close-on-click-modal="false"
                  :title="'串口接线 · ' + (wlAssocDlg.device ? (wlAssocDlg.device.display_name || wlAssocDlg.device.device_id) : '')">
         <div v-if="forceSource">
-          {{ forceSource.node_id }} · 路{{ forceSource.slot }}
+          目标设备
           <el-select v-model="wlAssocDlg.device" value-key="device_id" filterable placeholder="选择目标设备"
             style="width:360px" :disabled="wlAssocDlg.saving" @change="loadWirelogAssociation">
             <el-option v-for="d in devices.filter(d => ['available','pending','offline'].includes(d.status) && !d.locked)"
               :key="d.device_id" :value="d" :label="[d.display_name, d.device_id].join(' · ')" />
           </el-select>
         </div>
-        <el-select v-if="replacementOptions.length >= 3" v-model="replacementRevision" style="width:360px"
+        <el-select v-if="replacementOptions.length >= 3" clearable v-model="replacementRevision" style="width:360px"
           placeholder="目标已满三路，请选择要解除的端口">
           <el-option v-for="r in replacementOptions" :key="r.revision" :value="r.revision"
             :label="r.node_id + ' · 路' + r.slot + ' ' + (r.com_name || '')" />
         </el-select>
+        <span v-if="replacementRevision && !wlAssocRows.some(r => r.revision === replacementRevision)">
+          已选替换端口在筛选范围外，换绑时仍会解除该端口。
+        </span>
         <el-alert v-if="isDeviceLeased(wlAssocDlg.device)" type="warning" :closable="false" show-icon
           title="设备在租，不能改绑" style="margin-bottom:10px" />
         <el-alert v-else type="info" :closable="false" show-icon style="margin-bottom:10px"
           title="先核对当前归属和匹配依据，再确认绑定、改绑或解绑。占用中的串口不可操作。" />
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-          <el-input v-model="wlAssocDlg.keyword" size="small" clearable placeholder="筛选节点 / COM / IP / 归属 / MAC / SN"
-            style="width:min(320px,100%)" />
+        <div v-if="wlAssocDlg.device" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
+          <el-select :model-value="wlAssocDlg.filters.nodeId" clearable filterable placeholder="全部节点（名称 / IP）"
+            style="width:min(380px,100%)" @update:model-value="changeAssociationFilters({ nodeId: $event })">
+            <el-option v-for="n in wlAssocNodes" :key="n.id" :value="n.id"
+              :label="n.label + ' · 可选 ' + n.available + '/' + n.total" />
+          </el-select>
+          <el-tag v-if="wlAssocDlg.filters.slot != null" closable @close="wlAssocDlg.filters.slot = null">
+            仅路 {{ wlAssocDlg.filters.slot }}
+          </el-tag>
+          <el-input :model-value="wlAssocDlg.filters.keyword" clearable placeholder="COM / 路号 / 归属 / 设备 ID / MAC / SN"
+            style="flex:1;min-width:260px" @update:model-value="changeAssociationFilters({ keyword: $event })" />
+          <span>{{ wlAssocRows.length }} / {{ wlAssocDlg.rows.length }} 路</span>
+          <el-button link type="primary" @click="clearAssociationFilters">清空筛选</el-button>
           <el-button size="small" :loading="wlAssocDlg.loading" @click="loadWirelogAssociation">刷新</el-button>
         </div>
-        <el-table :data="wlAssocRows.filter(r => !forceSource || (r.node_id === forceSource.node_id && r.slot === forceSource.slot))" border size="small" v-loading="wlAssocDlg.loading || wlAssocDlg.saving" max-height="460">
+        <el-table :data="wlAssocRows" border size="small" v-loading="wlAssocDlg.loading || wlAssocDlg.saving" max-height="460">
+          <template #empty>
+            <el-empty v-if="!wlAssocDlg.loading" :image-size="64"
+              :description="wlAssocDlg.device ? '没有符合筛选条件的串口' : '请先选择目标设备'">
+              <el-button v-if="wlAssocDlg.device" @click="clearAssociationFilters">清空筛选</el-button>
+            </el-empty>
+          </template>
           <el-table-column label="节点/路" min-width="150">
             <template #default="{ row }">
               {{ row.node_name || row.node_id }} · 路{{ row.slot }}
+              <div class="wl-com-sub">{{ row.node_ip }} {{ row.node_status }}</div>
               <div class="wl-com-sub">{{ row.com_name || ('COM' + row.slot) }}</div>
             </template>
           </el-table-column>

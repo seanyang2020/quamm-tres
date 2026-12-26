@@ -259,7 +259,7 @@ def _load_context(session: Session, device_ids: list[str]) -> dict[str, Any]:
     )
     shared_keys, shared_peers = _binding_shared_index(all_bound)
 
-    # PowerRes：按 device_id 加载，供 power item 按 endpoint 匹配（不改 COMRes 语义）
+    # PowerRes：按 device_id 加载，供 power item 按槽位匹配（不改 COMRes 语义）
     powerres_rows = (
         session.query(PowerResBinding)
         .filter(PowerResBinding.device_id.in_(device_ids))
@@ -273,7 +273,9 @@ def _load_context(session: Session, device_ids: list[str]) -> dict[str, Any]:
     # 1.2.21：能力卡透出 channel_health / state_age_s（字段只增）
     powerres_inv: dict[tuple[str, str, int], PowerResInventory] = {}
     if powerres_rows:
-        from app.domain import powerres as powerres_domain
+        from app.domain import offline_power, powerres as powerres_domain
+
+        slots = offline_power.power_slots(session, powerres_rows, channel_only=True)
 
         inv_keys = {(pr.node_id, pr.power_dev, int(pr.channel)) for pr in powerres_rows}
         node_ids_pr = {k[0] for k in inv_keys}
@@ -289,10 +291,16 @@ def _load_context(session: Session, device_ids: list[str]) -> dict[str, Any]:
             key = (inv.node_id, inv.power_dev, int(inv.channel))
             if key in inv_keys:
                 powerres_inv[key] = inv
-        powerres_health: dict[tuple[str, str, int], dict] = {}
-        for key, inv in powerres_inv.items():
+        powerres_health = {}
+        for pr in powerres_rows:
+            key = (pr.node_id, pr.power_dev, int(pr.channel))
+            inv = powerres_inv.get(key)
+            if inv is None:
+                continue
             cad = cadence_by_node.get(key[0])
             powerres_health[key] = {
+                "controllable": pr.slot in slots.get(pr.device_id, {}),
+                "reported_degraded": (inv.state or "").strip().lower() == "degraded",
                 "channel_health": powerres_domain.channel_health(
                     inv, hub_cadence=cad,
                 ),
@@ -471,7 +479,7 @@ def _serial_items(
 ) -> list[dict]:
     items: list[dict] = []
     matched_bindings: set[int] = set()
-    powerres_rows = powerres or []
+    power_by_slot = {pr.slot: pr for pr in powerres or []}
     health_map = powerres_health or {}
 
     # 1) declared ports → serial.io（跳过 power/mode）+ power/mode
@@ -484,10 +492,13 @@ def _serial_items(
             },
             bindings,
         )
+        role = _norm_role(port.role)
+        pr_binding = power_by_slot.get(port.slot) if role == "power" else None
+        if pr_binding is not None:
+            # PowerCom 的槽位与串口可能重号，不能借用串口链路状态。
+            binding = None
         if binding is not None:
             matched_bindings.add(binding.id)
-        pr_binding = _match_powerres_to_declared(port, powerres_rows)
-        role = _norm_role(port.role)
         if role not in NON_SERIAL_IO_ROLES:
             items.append(
                 _build_serial_io_item(
@@ -715,9 +726,8 @@ def _build_power_or_mode_item(
         for r in rs:
             if r not in reasons:
                 reasons.append(r)
-    # else: 仅 PowerResBinding → 视为已绑定（无 COMRes health，保持 available）
-
-    status, reasons = _apply_device_status(device, status, reasons)
+    if powerres_binding is None or device.status != DeviceStatus.OFFLINE:
+        status, reasons = _apply_device_status(device, status, reasons)
 
     shared = False
     shared_with: list[dict] = []
@@ -778,6 +788,12 @@ def _build_power_or_mode_item(
         )
         info = (powerres_health or {}).get(hk) or {}
         ch_health = info.get("channel_health")
+        if not info.get("controllable"):
+            status = STATUS_UNAVAILABLE
+            reasons.append("POWER_ON_UNAVAILABLE")
+        elif info["reported_degraded"] or ch_health == "stale_unknown":
+            status = _merge_status(status, STATUS_DEGRADED)
+            reasons.append("POWER_STATE_DEGRADED")
         state_age = info.get("state_age_s")
         device_state = info.get("device_state")
         error_code = info.get("error_code")
@@ -921,32 +937,6 @@ def _match_binding_to_declared(
             if (b.com_name or "").strip().lower() == pn:
                 return b
             if (b.com_key or "").strip().lower() == pn:
-                return b
-    return None
-
-
-def _match_powerres_to_declared(
-    port: dict | DeviceSerialPort, rows: list[PowerResBinding]
-) -> PowerResBinding | None:
-    """按 endpoint（或 node 无关的 slot 回退）匹配 PowerResBinding。"""
-    if isinstance(port, DeviceSerialPort):
-        endpoint = port.endpoint
-        slot = port.slot
-    else:
-        endpoint = port.get("endpoint")
-        slot = port.get("slot")
-    ep = _norm_endpoint(endpoint)
-    if ep:
-        for b in rows:
-            if _norm_endpoint(b.endpoint) == ep:
-                return b
-    if slot is not None:
-        try:
-            slot_i = int(slot)
-        except (TypeError, ValueError):
-            return None
-        for b in rows:
-            if b.slot == slot_i:
                 return b
     return None
 

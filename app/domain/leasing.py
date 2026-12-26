@@ -75,11 +75,11 @@ def _serial_channels(session, lease):
         return []
 
 
-def _power_channels(session, lease):
+def _power_channels(session, lease, *, slots=None):
     """物理设备已启用电源通道（含绑定备注），供申请/票据结果使用。"""
     if not lease or lease.state != LeaseState.GRANTED:
         return []
-    from app.domain import node_res
+    from app.domain import node_res, offline_power
     from app.models import PowerResBinding
     try:
         rows = (
@@ -91,6 +91,8 @@ def _power_channels(session, lease):
             .order_by(PowerResBinding.id)
             .all()
         )
+        if lease.force_offline and slots is None:
+            slots = offline_power.power_slots(session, rows).get(lease.device_id, {})
         return [
             dict(
                 node_id=p.node_id,
@@ -105,7 +107,7 @@ def _power_channels(session, lease):
                 kind=node_res.KIND_POWERCOM,
                 lease_id=lease.lease_id,
             )
-            for p in rows
+            for p in rows if slots is None or p.slot in slots
         ]
     except Exception:
         logger.exception("电源资源查询失败")
@@ -753,7 +755,7 @@ def _force_apply(session, auth, did, agent, ttl, purpose, origin, require=None):
     endpoint_update.require_device_available(session, did)
     network_identity.lock_idle(session, {did})
     offline = d.status == "offline" or not serial_link.can_apply(session, d)
-    slots = {}
+    slots = None
     if offline:
         _, valid = offline_power.snapshot(session, [d], auth=auth, agent=agent, lost={did}, discovery=False)
         slots = valid.get(did)
@@ -774,15 +776,21 @@ def _force_apply(session, auth, did, agent, ttl, purpose, origin, require=None):
         session.rollback()
         raise DomainError("DEVICE_BUSY", "设备被并发申请") from exc
     result = dict(state="GRANTED", lease=_lease_dict(lease, d), serial_channels=_serial_channels(session, lease),
-                  power_channels=_power_channels(session, lease),
+                  power_channels=_power_channels(session, lease, slots=slots),
                   heartbeat=dict(tool="res_heartbeat", required=bool(get_runtime_value(session, "heartbeat_required")),
                                  interval_minutes=get_runtime_value(session, "heartbeat_interval_minutes")))
     if slots:
         slot = min(slots, key=lambda k: (slots[k] != "ok", k))
-        result["power_channels"] = [p for p in result["power_channels"] if p["slot"] in slots]
         result["power_hint"] = (("电源状态陈旧，请核实。 " if slots[slot] == "stale_unknown" else "") +
             f'res_serial_action(device_id="{did}", lease_id="{lease.lease_id}", action_key="power_on", slot={slot})')
     return result
+
+
+def _offline_power_target(session, device):
+    """仅将离线且有电源绑定的实体设备转入加锁复核，保留普通设备的探测流程。"""
+    from app.models import PowerResBinding
+    return (device is not None and device.status == DeviceStatus.OFFLINE
+            and session.query(PowerResBinding.id).filter_by(device_id=device.device_id).first() is not None)
 
 
 def web_apply(
@@ -794,6 +802,7 @@ def web_apply(
     purpose: str | None = None,
     origin: str = "web",
     force_offline: bool = False,
+    require: dict | None = None,
 ) -> dict:
     """Web 人工短租：他人持有 → DEVICE_BUSY(409) 且不建 QueueEntry；TTL 严格夹 max。
 
@@ -812,10 +821,10 @@ def web_apply(
     # ACL 裁决仍用 WebUI/ 前缀身份（与看板展示的 agent_label 解耦）
     acl_agent = (auth.credential.agent_label or "").strip() or agent_info
 
-    if force_offline:
-        ttl = max(1, min(int(ttl_minutes), int(get_runtime_value(session, "lease_max_minutes"))))
-        return _force_apply(session, auth, device_id, acl_agent, ttl, purpose, origin)
     device = session.get(Device, device_id)
+    if force_offline or _offline_power_target(session, device):
+        ttl = max(1, min(int(ttl_minutes), int(get_runtime_value(session, "lease_max_minutes"))))
+        return _force_apply(session, auth, device_id, acl_agent, ttl, purpose, origin, require)
     if device is None:
         raise DomainError("NOT_FOUND", f"设备 {device_id} 不存在")
 
@@ -1045,6 +1054,10 @@ def apply(
             from app.domain.device_review import pending
             if pending(target_device):
                 raise DomainError("DEVICE_PENDING_REVIEW", "串口发现的设备尚未确认品类")
+            if (device_id and target is None and product_type is None
+                    and _offline_power_target(session, target_device)):
+                return _force_apply(session, auth, device_id, agent_info, _ttl_minutes(session, expected_minutes),
+                                    purpose, "agent", require)
             if not (
                 target_device.status == DeviceStatus.AVAILABLE
                 and target_device.health_level == HealthLevel.L3

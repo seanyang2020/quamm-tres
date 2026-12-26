@@ -226,9 +226,10 @@ def put_config(node_id: str, payload: dict = Body(...),
 
 @router.get("/association-options")
 def association_options(device_id: str, session: Session = Depends(get_session),
+                        node_id: str | None = None, q: str | None = None,
                         identity=Depends(web_auth.require_admin)):
     from app.domain import association
-    return _domain_http(association.options, session, device_id)
+    return _domain_http(association.options, session, device_id, node_id=node_id, q=q)
 
 
 @router.post("/nodes/{node_id}/force-bind")

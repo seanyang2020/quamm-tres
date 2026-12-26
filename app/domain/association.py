@@ -146,7 +146,8 @@ def inspect_port(session, b, target, active):
     node = session.get(WireLogNode, b.node_id)
     if b.manual_state == "manual_detach" or rec and rec.reason == "manual_detach":
         reason += "，人工解绑，暂停自动匹配"
-    return dict(node_id=b.node_id, node_name=node.display_name, slot=b.slot, com_name=b.com_name,
+    return dict(node_id=b.node_id, node_name=node.display_name, node_ip=node.ip,
+                node_status=node.status, slot=b.slot, com_name=b.com_name,
                 endpoint=b.endpoint, bound_device_id=b.bound_device_id, bound_name=old.display_name if old else None,
                 mac=mac, sn=sn, reason=reason, busy=busy,
                 owner_type=owner_type, owner_device_id=owner, owner_conflicts=conflicts,
@@ -159,13 +160,28 @@ def inspect_port(session, b, target, active):
                 detached=bool(b.manual_state == "manual_detach" or rec and rec.reason == "manual_detach"), usb=rec.usb if rec else None)
 
 
-def options(session, device_id):
+def options(session, device_id, node_id=None, q=None):
     target = session.get(Device, device_id)
     if not target:
         raise DomainError("WL_DEVICE_NOT_FOUND", "设备不存在")
     active = net.active_ids(session)
-    return {"items": [inspect_port(session, b, target, active) for b in session.query(Port)
-                      if not node_res.is_tcp_com_detached(b)]}
+    ports = session.query(Port)
+    if node_id:
+        ports = ports.filter(Port.node_id == node_id)
+    keyword = (q or "").strip().casefold()
+    items = []
+    for port in ports:
+        if node_res.is_tcp_com_detached(port):
+            continue
+        item = inspect_port(session, port, target, active)
+        if keyword:
+            fields = ("node_id", "node_name", "node_ip", "slot", "com_name", "endpoint",
+                      "bound_device_id", "bound_name", "owner_device_id", "owner_type",
+                      "owner_conflicts", "mac", "sn", "usb", "reason")
+            if not any(keyword in str(item[key]).casefold() for key in fields if item[key] is not None):
+                continue
+        items.append(item)
+    return {"items": items}
 
 
 def guard(session, b, device_id, expected, confirm, unbind):

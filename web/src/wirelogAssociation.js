@@ -134,11 +134,37 @@ export function sortAssociationOptions(items, deviceId) {
   })
 }
 
-export function filterAssociationOptions(items, keyword) {
+export function associationFilters(source) {
+  return { nodeId: source?.node_id || '', keyword: '', slot: source?.slot ?? null }
+}
+
+export function updateAssociationFilters(filters, changes) {
+  return { ...filters, ...changes, slot: null }
+}
+
+export function associationNodes(items) {
+  const nodes = new Map()
+  for (const row of items) {
+    const id = row.node_id
+    if (!nodes.has(id)) {
+      const label = [...new Set([row.node_name, id, row.node_ip, row.node_status].filter(Boolean))].join(' · ')
+      nodes.set(id, { id, label, total: 0, available: 0 })
+    }
+    const node = nodes.get(id)
+    node.total++
+    if (!row.runtime_busy && (row.can_bind || row.can_force_rebind)) node.available++
+  }
+  return [...nodes.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh'))
+}
+
+export function filterAssociationOptions(items, keyword, nodeId, slot) {
   const kw = String(keyword || '').trim().toLowerCase()
-  if (!kw) return items || []
   return (items || []).filter((row) => {
+    if (nodeId && row.node_id !== nodeId) return false
+    if (slot != null && row.slot !== slot) return false
+    if (!kw) return true
     const hay = [
+      row.node_ip, row.owner_type, row.owner_device_id, associationOwnerText(row),
       associationMatchText(row), row.node_id, row.node_name, row.slot, row.com_name, row.endpoint,
       row.bound_device_id, row.bound_name, row.mac, row.sn, row.reason, row.usb,
     ].map((x) => (x == null ? '' : String(x))).join('\n').toLowerCase()

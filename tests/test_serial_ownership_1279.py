@@ -216,3 +216,28 @@ def test_virtual_busy_is_not_static_ownership(session, state):
     with pytest.raises(DomainError):
         wirelog.force_bind(s, n, request(s, p, d), "admin")
     assert not p.bound_device_id
+
+
+def test_association_options_node_and_keyword(session):
+    from app.api.wirelog_router import association_options
+    from app.models import WireLogNode
+
+    target, owner = _seed_device(session), _seed_device(session)
+    first, second = [_prov(session, name)["node_id"] for name in ("desk-a", "desk-b")]
+    node = session.get(WireLogNode, first)
+    node.ip, node.status = "192.0.2.1", "offline"
+    port = _make_binding(session, first, 5)
+    port.com_name = "COM19"
+    port.bound_device_id = owner.device_id
+    _make_binding(session, second, 5)
+    args = dict(session=session, device_id=target.device_id)
+    full = association_options(**args)
+    assert full == association.options(session, target.device_id)
+    assert {r["node_id"] for r in full["items"]} == {first, second}
+    expected = [r for r in full["items"] if r["node_id"] == first]
+    assert expected[0]["node_ip"] == node.ip and expected[0]["node_status"] == "offline"
+    assert expected[0]["revision"] and expected[0]["can_force_rebind"]
+    for q in (None, " com19 ", owner.device_id.upper(), "5"):
+        assert association_options(**args, node_id=first, q=q) == {"items": expected}
+    assert association_options(**args, node_id=second, q="COM19") == {"items": []}
+    assert association_options(**args, node_id="missing") == {"items": []}

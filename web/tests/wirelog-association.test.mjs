@@ -5,7 +5,7 @@ import {
   associationAction, associationActionLabel, associationBindBody,
   associationBlockedReason, associationConfirmText, associationMatchText,
   associationOwnerText, canAssociatePort, filterAssociationOptions,
-  isDeviceLeased, sortAssociationOptions,
+  associationFilters, updateAssociationFilters, associationNodes, isDeviceLeased, sortAssociationOptions,
 } from '../src/wirelogAssociation.js'
 
 const idle = { device_id: 'dev-a', display_name: '板A', status: 'available' }
@@ -99,4 +99,35 @@ test('rank and search multi-interface evidence, echo the reviewed revision', () 
   assert.equal(filterAssociationOptions(sorted, '60.208')[0], candidate)
   assert.equal(filterAssociationOptions(sorted, 'eth0')[0], verified)
   assert.equal(associationBindBody(candidate, 'dev-a', false).expected_revision, 'rev1')
+})
+
+test('offline nodes remain selectable and runtime occupancy is excluded from available counts', () => {
+  const offline = { ...unbound, node_status: 'offline', node_ip: '192.0.2.1', can_force_rebind: true }
+  const busy = { ...offline, slot: 7, runtime_busy: true, busy: true }
+  const rows = [offline, busy, { ...mine, node_id: 'n10' }]
+  const node = associationNodes(rows).find(n => n.id === 'n1')
+  assert.match(node.label, /desk.*192\.0\.2\.1.*offline/)
+  assert.deepEqual([node.available, node.total], [1, 2])
+  assert.deepEqual(filterAssociationOptions(rows, '', 'n1'), [offline, busy])
+  assert.equal(canAssociatePort(busy, idle), false)
+})
+
+test('node and keyword intersect for COM, slot, owner and bound device', () => {
+  const virtual = { ...unbound, slot: 47, owner_type: 'virtual', owner_device_id: 'Virtual-ABC' }
+  const rows = [virtual, mine, { ...virtual, node_id: 'n2' }]
+  for (const q of [' com3 ', '47', 'virtual-abc', '虚拟设备']) {
+    assert.deepEqual(filterAssociationOptions(rows, q, 'n1'), [virtual])
+  }
+  assert.deepEqual(filterAssociationOptions(rows, 'DEV-A', 'n1'), [mine])
+})
+
+test('CtrlRes source slot clears on filter changes and reset restores all rows from empty state', () => {
+  const rows = [unbound, mine, { ...mine, node_id: 'n2' }]
+  const visible = f => filterAssociationOptions(rows, f.keyword, f.nodeId, f.slot)
+  const initial = associationFilters(unbound)
+  assert.deepEqual(visible(initial), [unbound])
+  assert.deepEqual(visible(updateAssociationFilters(initial, { nodeId: 'n2' })), [rows[2]])
+  assert.deepEqual(visible(updateAssociationFilters(initial, { keyword: 'COM4' })), [mine])
+  assert.deepEqual(visible(updateAssociationFilters(initial, { keyword: 'COM99' })), [])
+  assert.deepEqual(visible(associationFilters()), rows)
 })

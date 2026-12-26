@@ -415,6 +415,15 @@ def channel_health(inv_row, *, hub_cadence=None) -> str:
     return "ok"
 
 
+def power_on_health(inv) -> str | None:
+    """离线上电只排除明确不可用的通道。实体设备离线不影响通道健康。"""
+    health = channel_health(inv)
+    blocked = {"unregistered", "hub_absent", "hub_offline"}
+    if inv is None or inv.detached_by_node or health in blocked or (inv.state or "").strip().lower() in blocked:
+        return None
+    return health
+
+
 def _channel_online(state) -> bool:
     """通道是否视为在线：有状态且非失败类。"""
     if state is None:

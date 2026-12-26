@@ -361,3 +361,21 @@ def test_device_lease_history_window_and_visibility(client, session, db, monkeyp
     assert mine["items"][0]["lease_id"] == "overlap"
     assert client.get(url + "?page=0", cookies=admin).status_code == 422
     assert client.get("/api/devices/missing/lease-history", cookies=admin).status_code == 404
+
+
+def test_web_offline_power_lease(client, session, db):
+    from test_offline_power_1279 import setup_device
+    d = setup_device(session)
+    d.model_class = "QM102V"
+    session.commit()
+    cookies = _cookie(db, "user01@corp.com")
+    caps = client.get(f"/api/devices/{d.device_id}/capabilities", cookies=cookies).json()
+    assert caps["summary"]["power"] == "available"
+    payload = {"device_id": d.device_id}
+    for extra in ({"product_type": d.model_class}, {"require": {"screen": False}}):
+        denied = client.post("/api/leases/apply", cookies=cookies, json={**payload, **extra})
+        assert 400 <= denied.status_code < 500
+        assert not session.query(Lease).count()
+    grant = client.post("/api/leases/apply", cookies=cookies, json=payload).json()
+    assert grant["lease"]["force_offline"] and grant["power_channels"]
+    assert "power_on" in grant["power_hint"]

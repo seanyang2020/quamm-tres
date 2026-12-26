@@ -366,7 +366,7 @@ def res_apply(
 ) -> dict:
     """申请设备（两种方式二选一）。
 
-    force_offline=True 仅限显式实体 device_id，适用于 force_claimable 离线设备。
+    显式实体 device_id 可直接申请 force_claimable 离线设备，兼容 force_offline=True。
     不排队，获得租约后按 power_hint 调用 res_serial_action(action_key="power_on", slot=有效槽位)。
 
     - product_type="moto_ld"：按机型池申请，该机型任意 available 设备空闲即分配；
