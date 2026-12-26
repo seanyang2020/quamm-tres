@@ -512,7 +512,8 @@ def _find_action(
         ports = [p for p in ports if p.slot == slot]
     elif expect_role == "power":
         power = [p for p in ports if p.role == "power"]
-        if len(power) > 1 or session.query(PowerResBinding).filter_by(device_id=device_id).count() > 1:
+        from app.domain.powerres import current_bindings
+        if len(power) > 1 or current_bindings(session).filter(PowerResBinding.device_id == device_id).count() > 1:
             raise DomainError("POWER_SLOT_REQUIRED", "多路电源请指定 slot",
                               {"ports": [{"slot": p.slot, "label": p.label} for p in power]})
     if not ports:
@@ -666,7 +667,9 @@ def _guard_power_action(
         )
         .first()
     )
-    if disabled is not None:
+    from app.domain.powerres import current_bindings
+    if disabled is not None and not current_bindings(session).filter(
+            PowerResBinding.device_id == device_id, PowerResBinding.slot == port.slot).first():
         _reject_power_guard(
             session,
             device_id,

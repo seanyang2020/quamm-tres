@@ -399,3 +399,16 @@ def test_future_replay_after_clock_catches_up(session, monkeypatch):
     assert not serial_link.binding_link_ok(b, node, since=now)
     b = receive(dict(report, link_checked_at=later.isoformat()))
     assert serial_link.binding_link_ok(b, node, since=now)
+
+
+def test_offline_lease_blocks_stale_cleanup(db, session):
+    from app.domain import powerres
+    from app.models import PowerResBinding, DeviceSerialPort
+    d = setup_device(session)
+    nid = session.query(PowerResBinding).one().node_id
+    result = db.call(USER, res_apply, device_id=d.device_id, force_offline=True)
+    powerres.sync_inventory(session, nid, [])
+    assert powerres.reconcile(session, dry_run=False)["skipped"] == 1
+    assert session.query(DeviceSerialPort).one().enabled
+    assert db.call(USER, res_release, lease_id=result["lease"]["lease_id"])["ok"]
+    assert powerres.reconcile(session, dry_run=False)["disabled"] == 1

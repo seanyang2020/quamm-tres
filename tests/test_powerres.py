@@ -1574,11 +1574,13 @@ def test_reconcile_admin_preview_and_projection(session, db):
 
 def test_prune_admin_age_inventory_lease_and_audit(session, db):
     nid = _bound_channels(session, 3)
+    powerres_lease.acquire(session, nid, "relay1", 3, "tester")
     powerres.sync_inventory(session, nid, [])
+    # Legacy disabled row with a live lease. t1885 rejects admission after removal.
+    session.query(PowerResBinding).filter_by(channel=3).update({"enabled": False})
     old = utcnow() - timedelta(days=31)
     session.query(PowerResBinding).filter(PowerResBinding.channel != 2).update({"updated_at": old})
     session.commit()
-    powerres_lease.acquire(session, nid, "relay1", 3, "tester")
     client = _api_client(db)
     admin = _cookie(db, True)
 
@@ -1637,3 +1639,110 @@ def test_sync_rebuilds_missing_projection(session):
     port = session.query(DeviceSerialPort).one()
     assert port.enabled and port.role == "power" and port.channel == "ch1"
     assert session.query(SerialAction).filter_by(port_id=port.id).count() == 3
+
+
+def test_diagnostics_read_only_and_worker(session, db, monkeypatch, caplog):
+    from app.workers import main as worker
+    nid = _bound_channels(session, 2)
+    session.query(PowerResInventory).filter_by(channel=1).delete()
+    session.query(DeviceSerialPort).filter_by(channel="ch2").update({"role": "log"})
+    session.commit()
+    client = _api_client(db)
+    url = "/api/powerres/diagnostics"
+    assert client.get(url, cookies=_cookie(db, False)).status_code == 403
+    data = client.get(url, cookies=_cookie(db, True)).json()
+    assert data["counts"] == dict(orphan_bindings=1, orphan_ports=1, count_mismatches=0,
+                                  conflicts=2, channels=3)
+    row = next(r for r in data["channels"] if r["channel"] == 2)
+    assert row["physical_device_id"] == "dev_pwr"
+    assert {"manual_serial", "physical_binding"} <= set(row["unavailable_reasons"])
+    monkeypatch.setattr(worker, "SessionLocal", db.session)
+    worker._powerres_diagnostics_job()
+    assert "powerres diagnostics:" in caplog.text
+    assert session.query(PowerResBinding).filter_by(enabled=True).count() == 2
+    monkeypatch.setattr(powerres, "overview", lambda s: {"nodes": []})
+    assert powerres.diagnostics(session)["count_mismatches"][0]["node_id"] == nid
+
+
+def test_enabled_orphan_does_not_reserve_slot_or_block_actions(session):
+    nid = _bound_channels(session, 3)
+    old = session.query(PowerResBinding).filter_by(channel=1).one()
+    session.query(PowerResInventory).filter_by(channel=1).delete()
+    session.commit()
+    slot = old.slot
+    new = powerres.bind(session, nid, "relay1", 4, "tcp://127.0.0.1:9264",
+                        device_id="dev_pwr", slot=slot)
+    assert new["binding"]["slot"] == slot and not old.enabled
+    port, action = serial_svc._find_action(session, "dev_pwr", "power_on", slot)
+    serial_svc._guard_power_action(session, "dev_pwr", "power_on", port,
+                                   by="admin", lease_id=None, confirm=False)
+    assert action.steps[0]["data"] == powerres._relay_frame_hex(4, 1)
+
+
+def test_manual_remove_restore_and_action_repair(session):
+    nid = _bound_channels(session)
+    powerres.delete_inventory_item(session, nid, "relay1", 1)
+    assert not session.query(PowerResBinding).one().enabled
+    powerres.upsert_inventory_item(session, nid, "relay1", 1, endpoint="localhost:9876")
+    assert session.query(PowerResBinding).one().enabled
+    session.query(SerialAction).filter_by(action_key="power_on").delete()
+    session.commit()
+    assert powerres.reconcile(session, dry_run=False)["repaired"] == 1
+    assert powerres.reconcile(session)["repaired"] == 0
+    assert session.query(SerialAction).count() == 3
+
+
+def test_shared_endpoint_and_live_key_precedence(session):
+    nid = _bound_channels(session)
+    ep = "127.0.0.1:9261"
+    channels = [{"ch": i, "endpoint": ep, "state": "on"} for i in (1, 2)]
+    _seed_multi(session, nid, "new", channels)
+    binding = session.query(PowerResBinding).one()
+    assert (binding.power_dev, binding.channel) == ("new", 1)
+    powerres.sync_inventory(session, nid, [
+        {"id": "new", "channels": [{"ch": 1, "endpoint": "localhost:9999"}]},
+        {"id": "other", "channels": channels}])
+    assert binding.power_dev == "new" and binding.endpoint == "localhost:9999"
+    powerres.sync_inventory(session, nid, [
+        {"id": name, "channels": [{"ch": 1, "endpoint": "localhost:9999"}]}
+        for name in ("left", "right")])
+    assert not binding.enabled and binding.power_dev == "new"
+    assert powerres.reconcile(session)["details"]["skipped"][0]["reason"] == "ambiguous_endpoint"
+
+
+@pytest.mark.parametrize("operation", ["reconcile", "prune"])
+def test_maintenance_failure_rolls_back(session, monkeypatch, operation):
+    nid = _bound_channels(session)
+    session.query(PowerResInventory).delete()
+    session.commit()
+    if operation == "prune":
+        powerres.reconcile(session, dry_run=False)
+    def fail(*args, **kwargs):
+        raise RuntimeError("audit failure")
+    monkeypatch.setattr(powerres.audit, "record", fail)
+    with pytest.raises(RuntimeError):
+        if operation == "prune":
+            powerres.prune_stale(session, dry_run=False, confirm=True, older_than_days=0)
+        else:
+            powerres.reconcile(session, dry_run=False)
+    assert not session.in_transaction()
+    assert session.query(PowerResBinding).one().enabled == (operation == "reconcile")
+    assert session.query(SerialAction).count() == 3
+
+
+def test_sync_rollback_and_com_hint_only(session, monkeypatch):
+    nid = _bound_channels(session)
+    b = session.query(PowerResBinding).one()
+    b.com = "com24"
+    session.commit()
+    with monkeypatch.context() as m:
+        def fail(*args, **kwargs):
+            raise RuntimeError("audit failure")
+        m.setattr(powerres.audit, "record", fail)
+        with pytest.raises(RuntimeError):
+            powerres.sync_inventory(session, nid, [], revision=10)
+    assert not session.in_transaction()
+    assert session.query(PowerResInventory).count() == 4 and b.enabled
+    _seed(session, nid, 1, "tcp://localhost:9911", "replacement")
+    assert not b.enabled and b.power_dev == "relay1"
+    assert powerres.diagnostics(session)["orphan_bindings"][0]["com_candidates"] == ["replacement"]

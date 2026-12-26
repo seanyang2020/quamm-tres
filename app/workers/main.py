@@ -180,6 +180,17 @@ def _cache_prune_job() -> None:
         logger.exception("cache prune failed")
 
 
+def _powerres_diagnostics_job() -> None:
+    from app.domain import powerres
+    try:
+        with SessionLocal() as session:
+            counts = powerres.diagnostics(session)["counts"]
+            if any(n for key, n in counts.items() if key != "channels"):
+                logger.warning("powerres diagnostics: %s", counts)
+    except Exception:
+        logger.exception("powerres diagnostics failed")
+
+
 def _comres_prune_job() -> None:
     """t942：COMRes 无效资源定时清理（默认每小时；可关）。"""
     if not getattr(settings, "comres_prune_enabled", True):
@@ -296,6 +307,7 @@ def run_worker() -> None:
     scheduler.add_job(_serial_lifecycle_job, "interval", seconds=15, id="serial_lifecycle_retry")
     scheduler.add_job(_credential_expiry_job, "interval", hours=24, id="credential_expiry")
     # v0.24：截图全局保留策略（每小时一次，best-effort，独立线程不阻塞其它任务）
+    scheduler.add_job(_powerres_diagnostics_job, "interval", hours=1, id="powerres_diagnostics")
     scheduler.add_job(_screenshot_prune_job, "interval", hours=1, id="screenshot_prune")
     # v0.28.3：缓存回收（默认 6 小时一次；DB 源包/解压目录、刷机下载/日志）
     scheduler.add_job(

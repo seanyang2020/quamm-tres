@@ -1,6 +1,6 @@
 """管理端清理失效资源。按节点 ID 隔离，同步、占用检查和删除共用事务。"""
 from app import serial_tcp
-from app.domain.serial_ownership import endpoint_match
+from app.domain.serial_ownership import serialized
 from app.domain import audit, comres, network_identity, node_res, powerreboot, powerres, serial
 from app.domain.catalog import DomainError
 from app.models import (DebugResourceBinding, DeviceSerialPort, PortIdentity, PowerResBinding,
@@ -51,7 +51,12 @@ def guard(session, node_id, power_dev=None):
     ports = []
     for b in bindings:
         port = session.query(DeviceSerialPort).filter_by(device_id=b.device_id, slot=b.slot).first()
-        if not port or port.role != "power" or not endpoint_match(port.endpoint, b.endpoint):
+        if not port or (port.role or "").strip().lower() != "power":
+            continue
+        # A disabled history row may share its slot with a different live channel.
+        if session.query(PowerResBinding).filter_by(
+                device_id=b.device_id, slot=b.slot, enabled=True).filter(
+                PowerResBinding.id != b.id).first():
             continue
         if serial_tcp.holder_of(serial._hold_key(port)):
             busy("关联电源端口正在使用")
@@ -59,6 +64,7 @@ def guard(session, node_id, power_dev=None):
     return bindings, ports
 
 
+@serialized
 def remove_absent(session, node_id, power_dev, expected, actor):
     powerres._require_node(session, node_id)
     powerres._lock_sync_cap(session, node_id)
@@ -89,6 +95,7 @@ def remove_absent(session, node_id, power_dev, expected, actor):
     return {"deleted": len(rows), "unbound": len(bindings)}
 
 
+@serialized
 def clean_node(session, node_id, actor):
     powerres._lock_sync_cap(session, node_id)
     bindings, ports = guard(session, node_id)

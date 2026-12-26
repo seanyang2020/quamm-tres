@@ -5,11 +5,15 @@ DeviceSerialPort(role=power)，供 capabilities 产出 power item。
 """
 from __future__ import annotations
 
+from collections import defaultdict
+from functools import wraps
+
 import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import serial_tcp
@@ -19,6 +23,8 @@ from app.domain import audit
 from app.domain.catalog import DomainError
 from app.domain.serial import _clamp_hold_ms
 from app.models import (
+    DebugResourceBinding,
+    Lease,
     Device,
     DeviceSerialPort,
     PowerResBinding,
@@ -597,9 +603,9 @@ def aggregate_devices(items: list[dict] | None) -> list[dict]:
         fail_n = sum(1 for r in rows if _channel_failed(r.get("state")))
         bound_n = sum(
             1 for r in rows
-            if r.get("bound") is True
+            if r.get("enabled") is not False and (r.get("bound") is True
             or (isinstance(r.get("bound"), dict) and r.get("bound"))
-            or r.get("bound_device_id")
+            or r.get("bound_device_id"))
         )
         if fail_n and online_n:
             status = "partial"
@@ -723,6 +729,7 @@ def overview(session: Session) -> dict:
     return {"ok": True, "nodes": nodes}
 
 
+@ownership.serialized
 def upsert_inventory_item(
     session: Session,
     node_id: str,
@@ -779,12 +786,17 @@ def upsert_inventory_item(
     row.location = location_s
     row.driver = driver_s
     row.updated_at = now
+    session.flush()
+    if row.registered and not row.detached_by_node:
+        _restore_binding_for_channel(session, node_id, power_dev, channel, ep_s)
+    _reconcile_power_bindings(session, node_id, _report(), set(), "admin")
     # 0.54.46（P1-6）：手工登记路径也写事件（1s 窗口内幂等合并）
     record_change_event(session, node_id, power_dev, channel, "upsert")
     session.commit()
     return list_inventory(session, node_id)
 
 
+@ownership.serialized
 def delete_inventory_item(
     session: Session,
     node_id: str,
@@ -810,6 +822,8 @@ def delete_inventory_item(
             f"powerres inventory not found: {node_id}/{power_dev}/ch{channel}",
         )
     session.delete(row)
+    session.flush()
+    _reconcile_power_bindings(session, node_id, _report(), {(power_dev, channel)}, "admin")
     # 0.54.46（P1-6）：手工删除路径写 remove 事件
     record_change_event(session, node_id, power_dev, channel, "remove")
     session.commit()
@@ -1226,6 +1240,18 @@ def _validate_sync_shape(devices: list, removed: list) -> None:
         _channel_number(rem.get("channel"))
 
 
+def _rollback_on_error(fn):
+    @wraps(fn)
+    def run(session, *args, **kwargs):
+        try:
+            return fn(session, *args, **kwargs)
+        except Exception:
+            session.rollback()
+            raise
+    return run
+
+
+@_rollback_on_error
 @ownership.serialized
 def sync_inventory(
     session: Session,
@@ -1257,6 +1283,8 @@ def sync_inventory(
     """
     from app.domain import powerres_lease
 
+    # Refresh cached channel/port state only after the ownership lock (t1885).
+    session.expire_all()
     _require_node(session, node_id)
     if not isinstance(devices, list):
         raise DomainError("POWERRES_BAD_PAYLOAD", "devices 必须是数组")
@@ -1287,6 +1315,7 @@ def sync_inventory(
         return out
 
     now = utcnow()
+    restores = []
     seen: set[tuple[str, int]] = set()
     upserted = 0
     removed_n = 0
@@ -1487,7 +1516,7 @@ def sync_inventory(
                     session, node_id, power_dev, channel
                 )
             elif register and not prev_registered:
-                _restore_binding_for_channel(session, node_id, power_dev, channel, endpoint)
+                restores.append(row)
 
     removed_keys = []
     if mode_s == "delta":
@@ -1527,8 +1556,10 @@ def sync_inventory(
         (item["power_dev"].strip(), int(item["channel"])) for item in removed
     }
     report = _report()
+    for item in restores:
+        if item in session and not item.detached_by_node:
+            _restore_binding_for_channel(session, node_id, item.power_dev, item.channel, item.endpoint)
     _reconcile_power_bindings(session, node_id, report, scope, "node")
-    _orphan_ports(session, report, "node")
     disabled_bindings.extend(report["details"]["disabled"])
     for dev, ch in removed_keys:
         _merge_change_row(
@@ -1591,6 +1622,25 @@ def _held(session, node_id, dev, ch):
     return lease is not None and lease.expire_at > utcnow()
 
 
+def _device_held(session, device_id):
+    from app.constants import LeaseState
+    return session.query(Lease.lease_id).filter_by(device_id=device_id).filter(
+        Lease.state.in_(LeaseState.ACTIVE)).first() is not None
+
+
+def _protected(session, b):
+    return _held(session, b.node_id, b.power_dev, b.channel) or _device_held(session, b.device_id)
+
+
+def _power_role():
+    return func.lower(func.trim(DeviceSerialPort.role)) == "power"
+
+
+def _virtual_keys(session, node_id):
+    return {r.resource_identity["key"].casefold() for r in session.query(DebugResourceBinding)
+            .filter_by(node_id=node_id, resource_kind="powercom")}
+
+
 def _reconcile_power_bindings(session, node_id, report, scope, actor):
     """先按唯一端点迁移，再禁用缺失绑定和修复投影。写入方已持有节点锁。"""
     details = report["details"]
@@ -1600,32 +1650,55 @@ def _reconcile_power_bindings(session, node_id, report, scope, actor):
     if not bindings:
         return
     occupied = {(b.power_dev, b.channel) for b in bindings}
-    targets = {}
+    planned = defaultdict(int)
+    targets = defaultdict(list)
+    sources = defaultdict(list)
+    virtual = _virtual_keys(session, node_id)
     current = {}
     for row in session.query(PowerResInventory).filter_by(node_id=node_id):
         current[row.power_dev, row.channel] = row
         key = _endpoint_key(row.endpoint)
-        if key and row.registered and not row.detached_by_node:
-            # 多路共用一个端点时不能推断通道。
-            targets[key] = row if key not in targets else None
+        if key:
+            targets[key].append(row)
 
+    # Do not infer a rename while the original channel still exists. Require
+    # uniqueness on both sides, including disabled history and offline siblings.
+    for b in bindings:
+        key = _endpoint_key(b.endpoint)
+        if key:
+            sources[key].append(b)
     for binding in bindings:
         old = binding.power_dev, binding.channel
         key = _endpoint_key(binding.endpoint)
-        if key not in targets:
+        if old in current or key not in targets:
             continue
-        row = targets[key]
-        if row is None:
-            _log.warning("powerres reconcile ambiguous node=%s endpoint=%s", node_id, key)
+        rows, owners = targets[key], sources[key]
+        if len(rows) > 1 or len(owners) > 1:
+            rows = [r for r in rows if r.channel == binding.channel]
+            owners = [b for b in owners if b.channel == binding.channel]
+        if len(rows) == 1 and (rows[0].power_dev, rows[0].channel) in occupied:
+            details["skipped"].append(dict(_binding_dict(binding), reason="occupied_target"))
+            _log.warning("powerres reconcile conflict node=%s old=%s target=%s", node_id, old, rows[0].power_dev)
+            continue
+        if len(rows) != 1 or len(owners) != 1:
+            details["skipped"].append(dict(_binding_dict(binding), reason="ambiguous_endpoint"))
+            continue
+        row = rows[0]
+        if row.power_dev == binding.power_dev and row.channel != binding.channel:
+            details["skipped"].append(dict(_binding_dict(binding), reason="channel_changed"))
+            continue
+        if not row.registered or row.detached_by_node:
             continue
         new = row.power_dev, row.channel
-        if old == new:
+        if f"{row.power_dev}:CH{row.channel}".casefold() in virtual:
+            details["skipped"].append(dict(_binding_dict(binding), reason="virtual_owner"))
             continue
-        if new in occupied:
-            _log.warning("powerres reconcile conflict node=%s old=%s target=%s", node_id, old, new)
-            continue
-        if _held(session, node_id, *old) or _held(session, node_id, *new):
+        if _protected(session, binding) or _held(session, node_id, *new):
             details["skipped"].append(dict(_binding_dict(binding), reason="leased_migration"))
+            continue
+        if binding.enabled and current_bindings(session).filter(
+                PowerResBinding.device_id == binding.device_id).count() + planned[binding.device_id] >= MAX_POWER_CHANNELS:
+            details["skipped"].append(dict(_binding_dict(binding), reason="capacity"))
             continue
         if not preview:
             _lock_power_target(session, binding.device_id)
@@ -1635,6 +1708,7 @@ def _reconcile_power_bindings(session, node_id, report, scope, actor):
             PowerResBinding.id != binding.id
         ).first()
         if other or (port and (port.role or "").strip().lower() != "power"):
+            details["skipped"].append(dict(slot, reason="slot_conflict"))
             _log.warning("powerres reconcile slot conflict node=%s binding=%s", node_id, binding.id)
             continue
 
@@ -1643,6 +1717,7 @@ def _reconcile_power_bindings(session, node_id, report, scope, actor):
         migrated.add(binding.id)
         occupied.add(new)
         if preview:
+            planned[binding.device_id] += int(binding.enabled)
             continue
         audit.record(session, actor, "powerres_migrate", detail=change)
         binding.power_dev, binding.channel = new
@@ -1656,8 +1731,6 @@ def _reconcile_power_bindings(session, node_id, report, scope, actor):
         )
         port.enabled = binding.enabled
         _ensure_default_power_actions(session, port, row.channel)
-        if old in current:
-            record_change_event(session, node_id, *old, "binding", "delete")
         record_change_event(session, node_id, *new, "binding", "create")
 
     # 迁移后再判断缺失。保留 remove 为最终增量事件，禁用原因另记审计。
@@ -1670,7 +1743,7 @@ def _reconcile_power_bindings(session, node_id, report, scope, actor):
         if enabled and row is None:
             if scope is not None and key not in scope:
                 continue
-            if _held(session, node_id, *key):
+            if _protected(session, b):
                 _log.warning("powerres stale leased node=%s key=%s", node_id, key)
                 details["skipped"].append(dict(_binding_dict(b), reason="leased"))
                 continue
@@ -1691,7 +1764,7 @@ def _repair_projection(session, b, row, enabled, report, actor):
     slot = dict(device_id=b.device_id, slot=b.slot)
     port = session.query(DeviceSerialPort).filter_by(**slot).first()
     if not enabled:
-        if not port or not port.enabled or port.role != "power":
+        if not port or not port.enabled or (port.role or "").strip().lower() != "power":
             return
     else:
         endpoint = row.endpoint or b.endpoint
@@ -1700,18 +1773,20 @@ def _repair_projection(session, b, row, enabled, report, actor):
         if (port and port.role == "power" and port.enabled and port.transport == "tcp"
                 and port.endpoint == b.endpoint == endpoint and port.port_name == b.com == com
                 and port.channel == f"ch{b.channel}" and port.label == label
-                and port.baudrate == 115200 and port.encoding_default == "hex"):
+                and port.baudrate == 115200 and port.encoding_default == "hex"
+                and {"power_on", "power_off", "power_cycle"}.issubset(
+                    a.action_key for a in session.query(SerialAction).filter_by(port_id=port.id))):
             return
 
     if not report["dry_run"]:
         _lock_power_target(session, b.device_id)
     other = session.query(PowerResBinding).filter_by(**slot, enabled=True).filter(
         PowerResBinding.id != b.id).first()
-    if other or (port and port.role != "power"):
+    if other or (port and (port.role or "").strip().lower() != "power"):
         if enabled:
             details["skipped"].append(dict(slot, reason="slot_conflict"))
         return
-    if _held(session, b.node_id, b.power_dev, b.channel):
+    if _protected(session, b):
         details["skipped"].append(dict(slot, reason="leased_port"))
         return
     change = dict(slot, binding_id=b.id, enabled=enabled, node_id=b.node_id)
@@ -1735,11 +1810,14 @@ def _orphan_ports(session, report, actor):
         PowerResBinding.device_id == DeviceSerialPort.device_id,
         PowerResBinding.slot == DeviceSerialPort.slot,
     ).exists()
-    ports = session.query(DeviceSerialPort).filter_by(role="power", enabled=True).filter(~owned)
+    ports = session.query(DeviceSerialPort).filter_by(enabled=True).filter(_power_role(), ~owned)
     if not report["dry_run"]:
         ports = ports.with_for_update()
     for port in ports.all():
         change = dict(device_id=port.device_id, slot=port.slot, enabled=False)
+        if _device_held(session, port.device_id):
+            report["details"]["skipped"].append(dict(change, reason="leased_port"))
+            continue
         report["details"]["repaired"].append(change)
         if report["dry_run"]:
             continue
@@ -1754,9 +1832,119 @@ def _finish(session, report):
     return report
 
 
+def diagnostics(session):
+    """Pure snapshot. Do not call list_leases here: it lazily expires leases."""
+    from app.domain.comres_prune import node_effectively_online
+    from app.models import PowerResLease
+
+    result = {name: [] for name in (
+        "orphan_bindings", "orphan_ports", "count_mismatches", "conflicts", "channels",
+    )}
+    inventory = {(r.node_id, r.power_dev, r.channel): r for r in session.query(PowerResInventory)}
+    ports = {(p.device_id, p.slot): p for p in session.query(DeviceSerialPort)}
+    manual = {_endpoint_key(p.endpoint) for p in ports.values()
+              if p.enabled and p.endpoint and (p.role or "").strip().lower() != "power"}
+    leased = {(l.node_id, l.power_dev, l.channel) for l in session.query(PowerResLease).filter(
+        PowerResLease.state == "active", PowerResLease.expire_at > utcnow())}
+    nodes = {n.node_id: node_effectively_online(n) for n in session.query(WireLogNode)}
+    virtual = {(r.node_id, r.resource_identity["key"].casefold()): r.device_id
+               for r in session.query(DebugResourceBinding).filter_by(resource_kind="powercom")}
+    aliases = defaultdict(list)
+    for row in inventory.values():
+        if row.com:
+            aliases[row.node_id, ownership.port_name(row.com), row.channel].append(row.power_dev)
+    physical = {}
+    disabled = {}
+    owners = {}
+    counts = defaultdict(int)
+    for b in session.query(PowerResBinding):
+        key = b.node_id, b.power_dev, b.channel
+        if key not in inventory:
+            # COM numbers can be reassigned. Offer candidates only for human review.
+            candidates = aliases.get((b.node_id, ownership.port_name(b.com), b.channel), []) if b.com else []
+            result["orphan_bindings"].append(dict(_binding_dict(b), leased=key in leased,
+                                                  com_candidates=candidates))
+            continue
+        if not b.enabled:
+            disabled[key] = b.device_id
+            continue
+        physical[key] = b.device_id
+        counts[b.device_id] += 1
+        slot = b.device_id, b.slot
+        port = ports.get(slot)
+        if slot in owners or not port or not port.enabled or (
+                port.role or "").strip().lower() != "power" or (
+                port.channel != f"ch{b.channel}" or _endpoint_key(port.endpoint) !=
+                _endpoint_key(inventory[key].endpoint or b.endpoint)):
+            result["conflicts"].append(dict(binding_id=b.id, reason="slot_or_projection"))
+        owners[slot] = b.id
+    for device_id, count in counts.items():
+        if count > MAX_POWER_CHANNELS:
+            result["conflicts"].append(dict(device_id=device_id, reason="capacity", count=count))
+    for slot, port in ports.items():
+        if port.enabled and (port.role or "").strip().lower() == "power" and slot not in owners:
+            result["orphan_ports"].append(dict(device_id=port.device_id, slot=port.slot, id=port.id))
+
+    expected = defaultdict(lambda: {"channels": 0, "bound": 0})
+    for key, row in inventory.items():
+        nid, dev, ch = key
+        expected[nid]["channels"] += 1
+        expected[nid]["bound"] += int(key in physical)
+        virtual_id = virtual.get((nid, f"{dev}:CH{ch}".casefold()))
+        reasons = []
+        if key in physical:
+            reasons.append("physical_binding")
+        if key in disabled:
+            # Lease admission rejects disabled bindings even though they count as zero.
+            reasons.append("binding_disabled")
+        if virtual_id:
+            reasons.append("virtual_binding")
+        if key in leased:
+            reasons.append("leased")
+        if not nodes.get(nid):
+            reasons.append("node_offline")
+        if row.detached_by_node:
+            reasons.append("detached")
+        if not _endpoint_key(row.endpoint):
+            reasons.append("invalid_endpoint")
+        elif _endpoint_key(row.endpoint) in manual:
+            reasons.append("manual_serial")
+        reason = _channel_disabled_reason(session, row, None)
+        if reason:
+            reasons.append(reason)
+        item = dict(node_id=nid, power_dev=dev, channel=ch, physical_device_id=physical.get(key),
+                    virtual_device_id=virtual_id, disabled_device_id=disabled.get(key),
+                    unavailable_reasons=reasons)
+        result["channels"].append(item)
+        if key in physical and (virtual_id or "manual_serial" in reasons):
+            result["conflicts"].append(dict(item, reason="multiple_owners"))
+    actual = {n["node_id"]: {k: n[k] for k in ("channels", "bound")}
+              for n in overview(session)["nodes"]}
+    for nid in sorted(set(actual) | set(expected)):
+        if actual.get(nid) != expected[nid]:
+            result["count_mismatches"].append(dict(node_id=nid, overview=actual.get(nid),
+                                                   inventory=expected[nid]))
+    result["counts"] = {name: len(items) for name, items in result.items()}
+    return result
+
+
+def _maintenance(fn):
+    @wraps(fn)
+    def run(session, **kwargs):
+        if kwargs.get("dry_run", True):
+            return fn(session, **kwargs)
+        ownership.lock(session)
+        session.flush()
+        session.expire_all()
+        return fn(session, **kwargs)
+    return run
+
+
+@_rollback_on_error
+@_maintenance
 def reconcile(session, *, dry_run=True, actor="admin"):
     report = _report(dry_run)
-    for nid, in session.query(PowerResBinding.node_id).distinct().order_by(PowerResBinding.node_id):
+    for nid, in session.query(PowerResBinding.node_id).distinct().order_by(PowerResBinding.node_id).all():
         if not dry_run:
             _lock_sync_cap(session, nid)
         _reconcile_power_bindings(session, nid, report, None, actor)
@@ -1764,6 +1952,8 @@ def reconcile(session, *, dry_run=True, actor="admin"):
     return _finish(session, report)
 
 
+@_rollback_on_error
+@_maintenance
 def prune_stale(session, *, older_than_days=30, dry_run=True, confirm=False, actor="admin"):
     if not dry_run and confirm is not True:
         raise DomainError("POWERRES_BAD_PAYLOAD", "删除前必须 confirm=true")
@@ -1784,7 +1974,7 @@ def prune_stale(session, *, older_than_days=30, dry_run=True, confirm=False, act
             key = dict(node_id=nid, power_dev=binding.power_dev, channel=binding.channel)
             if session.query(PowerResInventory).filter_by(**key).first():
                 continue
-            if _held(session, nid, binding.power_dev, binding.channel):
+            if _protected(session, binding):
                 report["details"]["skipped"].append(dict(key, reason="leased"))
                 continue
             if not dry_run:
@@ -1795,7 +1985,7 @@ def prune_stale(session, *, older_than_days=30, dry_run=True, confirm=False, act
             ids = planned.setdefault((binding.device_id, binding.slot), set())
             ids.add(binding.id)
             if not session.query(b).filter_by(**slot).filter(~b.id.in_(ids)).first():
-                port = session.query(DeviceSerialPort).filter_by(**slot, role="power", enabled=False).first()
+                port = session.query(DeviceSerialPort).filter_by(**slot, enabled=False).filter(_power_role()).first()
                 if port:
                     change["deleted_port_id"] = port.id
                     if not dry_run:
@@ -1881,12 +2071,16 @@ def _restore_binding_for_channel(
         session.flush()
         return
     _lock_power_target(session, binding.device_id)
-    others = session.query(PowerResBinding).filter(
+    if (_protected(session, binding)
+            or f"{power_dev}:CH{channel}".casefold() in _virtual_keys(session, node_id)):
+        return
+    others = current_bindings(session).filter(
         PowerResBinding.device_id == binding.device_id, PowerResBinding.id != binding.id,
         PowerResBinding.enabled.is_(True)).all()
     port = session.query(DeviceSerialPort).filter_by(device_id=binding.device_id, slot=binding.slot).first()
     if (len(others) >= MAX_POWER_CHANNELS or any(b.slot == binding.slot for b in others)
-            or (port and port.role != "power")):
+            or (port and (port.role or "").strip().lower() != "power")
+            or not _vacate_stale(session, binding.device_id, binding.slot)):
         audit.record(session, actor="node", action="powerres_restore_conflict",
                      detail={"device_id": binding.device_id, "slot": binding.slot})
         return
@@ -1894,7 +2088,7 @@ def _restore_binding_for_channel(
     if endpoint:
         binding.endpoint = endpoint
     binding.updated_at = utcnow()
-    _upsert_power_port(
+    port = _upsert_power_port(
         session,
         device_id=binding.device_id,
         slot=binding.slot,
@@ -1904,6 +2098,7 @@ def _restore_binding_for_channel(
         com=binding.com,
     )
     session.flush()
+    _ensure_default_power_actions(session, port, channel)
     # 0.54.46（P1-6）：恢复绑定事件
     record_change_event(
         session, node_id, power_dev, channel, "binding", "restore",
@@ -2024,7 +2219,9 @@ def bind(
     held = powerres_lease._active_lease(session, node_id, power_dev, channel)
     if held and held.expire_at > utcnow() and held.holder.startswith("debug:"):
         raise DomainError("POWERRES_LEASE_HELD", "该通道在调试租约中")
-    occupied = session.query(PowerResBinding).filter(
+    if f"{power_dev}:CH{channel}".casefold() in _virtual_keys(session, node_id):
+        raise DomainError("POWERRES_BIND_OCCUPIED", "通道已分配给虚拟设备")
+    occupied = current_bindings(session).filter(
         PowerResBinding.device_id == device_id, PowerResBinding.enabled.is_(True),
         ~((PowerResBinding.node_id == node_id) & (PowerResBinding.power_dev == power_dev)
           & (PowerResBinding.channel == channel)),
@@ -2838,6 +3035,22 @@ def _validate_endpoint(endpoint: str) -> str:
     return ep
 
 
+def _vacate_stale(session, device_id, slot):
+    # Partial unique index covers ALL enabled records, including orphans.
+    owner = session.query(PowerResBinding).filter_by(
+        device_id=device_id, slot=slot, enabled=True).first()
+    if owner is None:
+        return True
+    if _protected(session, owner) or current_bindings(session).filter(
+            PowerResBinding.id == owner.id).first():
+        return False
+    owner.enabled = False
+    owner.updated_at = utcnow()
+    audit.record(session, "system", "powerres_disable_stale", detail=_binding_dict(owner))
+    session.flush()
+    return True
+
+
 def _allocate_slot(
     session: Session,
     device_id: str,
@@ -2869,21 +3082,20 @@ def _allocate_slot(
         candidates.append(pref)
     candidates.extend(s for s in range(SLOT_MIN, SLOT_MAX + 1) if s not in candidates)
 
-    reserved = {b.slot for b in session.query(PowerResBinding).filter_by(device_id=device_id, enabled=True)}
+    reserved = {b.slot for b in current_bindings(session).filter(PowerResBinding.device_id == device_id)}
     for s in candidates:
         if s in reserved:
             continue
         existing = ports.get(s)
         if existing is None:
-            return s
+            if _vacate_stale(session, device_id, s):
+                return s
+            continue
         # 已属于别的 role → 跳过，不覆盖
         if (existing.role or "").strip().lower() != "power":
             continue
-        # 同 role=power：仅回收已禁用的历史端口
-        if not existing.enabled:
+        if _vacate_stale(session, device_id, s):
             return s
-        # 启用中的 power 口占用中 → 跳过
-        continue
 
     raise DomainError(
         "POWERRES_NO_SLOT",
@@ -2962,7 +3174,7 @@ def _disable_power_port(
         )
         .first()
     )
-    if port is not None and port.role == "power":
+    if port is not None and (port.role or "").strip().lower() == "power":
         port.enabled = False
         session.flush()
     return port

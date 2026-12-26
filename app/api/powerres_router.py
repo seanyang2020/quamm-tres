@@ -84,6 +84,11 @@ def prune_stale(
                         dry_run=payload.dry_run, confirm=payload.confirm, actor=identity.email)
 
 
+@router.get("/diagnostics")
+def diagnostics(session: Session = Depends(get_session), _id=Depends(web_auth.require_admin)):
+    return powerres.diagnostics(session)
+
+
 @router.get("/overview")
 def overview(
     session: Session = Depends(get_session),
