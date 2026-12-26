@@ -8,6 +8,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from pydantic import BaseModel, StrictBool, StrictInt
 
 from app import web_auth
 from app.api.endpoint_version import require_desk_version
@@ -53,6 +54,34 @@ def _domain_http(fn, *args, **kwargs):
         raise HTTPException(status_code=status, detail={
             "code": e.code, "message": e.message, "detail": e.detail,
         })
+
+
+class ReconcileRequest(BaseModel):
+    dry_run: StrictBool = True
+
+
+class PruneRequest(ReconcileRequest):
+    older_than_days: StrictInt = 30
+    confirm: StrictBool = False
+
+
+@router.post("/reconcile")
+def reconcile(
+    payload: ReconcileRequest = Body(default_factory=ReconcileRequest),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_admin),
+):
+    return _domain_http(powerres.reconcile, session, dry_run=payload.dry_run, actor=identity.email)
+
+
+@router.post("/prune-stale")
+def prune_stale(
+    payload: PruneRequest = Body(default_factory=PruneRequest),
+    session: Session = Depends(get_session),
+    identity=Depends(web_auth.require_admin),
+):
+    return _domain_http(powerres.prune_stale, session, older_than_days=payload.older_than_days,
+                        dry_run=payload.dry_run, confirm=payload.confirm, actor=identity.email)
 
 
 @router.get("/overview")
@@ -139,8 +168,9 @@ def binding_counts(session: Session = Depends(get_session), _id=Depends(web_auth
     """Count enabled channels across nodes, matching the device-wide limit."""
     from sqlalchemy import func
     from app.models import PowerResBinding
-    return dict(session.query(PowerResBinding.device_id, func.count(PowerResBinding.id))
-                .filter_by(enabled=True).group_by(PowerResBinding.device_id).all())
+    return dict(powerres.current_bindings(session)
+                .with_entities(PowerResBinding.device_id, func.count(PowerResBinding.id))
+                .group_by(PowerResBinding.device_id).all())
 
 
 @router.get("/bindings")

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 
 import pytest
 
 from app.constants import DeviceStatus, HealthLevel
 from app.domain import capabilities as cap_svc
-from app.domain import powerres
+from app.domain import powerres, powerres_lease
 from app.domain import serial as serial_svc
 from app.domain import wirelog
 from app.domain.catalog import DomainError
@@ -15,6 +16,7 @@ from app.migrations import migrate, migrate_serial_action_hex_steps
 from app import serial_tcp
 from app import web_auth
 from app.models import (
+    AuditEvent,
     Credential,
     Device,
     DeviceSerialPort,
@@ -1450,9 +1452,11 @@ def test_sync_reconcile_occupied_target(session, caplog):
     for name in ("old", "new"):
         _add_device(session, name)
         powerres.bind(session, nid, name, 2, ep, device_id=name)
-    before = powerres.list_bindings(session, nid)
     powerres.sync_inventory(session, nid, devices[1:])
-    assert powerres.list_bindings(session, nid) == before
+    new, old = powerres.list_bindings(session, nid)
+    assert new["enabled"] and not new["stale"]
+    assert not old["enabled"] and old["stale"]
+    assert powerres.overview(session)["nodes"][0]["bound"] == 1
     assert "powerres reconcile conflict" in caplog.text
 
 
@@ -1477,3 +1481,159 @@ def test_sync_reconcile_existing_orphans_on_empty_delta(session):
     assert [b.label for b in session.query(PowerResBinding).order_by(PowerResBinding.channel)] == [
         "power_com12 CH1", "power_com12 CH2",
     ]
+
+
+def _bound_channels(session, count=1):
+    nid = _add_node(session)["node_id"]
+    dev = _add_device(session)
+    _seed_multi(session, nid)
+    for ch in range(1, count + 1):
+        powerres.bind(session, nid, "relay1", ch, f"tcp://127.0.0.1:926{ch}",
+                      device_id=dev.device_id)
+    return nid
+
+
+def test_full_disable_and_reappear(session):
+    nid = _bound_channels(session)
+    out = powerres.sync_inventory(session, nid, [])
+    assert len(out["disabled_bindings"]) == 1
+    assert powerres.overview(session)["nodes"][0]["bound"] == 0
+    assert powerres.list_bindings(session, nid)[0]["stale"]
+    assert not session.query(DeviceSerialPort).one().enabled
+    assert not powerres.sync_inventory(session, nid, [])["disabled_bindings"]
+    assert session.query(AuditEvent).filter_by(action="powerres_disable_stale").count() == 1
+    _seed(session, nid, 1, "tcp://localhost:9988")
+    port = session.query(DeviceSerialPort).one()
+    assert port.enabled and port.endpoint == "tcp://localhost:9988"
+    assert powerres.overview(session)["nodes"][0]["bound"] == 1
+
+
+def test_delta_scope_and_active_lease(session):
+    from app.api.powerres_router import binding_counts
+    nid = _bound_channels(session, 3)
+    powerres_lease.acquire(session, nid, "relay1", 1, "tester")
+    session.query(PowerResInventory).filter(PowerResInventory.channel.in_([2, 3])).delete()
+    session.commit()
+    powerres.sync_inventory(session, nid, [], mode="delta",
+                            removed=[{"power_dev": "relay1", "channel": i} for i in (1, 2)])
+    assert [b["enabled"] for b in powerres.list_bindings(session, nid)] == [True, False, True]
+    assert binding_counts(session) == {}
+    assert powerres.overview(session)["nodes"][0]["bound"] == 0
+    powerres.sync_inventory(session, nid, [])
+    assert powerres_lease.active_lease_dict(session, nid, "relay1", 1)["holder"] == "tester"
+    assert session.query(DeviceSerialPort).filter_by(enabled=True).one().channel == "ch1"
+
+
+def test_disabled_slot_reuse_and_restore_conflict(session):
+    nid = _bound_channels(session, 3)
+    slot = session.query(PowerResBinding).filter_by(channel=1).one().slot
+    powerres.sync_inventory(session, nid, [], mode="delta",
+                            removed=[{"power_dev": "relay1", "channel": 1}])
+    new = powerres.bind(session, nid, "relay1", 4, "tcp://127.0.0.1:9264",
+                        device_id="dev_pwr", slot=slot)
+    assert new["binding"]["slot"] == slot
+    _seed_multi(session, nid)
+    assert not session.query(PowerResBinding).filter_by(channel=1).one().enabled
+    powerres.unbind(session, nid, "relay1", 1)
+    port = session.query(DeviceSerialPort).filter_by(slot=slot).one()
+    assert port.enabled and port.channel == "ch4"
+
+
+def test_reconcile_admin_preview_and_projection(session, db):
+    nid = _bound_channels(session, 2)
+    session.query(PowerResInventory).filter_by(channel=1).update({"power_dev": "new"})
+    session.query(DeviceSerialPort).filter_by(channel="ch2").update(
+        {"enabled": False, "channel": "ch8", "endpoint": "bad", "label": "bad", "port_name": "bad"})
+    for slot, role in enumerate(("power", "serial", "log"), 10):
+        session.add(DeviceSerialPort(device_id="dev_pwr", slot=slot, role=role,
+                                     enabled=True, created_at=utcnow()))
+    session.commit()
+    client = _api_client(db)
+    url = "/api/powerres/reconcile"
+    user = _cookie(db, False)
+    assert client.post(url, cookies=user).status_code == 403
+    assert client.post("/api/powerres/prune-stale", cookies=user).status_code == 403
+    admin = _cookie(db, True)
+    preview = client.post(url, cookies=admin).json()
+    assert preview["dry_run"] and preview["migrated"] == 1 and preview["repaired"] == 2
+    session.expire_all()
+    assert session.query(PowerResBinding).filter_by(power_dev="relay1").count() == 2
+    assert session.query(DeviceSerialPort).filter_by(channel="ch8").count() == 1
+    assert not session.query(AuditEvent).filter_by(action="powerres_migrate").count()
+    result = client.post(url, cookies=admin, json={"dry_run": False}).json()
+    assert result["migrated"] == 1 and result["repaired"] == 2
+    session.expire_all()
+    ports = session.query(DeviceSerialPort)
+    assert not ports.filter_by(slot=10).one().enabled
+    assert ports.filter(DeviceSerialPort.slot >= 11).filter_by(enabled=True).count() == 2
+    port = ports.filter_by(channel="ch2").one()
+    assert port.enabled and port.endpoint.endswith(":9262") and port.port_name == "COM24"
+    assert port.label == "relay1 CH2"
+    assert powerres.reconcile(session)["repaired"] == 0
+
+
+def test_prune_admin_age_inventory_lease_and_audit(session, db):
+    nid = _bound_channels(session, 3)
+    powerres.sync_inventory(session, nid, [])
+    old = utcnow() - timedelta(days=31)
+    session.query(PowerResBinding).filter(PowerResBinding.channel != 2).update({"updated_at": old})
+    session.commit()
+    powerres_lease.acquire(session, nid, "relay1", 3, "tester")
+    client = _api_client(db)
+    admin = _cookie(db, True)
+
+    def post(**payload):
+        return client.post("/api/powerres/prune-stale", cookies=admin, json=payload)
+
+    assert post(dry_run=False).status_code == 400
+    assert post(dry_run=False, confirm="true").status_code == 422
+    assert post(older_than_days=-1).status_code == 400
+    assert post().json()["pruned"] == 1
+    assert session.query(PowerResBinding).count() == 3
+    assert session.query(SerialAction).count() == 9
+    assert not session.query(AuditEvent).filter_by(action="powerres_prune_stale").count()
+    report = post(dry_run=False, confirm=True).json()
+    assert report["pruned"] == 1 and report["skipped"] == 1
+    assert session.query(AuditEvent).filter_by(action="powerres_prune_stale").one().detail["channel"] == 1
+    assert session.query(SerialAction).count() == 6
+    assert session.query(DeviceSerialPort).count() == 2
+    assert post().json()["pruned"] == 0
+    _seed(session, nid, 2)
+    b = session.query(PowerResBinding).filter_by(channel=2).one()
+    b.enabled, b.updated_at = False, old
+    session.commit()
+    assert post().json()["pruned"] == 0
+
+
+def test_reconcile_stale_preview_and_prune_reused_slot(session):
+    nid = _bound_channels(session, 1)
+    session.query(PowerResInventory).filter_by(channel=1).delete()
+    session.commit()
+    preview = powerres.reconcile(session)
+    assert preview["disabled"] == preview["repaired"] == 1
+    assert session.query(PowerResBinding).one().enabled
+    assert session.query(DeviceSerialPort).one().enabled
+    assert not session.dirty and not session.new and not session.deleted
+    powerres.reconcile(session, dry_run=False)
+    old = session.query(PowerResBinding).one()
+    old.updated_at = utcnow() - timedelta(days=31)
+    session.commit()
+    powerres.bind(session, nid, "relay1", 2, "tcp://127.0.0.1:9262",
+                  device_id="dev_pwr", slot=old.slot)
+    result = powerres.prune_stale(session, dry_run=False, confirm=True)
+    assert result["pruned"] == 1
+    assert result["details"]["pruned"][0]["deleted_port_id"] is None
+    port = session.query(DeviceSerialPort).one()
+    assert port.enabled and port.channel == "ch2"
+    assert session.query(SerialAction).filter_by(port_id=port.id).count() == 3
+
+
+def test_sync_rebuilds_missing_projection(session):
+    nid = _bound_channels(session)
+    session.query(SerialAction).delete()
+    session.query(DeviceSerialPort).delete()
+    session.commit()
+    powerres.sync_inventory(session, nid, [], mode="delta")
+    port = session.query(DeviceSerialPort).one()
+    assert port.enabled and port.role == "power" and port.channel == "ch1"
+    assert session.query(SerialAction).filter_by(port_id=port.id).count() == 3
