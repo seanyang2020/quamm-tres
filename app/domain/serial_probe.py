@@ -9,7 +9,7 @@ import json
 import re
 import socket
 import time
-from urllib.parse import urlparse
+from app.serial_tcp import parse_endpoint, SerialConfigError
 
 from sqlalchemy.orm import Session
 
@@ -27,14 +27,10 @@ _FP_CMD = (
 
 
 def _parse_endpoint(endpoint: str) -> tuple[str, int]:
-    raw = (endpoint or "").strip()
-    if raw.startswith("tcp://"):
-        u = urlparse(raw)
-    else:
-        u = urlparse("tcp://" + raw)
-    if not u.hostname or not u.port:
-        raise DomainError("SERIAL_BAD_ENDPOINT", f"非法串口接入地址：{endpoint}")
-    return u.hostname, int(u.port)
+    try:
+        return parse_endpoint(endpoint)
+    except SerialConfigError as exc:
+        raise DomainError("SERIAL_BAD_ENDPOINT", f"非法串口接入地址：{endpoint}") from exc
 
 
 def _read_tail(sock: socket.socket, total_timeout: float, stop: bytes | None = None) -> str:

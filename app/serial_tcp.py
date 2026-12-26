@@ -97,7 +97,8 @@ def parse_endpoint(endpoint: str) -> tuple[str, int]:
     elif low.startswith("telnet://"):
         s = s[9:]
     host, sep, port = s.rpartition(":")
-    if not sep or not host:
+    host = host.strip().lower()
+    if not sep or not host or "://" in host:
         raise SerialConfigError(f"endpoint 需要 host:port 形式: {endpoint!r}")
     try:
         p = int(port)
@@ -106,6 +107,30 @@ def parse_endpoint(endpoint: str) -> tuple[str, int]:
     if not (1 <= p <= 65535):
         raise SerialConfigError(f"endpoint 端口越界: {p}")
     return host, p
+
+
+def canonical_endpoint(endpoint: str | None) -> str:
+    """Physical TCP key. Keep incomplete legacy display values comparable."""
+    try:
+        host, port = parse_endpoint(endpoint)
+    except SerialConfigError:
+        return (endpoint or "").strip().lower()
+    return f"{host}:{port}"
+
+
+def _hold_key(key: str) -> str:
+    key = key.strip()
+    if key.lower().startswith(("local:", "powerres:")):
+        return key
+    if key.lower().startswith(("tcp://", "telnet://")):
+        return "tcp:" + canonical_endpoint(key)
+    if key.lower().startswith("tcp:"):
+        return "tcp:" + canonical_endpoint(key[4:])
+    try:
+        host, port = parse_endpoint(key)
+    except SerialConfigError:
+        return key
+    return f"tcp:{host}:{port}"
 
 
 # ---------------------------------------------------------------- 占用（进程内）
@@ -121,6 +146,7 @@ def holder_guard():
 
 
 def _lock_for(key: str) -> threading.Lock:
+    key = _hold_key(key)
     with _hold_guard:
         lk = _port_locks.get(key)
         if lk is None:
@@ -132,6 +158,7 @@ def _lock_for(key: str) -> threading.Lock:
 def acquire(key: str, holder: str, ttl_sec: float = 120.0) -> dict:
     """占住一路串口。同一 key 同时只允许一个 holder；不同 holder 抛 SerialBusy。"""
     now = time.monotonic()
+    key = _hold_key(key)
     with _hold_guard:
         cur = _holds.get(key)
         if cur and cur["until"] > now and cur["holder"] != holder:
@@ -147,6 +174,7 @@ def acquire(key: str, holder: str, ttl_sec: float = 120.0) -> dict:
 
 
 def release(key: str, holder: str | None = None) -> bool:
+    key = _hold_key(key)
     with _hold_guard:
         cur = _holds.get(key)
         if not cur:
@@ -181,6 +209,7 @@ def acquire_wait(
 
 def holder_of(key: str) -> dict | None:
     now = time.monotonic()
+    key = _hold_key(key)
     with _hold_guard:
         cur = _holds.get(key)
         if not cur:
@@ -196,6 +225,7 @@ def holder_of(key: str) -> dict | None:
 
 
 def force_release(key: str) -> bool:
+    key = _hold_key(key)
     with _hold_guard:
         return bool(_holds.pop(key, None))
 

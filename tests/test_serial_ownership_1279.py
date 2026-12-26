@@ -243,21 +243,26 @@ def test_association_options_node_and_keyword(session):
     assert association_options(**args, node_id="missing") == {"items": []}
 
 
-def test_migrated_serial_access(session):
+@pytest.mark.parametrize("binding,manual", [
+    ("tcp://127.0.0.1:9211", "127.0.0.1:9211"),
+    ("tcp://127.0.0.1:9211", "127.0.0.1:09211"),
+    (" TELNET:// Host.Example :009211 ", "tcp://host.example:9211"),
+])
+def test_migrated_serial_access(session, binding, manual):
     from app.domain import serial
     from app.models import DeviceSerialPort, SerialAction
     s = session
     n = _prov(s)["node_id"]
     a, d = _seed_device(s), _seed_device(s)
     p = _make_binding(s, n)
-    p.endpoint = "tcp://127.0.0.1:9211"
+    p.endpoint = binding
     s.commit()
     wirelog.bind_port(s, n, 1, a.device_id)
     derived = s.query(DeviceSerialPort).one()
     assert derived.wirelog_binding_id == p.id
     for slot, role, source in [(2, "mode", None), (3, "log", p.id), (4, "power", None)]:
         port = DeviceSerialPort(device_id=a.device_id, slot=slot, role=role, wirelog_binding_id=source,
-                                endpoint="127.0.0.1:9211", created_at=utcnow())
+                                endpoint=manual, created_at=utcnow())
         s.add(port)
         s.flush()
         s.add(SerialAction(port_id=port.id, action_key="test", steps=[{"data":"01","encoding":"hex"}]))
@@ -273,10 +278,27 @@ def test_migrated_serial_access(session):
         # A stale client re-enabling the row cannot override live ownership.
         port.enabled, port.health_state = True, "unknown"
         s.flush()
+        with pytest.raises(DomainError, match="归属"):
+            serial.release_device_ports(s, a.device_id, actor="old", slot=port.slot)
         for fn, args, kw in [(serial.run_action, ["test"], dict(dry_run=True)),
                              (serial.read_serial, [], {}), (serial.probe_port, [], {})]:
             with pytest.raises(DomainError, match="归属"):
                 fn(s, a.device_id, *args, by="old", slot=port.slot, **kw)
+
+
+def test_equivalent_holders():
+    from app import serial_tcp
+    from app.domain import serial
+    key = serial._dict_hold_key({"endpoint": " TeLnEt:// LoCALhost :009211 "})
+    assert key == "tcp:localhost:9211"
+    serial_tcp.acquire(key, "a")
+    try:
+        assert serial_tcp.holder_of(" localhost :009211 ")["holder"] == "a"
+        assert serial_tcp.holder_of("tcp://LOCALHOST:09211")["holder"] == "a"
+        with pytest.raises(serial_tcp.SerialBusy):
+            serial_tcp.acquire("tcp:localhost:09211", "b")
+    finally:
+        serial_tcp.release("tcp:LOCALHOST:9211", "a")
 
 
 def test_bulk_aba(session):
@@ -320,7 +342,8 @@ def test_concurrent_force_admins(db, session):
         assert sum(pool.map(bind, bodies)) == 1
 
 
-def test_concurrent_idle_power_and_force(db, session, monkeypatch):
+@pytest.mark.parametrize("other", ["force", "acquire"])
+def test_concurrent_idle_power_and_force(db, session, monkeypatch, other):
     from app.domain import debug
     from app.models import DebugLease, PowerResLease
     from test_powerres import _seed_multi
@@ -340,11 +363,16 @@ def test_concurrent_idle_power_and_force(db, session, monkeypatch):
     debug_binding.backfill(session)
     session.commit()
     body = request(session, p, d)
+    service = debug.powerres_lease
+    if other == "acquire":
+        service.acquire(session, n, "relay1", 3, "old")
+        session.query(PowerResLease).one().expire_at = now - timedelta(seconds=1)
+        session.commit()
     barrier = Barrier(2, timeout=5)
 
     def action(*args, **kwargs):
         with db.session() as check:
-            assert check.query(PowerResLease).one().state == debug.powerres_lease.STATE_ACTIVE
+            assert check.query(PowerResLease).filter_by(channel=1).one().state == debug.powerres_lease.STATE_ACTIVE
         return {"result": "ok"}
 
     monkeypatch.setattr(debug.powerres, "channel_action", action)
@@ -355,17 +383,23 @@ def test_concurrent_idle_power_and_force(db, session, monkeypatch):
             barrier.wait()
             if write:
                 return debug.device_power(s, auth, did, power["resource_id"], "power_on", True)["ok"]
+            if other == "acquire":
+                return service.acquire(s, n, "relay1", 2, "ordinary")["holder"] == "ordinary"
             return wirelog.force_bind(s, n, body, "admin")["device_id"] == d.device_id
 
     with ThreadPoolExecutor(2) as pool:
         assert all(pool.map(run, [True, False]))
     session.expire_all()
+    if other == "acquire":
+        assert {l.channel: l.state for l in session.query(PowerResLease)} == {
+            1: service.STATE_RELEASED, 2: service.STATE_ACTIVE, 3: service.STATE_EXPIRED}
+        return
     assert session.get(DebugDevice, did).resources == [power]
     assert p.bound_device_id == d.device_id
     assert session.query(PowerResLease).one().state != debug.powerres_lease.STATE_ACTIVE
 
 
-def test_short_lease_expiry_does_not_commit_reservation(session):
+def test_short_lease_expiry_does_not_commit_reservation(session, monkeypatch):
     from app.domain import powerres_lease
     from app.models import PowerResLease
     from test_powerres import _seed_multi
@@ -374,7 +408,22 @@ def test_short_lease_expiry_does_not_commit_reservation(session):
     powerres_lease.acquire(session, n, "relay1", 1, "expired")
     session.query(PowerResLease).one().expire_at = utcnow() - timedelta(minutes=1)
     session.commit()
+    events = []
+
+    def trace(module, name):
+        original = getattr(module, name)
+
+        def call(*args, **kwargs):
+            events.append(name)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(module, name, call)
+
+    trace(powerres_lease.serial_ownership, "lock")
+    trace(powerres_lease.endpoint_update, "require_available")
+    trace(powerres_lease, "expire_lazy")
+    trace(session, "commit")
     powerres_lease.acquire(session, n, "relay1", 1, "new", commit=False)
+    assert events == ["lock", "require_available", "expire_lazy"]
     session.rollback()
     original = session.query(PowerResLease).one()
     assert original.holder == "expired" and original.state == powerres_lease.STATE_ACTIVE
@@ -397,3 +446,22 @@ def test_independent_powercom_survives_force(session):
     assert binding.enabled and binding.device_id == old.device_id
     plan = serial.run_action(session, old.device_id, "power_on", slot=binding.slot, by="test", dry_run=True)
     assert plan["steps"] and plan["port"]["endpoint"] == binding.endpoint
+
+
+def test_canonical_config_and_legacy_binding(session):
+    from app.domain import serial
+    from app.models import WireLogNode
+    n = _prov(session)["node_id"]
+    d = _seed_device(session)
+    result = serial.upsert_ports(session, d.device_id, [
+        dict(slot=2, endpoint=" TELNET:// MiXeD :09211 ")], actor="admin")
+    assert result["ports"][0]["endpoint"] == "tcp://mixed:9211"
+    b = _make_binding(session, n)
+    b.endpoint, b.com_key = "TCP:// MiXeD :009211", "MiXeD:009211"
+    session.commit()
+    old_id = b.id
+    comres._bulk_upsert_comres_bindings(session, session.get(WireLogNode, n), [
+        dict(endpoint="mixed:9211", com="COM1")], None)
+    session.commit()
+    row = session.query(WireLogPortBinding).one()
+    assert (row.id, row.endpoint, row.com_key) == (old_id, "tcp://mixed:9211", "mixed:9211")

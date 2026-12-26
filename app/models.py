@@ -794,6 +794,7 @@ class WireLogPortBinding(Base):
     )
     # 自动绑定来源独立于占用 TTL；必须与当前资产 ID 一致才可迁移。
     auto_device_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    link_rejected_until: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     link_checked_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     shell_mac: Mapped[str | None] = mapped_column(String(32), nullable=True)
     shell_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)

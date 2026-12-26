@@ -107,6 +107,9 @@ def binding_link_ok(binding, node, *, port=None, since=None):
         # success with registration time or the debounced shell flag.
         reach, link = binding.reach_checked_at, binding.link_checked_at
         state = (binding.link_state or "").lower()
+        rejected = binding.link_rejected_until
+        if link and (link > utcnow() or (rejected and link <= rejected)):
+            link = None
         if link and link >= since and (not reach or link > reach) and state:
             return _is_fresh(link) and state in ("ok", "up", "online")
         return bool(binding.reach_ok is True and reach and reach >= since)

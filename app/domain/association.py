@@ -90,7 +90,7 @@ def inspect_port(session, b, target, active):
     level = ("conflict" if conflict else "verified" if strong else
              "candidate" if same_wire or target.ip in ips or keys & known else "unknown")
     revision = hashlib.sha256(json.dumps(
-        [b.endpoint, b.bound_device_id, sn, sorted(keys), sorted(ips), model,
+        [serial_tcp.canonical_endpoint(b.endpoint), b.bound_device_id, sn, sorted(keys), sorted(ips), model,
          cards, target.device_id, target.sn, target.ip, target.adb_port, sorted(known),
          sorted(verified), level, rec.reason if rec else None,
          sorted(d.device_id for d in hits)], ensure_ascii=False, sort_keys=True).encode()).hexdigest()

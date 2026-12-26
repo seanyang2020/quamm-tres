@@ -10,6 +10,8 @@ import httpx
 from sqlalchemy import func, or_
 
 from app.config import settings
+from app.serial_tcp import canonical_endpoint, parse_endpoint, SerialConfigError
+from app.domain.serial_ownership import endpoint_match
 from app.constants import LeaseState
 from app.domain import audit, comres, comres_apply, serial_link
 from app.domain.comres_prune import node_effectively_online
@@ -81,7 +83,7 @@ def _control(node, com, endpoint):
         return None
     ports = cap.get("ports")
     port = ports.get(com) if isinstance(ports, dict) else None
-    if not isinstance(port, dict) or port.get("endpoint") != endpoint:
+    if not isinstance(port, dict) or not endpoint_match(port.get("endpoint"), endpoint):
         return None
     if not isinstance(port.get("port_sn"), str) or not port["port_sn"]:
         return None
@@ -291,7 +293,7 @@ def invoke(session, auth, lease_id, slot, node_id, op, **args):
         raise DomainError("FORBIDDEN", "当前节点未获授权")
     if not debug_lease and comres._is_allocated(binding):
         raise DomainError("PORT_BUSY", "该串口有独立分配")
-    if op == "stream" and binding.endpoint != args.pop("endpoint"):
+    if op == "stream" and not endpoint_match(binding.endpoint, args.pop("endpoint")):
         raise DomainError("PORT_CHANGED", "串口地址已变化")
     if op == "stream":
         from app.domain import debug
@@ -558,13 +560,17 @@ def targets(session, auth, include_catalog=False):
     authorized = comres_apply.auth_status_by_node(session)
 
     def add(item, state, extra=None):
-        if item["kind"] != debug.SERIAL or not (item.get("endpoint") or "").startswith("tcp://"):
+        if item["kind"] != debug.SERIAL:
+            return
+        try:
+            host, port = parse_endpoint(item.get("endpoint"))
+        except SerialConfigError:
             return
         if "res_serial_stream" not in item.get("capabilities", {}).get("tools", []):
             return
         row = {key: item.get(key) for key in (
             "node_id", "node_name", "com", "endpoint", "resource_id", "baud"
-        )} | {"state": state}
+        )} | {"state": state, "endpoint": f"tcp://{host}:{port}"}
         if extra:
             row.update(extra)
         rows.append(row)
@@ -608,8 +614,8 @@ def targets(session, auth, include_catalog=False):
             if powers:
                 extra["power_channels"] = powers
             add(item, "available", extra)
-    counts = Counter(r["endpoint"] for r in rows)
-    result = {"ports": sorted((r for r in rows if counts[r["endpoint"]] == 1),
+    counts = Counter(canonical_endpoint(r["endpoint"]) for r in rows)
+    result = {"ports": sorted((r for r in rows if counts[canonical_endpoint(r["endpoint"])] == 1),
                             key=lambda r: (r["node_name"] or "", r["node_id"], r["com"]))}
     if include_catalog:
         result["stations"] = _stations(session, auth, authorized, result["ports"], counts)
@@ -657,7 +663,7 @@ def _stations(session, auth, authorized, ports, counts):
             reason = "已分配，请核对租约"
         elif comres._is_bound(b):
             reason = "已绑定，请先申请对应设备"
-        elif counts[b.endpoint] > 1:
+        elif counts[canonical_endpoint(b.endpoint)] > 1:
             reason = "TCP 地址冲突"
         elif "res_serial_stream" not in capabilities(session.get(WireLogNode, b.node_id),
                                                       b.com_name, b.endpoint).get("tools", []):
@@ -706,12 +712,16 @@ def stream(session, auth, endpoint, resource_id=None):
         if lease.credential_id is not None and lease.credential_id != auth.credential.id:
             continue
         for binding, node in serial_link.links(session, lease.device_id):
-            if binding.endpoint == endpoint:
+            if endpoint_match(binding.endpoint, endpoint):
                 matches.append((lease.lease_id, binding.slot, binding.node_id))
     for lease in debug.mine(session, auth):
         for channel in lease["serial_channels"]:
-            if channel.get("endpoint") == endpoint:
+            if endpoint_match(channel.get("endpoint"), endpoint):
                 matches.append((lease["lease_id"], channel["slot"], channel["node_id"]))
-    if not endpoint.startswith("tcp://") or len(matches) != 1:
+    try:
+        parse_endpoint(endpoint)
+    except SerialConfigError:
+        matches.clear()
+    if len(matches) != 1:
         raise DomainError("SERIAL_TARGET", "地址必须唯一匹配当前凭据持有的串口租约")
     return invoke(session, auth, *matches[0], "stream", endpoint=endpoint, resource_id=resource_id)

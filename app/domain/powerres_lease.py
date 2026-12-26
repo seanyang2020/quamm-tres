@@ -17,7 +17,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.domain import audit
+from app.domain import audit, endpoint_update, serial_ownership
 from app.domain.catalog import DomainError
 from app.models import PowerResLease
 from app.utils import utcnow
@@ -49,7 +49,7 @@ def _active_lease(
     return _channel_filter(
         session.query(PowerResLease),
         node_id, power_dev, channel,
-    ).filter(PowerResLease.state == STATE_ACTIVE).one_or_none()
+    ).filter(PowerResLease.state == STATE_ACTIVE).populate_existing().one_or_none()
 
 
 def _audit(
@@ -91,10 +91,19 @@ def _record_lease_event(session: Session, lease: PowerResLease, event: str) -> N
         )
 
 
+def _lock_node(session, node_id, *, admission=False):
+    serial_ownership.lock(session)
+    if admission:
+        endpoint_update.require_available(session, node_id)
+    else:
+        # Updates must not prevent release or cleanup.
+        endpoint_update._locked_window(session, node_id)
+
+
 def expire_lazy(
     session: Session,
     node_id: str | None = None,
-    *, commit: bool = True,
+    *, commit: bool = True, locked: bool = False,
 ) -> int:
     """惰性失效：expire_at < now 的 active 行置 expired（可限定单节点）。
 
@@ -109,8 +118,17 @@ def expire_lazy(
     )
     if node_id:
         q = q.filter(PowerResLease.node_id == node_id)
+    if not locked:
+        # Read-only listings need no write lock unless cleanup is pending.
+        with session.no_autoflush:
+            nodes = sorted({nid for nid, in q.with_entities(PowerResLease.node_id)})
+        if not nodes:
+            return 0
+        for nid in nodes:
+            _lock_node(session, nid)
+        q = q.filter(PowerResLease.node_id.in_(nodes))
     n = 0
-    for lease in q.all():
+    for lease in q.populate_existing().all():
         lease.state = STATE_EXPIRED
         lease.updated_at = now
         n += 1
@@ -145,6 +163,7 @@ def acquire(
     created_by: str | None = None,
     reason: str | None = None,
     commit: bool = True,
+    _force: bool = False,
 ) -> dict:
     """获取/续约租约；被他人持有 → 409 POWERRES_LEASE_HELD（detail 带 holder/expire_at）。"""
     node_id = str(node_id or "").strip()
@@ -157,6 +176,7 @@ def acquire(
     except (TypeError, ValueError) as e:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 channel: {channel!r}") from e
 
+    _lock_node(session, node_id, admission=True)
     # 1.2.0：已 detach 通道不可新占（与 LEASE_HELD 分码）
     from app.domain import node_res as node_res_svc
     node_res_svc.ensure_powercom_accessible(session, node_id, power_dev, channel)
@@ -165,13 +185,23 @@ def acquire(
     if ttl < 1 or ttl > 86400:
         raise DomainError("POWERRES_BAD_PAYLOAD", f"非法 ttl_sec: {ttl}")
 
-    expire_lazy(session, node_id=node_id, commit=False)
+    expire_lazy(session, node_id=node_id, commit=False, locked=True)
     now = utcnow()
-    from app.domain import endpoint_update
-    endpoint_update.require_available(session, node_id)
     existing = _active_lease(session, node_id, power_dev, channel)
     if holder.startswith("debug:"):
         raise DomainError("POWERRES_LEASE_HELD", "调试租约请统一续期或释放")
+    previous = existing.holder if existing else None
+    if _force and existing and existing.holder != holder:
+        if existing.holder.startswith("debug:"):
+            raise DomainError("POWERRES_LEASE_HELD", "调试租约请整组释放")
+        existing.state = STATE_RELEASED
+        existing.reason = str(reason)[:256]
+        existing.updated_at = now
+        _audit(session, "powerres_forced_release_by_admin", node_id, power_dev, channel,
+               previous, lease_id=existing.lease_id, by=holder, reason=reason)
+        _record_lease_event(session, existing, "forced_release")
+        session.flush()
+        existing = None
     if existing is not None and existing.holder != holder:
         raise DomainError(
             "POWERRES_LEASE_HELD",
@@ -221,7 +251,10 @@ def acquire(
         session.commit()
     else:
         session.flush()
-    return _lease_dict(lease)
+    result = _lease_dict(lease)
+    if _force:
+        result["prev_holder"] = previous
+    return result
 
 
 def renew(
@@ -342,25 +375,12 @@ def force_steal(
     reason: str,
     *,
     ttl_sec: int | None = None,
+    commit: bool = True,
 ) -> dict:
-    """admin 强制抢租：旧 holder 租约置 released（reason=forced）+ 新建给本人。"""
-    old = _active_lease(session, node_id, power_dev, channel)
-    if old is not None and old.holder.startswith("debug:") and old.expire_at > utcnow():
-        raise DomainError("POWERRES_LEASE_HELD", "调试租约请整组释放")
-    if old is not None and old.holder != holder:
-        old.state = STATE_RELEASED
-        old.reason = str(reason)[:256]
-        old.updated_at = utcnow()
-        _audit(
-            session, "powerres_forced_release_by_admin",
-            node_id, power_dev, channel, old.holder,
-            lease_id=old.lease_id, by=holder, reason=reason,
-        )
-        _record_lease_event(session, old, "forced_release")
-        session.flush()
+    """强制释放和申请共享同一锁与事务。"""
     return acquire(
         session, node_id, power_dev, channel, holder,
-        ttl_sec=ttl_sec, created_by=holder, reason=reason,
+        ttl_sec=ttl_sec, created_by=holder, reason=reason, _force=True, commit=commit,
     )
 
 
@@ -392,7 +412,8 @@ def active_lease_dict(
 def _get_active_or_fail(
     session: Session, node_id: str, power_dev: str, channel: int, holder: str
 ) -> PowerResLease:
-    expire_lazy(session, node_id=node_id)
+    _lock_node(session, node_id)
+    expire_lazy(session, node_id=node_id, commit=False, locked=True)
     lease = _active_lease(session, node_id, power_dev, channel)
     if lease is None:
         _audit(session, "powerres_lease_denied",

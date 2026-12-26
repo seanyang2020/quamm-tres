@@ -2,6 +2,7 @@
 from collections import defaultdict
 
 from app import serial_tcp
+from app.domain.serial_ownership import endpoint_match
 from app.domain import device_acl, device_review, network_identity, powerres, serial, comres
 from app.domain.comres_prune import node_effectively_online
 from app.models import (PowerResLease, DeviceSerialPort, EndpointUpdateWindow, PowerResBinding, PowerResInventory,
@@ -106,7 +107,8 @@ def power_slots(session, bindings, updating=None, *, channel_only=False):
                 or p.node_id not in nodes or p.node_id in updating or health is None
                 or not port or not port.enabled or port.role != "power"
                 or port.id not in actions or port.transport != "tcp" or not p.endpoint
-                or port.endpoint != p.endpoint or inv.endpoint != p.endpoint or port.channel != f"ch{p.channel}"
+                or not endpoint_match(port.endpoint, p.endpoint) or not endpoint_match(inv.endpoint, p.endpoint)
+                or port.channel != f"ch{p.channel}"
                 or serial_tcp.holder_of(f"powerres:{p.node_id}:{p.power_dev}:{p.channel}")):
             continue
         channels[p.device_id][p.slot] = health

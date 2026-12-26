@@ -10,6 +10,7 @@ from app.models import (
     WireLogNode, WireLogPortBinding,
 )
 from app.utils import utcnow
+from app.domain.serial_ownership import matching_endpoints
 
 WINDOW_SECONDS = 180
 
@@ -39,7 +40,8 @@ def require_device_available(session, device_id):
     # Older manually configured serial ports only store a TCP address.
     endpoints = session.query(DeviceSerialPort.endpoint).filter_by(device_id=device_id).filter(
         DeviceSerialPort.endpoint.isnot(None), DeviceSerialPort.endpoint != "")
-    manual = [session.query(model.node_id).filter(model.endpoint.in_(endpoints))
+    endpoints = [ep for ep, in endpoints]
+    manual = [session.query(model.node_id).filter(matching_endpoints(session, model.endpoint, endpoints))
               for model in (WireLogPortBinding, PowerResInventory)]
     from app.domain.network_identity import observed_nodes
     nodes = {n for n, in serial.union(power, *manual).all()}
@@ -51,7 +53,7 @@ def require_device_available(session, device_id):
                 (WireLogPortBinding.node_id == PortIdentity.node_id) &
                 (WireLogPortBinding.com_name == PortIdentity.com))
                 .filter(PortIdentity.node_id == node_id, PortIdentity.expires_at > utcnow()))
-        if (probing.filter(WireLogPortBinding.endpoint.in_(endpoints)).first()
+        if (probing.filter(matching_endpoints(session, WireLogPortBinding.endpoint, endpoints)).first()
                 or any(device_id in observed_devices(session, b) for b in probing)):
             raise DomainError("ENDPOINT_UPDATING", "串口正在探测，请稍后重试")
 
@@ -83,7 +85,7 @@ def reserve(session, node_id):
                      .filter_by(node_id=node_id).with_for_update().all() if ep)
     if endpoints:
         devices.update(d for d, in session.query(DeviceSerialPort.device_id)
-                       .filter(DeviceSerialPort.endpoint.in_(endpoints)).with_for_update().all())
+                       .filter(matching_endpoints(session, DeviceSerialPort.endpoint, endpoints)).with_for_update().all())
     if devices:
         if (session.query(Lease).filter(Lease.device_id.in_(devices),
                 Lease.state.in_(LeaseState.ACTIVE)).with_for_update().first()):

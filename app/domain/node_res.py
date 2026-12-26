@@ -166,7 +166,7 @@ def ensure_serial_port_accessible(session: Session, device_id: str, port) -> Non
     com = (getattr(port, "port_name", None) or getattr(port, "channel", None) or "").strip() or None
     if getattr(port, "transport", None) == "tcp" and endpoint:
         bindings = session.query(WireLogPortBinding).filter(
-            ownership.endpoint_match(WireLogPortBinding.endpoint, endpoint)).populate_existing().all()
+            ownership.matching_endpoints(session, WireLogPortBinding.endpoint, [endpoint])).populate_existing().all()
         source = port.wirelog_binding_id
         if port.health_state == "conflict" or (source and not any(b.id == source for b in bindings)):
             raise DomainError("SERIAL_CONFIGURATION_CONFLICT", "串口配置已隔离或来源已变化")
@@ -188,7 +188,7 @@ def ensure_serial_port_accessible(session: Session, device_id: str, port) -> Non
             hit = (
                 session.query(WireLogPortBinding)
                 .filter(
-                    WireLogPortBinding.endpoint == endpoint,
+                    ownership.matching_endpoints(session, WireLogPortBinding.endpoint, [endpoint]),
                     WireLogPortBinding.detached_by_node.is_(True),
                 )
                 .first()
@@ -197,7 +197,7 @@ def ensure_serial_port_accessible(session: Session, device_id: str, port) -> Non
                 ensure_tcp_com_accessible(hit)
         return
     for b in candidates:
-        if endpoint and (b.endpoint or "").strip() == endpoint:
+        if endpoint and ownership.endpoint_match(b.endpoint, endpoint):
             ensure_tcp_com_accessible(b)
             return
         if com and (b.com_name or "").strip() == com:

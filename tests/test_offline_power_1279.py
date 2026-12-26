@@ -253,6 +253,8 @@ def test_display_offline_direct_never_queues(db, session, web, powered, status):
 @pytest.mark.parametrize("event,end", [
     ("heartbeat", "release"), ("heartbeat", "expire"), ("heartbeat", "timeout"),
     ("failure", "release"), ("tcp", "release"), ("link", "release"),
+    ("future", "release"), ("future", "expire"), ("future", "timeout"),
+    ("future_tcp", "release"), ("minor_skew", "release"),
 ])
 def test_recovery_evidence(db, session, event, end):
     from app.models import WireLogPortBinding
@@ -265,15 +267,32 @@ def test_recovery_evidence(db, session, event, end):
                            reach_checked_at=utcnow() - timedelta(days=2))
     session.add(b)
     session.commit()
+    skew = event in ("future", "future_tcp", "minor_skew")
+    if skew:
+        from app.domain import comres
+        node = session.get(WireLogNode, b.node_id)
+        stamp = utcnow() + timedelta(seconds=3 if event == "minor_skew" else 120)
+        report = dict(slot=1, endpoint=b.endpoint, link_state="ok", link_checked_at=stamp.isoformat(),
+                      health_state="online")
+        comres._upsert_comres_binding(session, node, report.copy(), None)
+        session.commit()
+        assert b.link_checked_at == stamp
     auth = db.auth(USER)
     lid = leasing.web_apply(session, auth, d.device_id)["lease"]["lease_id"]
     l = session.get(Lease, lid)
+    if skew:
+        for _ in range(2):
+            comres._bulk_upsert_comres_bindings(session, node, [report.copy()], None)
+            session.commit()
+            assert b.link_checked_at == b.link_rejected_until == stamp
+        if event == "future_tcp":
+            b.reach_ok, b.reach_checked_at = True, utcnow()
     b.last_checked_at = d.last_seen_at = utcnow()
     if event in ("failure", "tcp"):
         b.reach_ok, b.reach_checked_at = event == "tcp", utcnow()
     if event == "link":
         b.link_state, b.link_checked_at = "ok", utcnow()
-    recovered = event in ("tcp", "link")
+    recovered = event in ("tcp", "link", "future_tcp")
     if not recovered:
         other = db.auth("user02@corp.com")
         q = leasing.enqueue(session, other.principal, other.credential.id, "device", d.device_id, None)
@@ -352,3 +371,31 @@ def test_adb_recovery_requires_verified_target(db, session, event):
     session.commit()
     leasing.release(session, auth, lid)
     assert d.status == "offline"
+
+
+def test_future_replay_after_clock_catches_up(session, monkeypatch):
+    from app.domain import comres, serial_link
+    d = setup_device(session)
+    node = session.query(WireLogNode).one()
+    now = utcnow()
+    stamp = now + timedelta(minutes=2)
+    report = dict(slot=1, com="COM3", endpoint="tcp://localhost:9211", health_state="online",
+                  link_state="ok", link_checked_at=stamp.isoformat())
+
+    def receive(port):
+        rows, _ = comres._bulk_upsert_comres_bindings(session, node, [port.copy()], None)
+        session.commit()
+        return rows[0]
+
+    b = receive(report)
+    b.bound_device_id = d.device_id
+    session.commit()
+    receive({k: v for k, v in report.items() if k != "link_checked_at"})
+    later = stamp + timedelta(seconds=1)
+    monkeypatch.setattr(comres, "utcnow", lambda: later)
+    monkeypatch.setattr(serial_link, "utcnow", lambda: later)
+    b = receive(report)
+    assert b.link_checked_at == b.link_rejected_until == stamp
+    assert not serial_link.binding_link_ok(b, node, since=now)
+    b = receive(dict(report, link_checked_at=later.isoformat()))
+    assert serial_link.binding_link_ok(b, node, since=now)

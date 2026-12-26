@@ -2249,14 +2249,14 @@ def channel_action(
     if binding is not None and action_key != "power_query":
         from app.domain import powerres_lease
 
-        lease = powerres_lease.active_lease_dict(
-            session, node_id, power_dev, channel
-        )
+        lease = None
+        if not force:
+            lease = powerres_lease.active_lease_dict(session, node_id, power_dev, channel)
         if force:
             if not (reason and str(reason).strip()):
                 _reject("BAD_PARAM", "force=true 时 reason 必填")
-            powerres_lease.force_steal(
-                session, node_id, power_dev, channel, by, str(reason).strip()
+            stolen = powerres_lease.force_steal(
+                session, node_id, power_dev, channel, by, str(reason).strip(), commit=False,
             )
             audit.record(
                 session,
@@ -2264,7 +2264,7 @@ def channel_action(
                 action="powerres_force_action",
                 detail={
                     **detail_base,
-                    "prev_holder": (lease or {}).get("holder"),
+                    "prev_holder": stolen["prev_holder"],
                     "reason": str(reason).strip(),
                 },
             )

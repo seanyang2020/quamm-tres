@@ -397,7 +397,7 @@ def _transfer(session, keep, drop, actor, proof, keys, adb=None):
         reject("合并后电源超过三路")
     for power in powers:
         port = ports.get(power.slot)
-        if not port or port.role != "power" or port.endpoint != power.endpoint:
+        if not port or port.role != "power" or not ownership.endpoint_match(port.endpoint, power.endpoint):
             reject("电源槽位与端口配置不一致")
     for port in ports.values():
         port.device_id = target

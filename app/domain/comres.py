@@ -52,7 +52,7 @@ from app.models import (
 
 # 兼容旧 import：tests / wirelog 曾从本模块取 _mac_match_key
 _mac_match_key = mac_match_key
-from app.serial_tcp import SerialConfigError, parse_endpoint
+from app.serial_tcp import SerialConfigError, parse_endpoint, canonical_endpoint
 from app.utils import new_device_id, utcnow
 
 # 未分配资源：节点侧默认心跳间隔（契约 §2.7；无上报时兜底，与 settings 默认 60 对齐）
@@ -86,8 +86,6 @@ _AUTO_PLACEHOLDER_ACTOR_RE = re.compile(
 
 # 不进可分配池、资源池视图灰显
 _INACTIVE_HEALTH = frozenset({"offline", "stale", "superseded"})
-
-_ENDPOINT_RE = re.compile(r"^tcp://.+", re.IGNORECASE)
 
 # 1.2.5：register/heartbeat 共用 ports[] 校验上限
 COMRES_MAX_PORTS_PER_REQUEST = 256
@@ -505,24 +503,17 @@ def _persist_heartbeat_interval(node: WireLogNode, interval_s: int) -> None:
 
 
 def _validate_endpoint(endpoint: str | None) -> str | None:
-    """校验 endpoint：空串允许；非空必须是 tcp://host:port（不重写端口）。"""
+    """校验 endpoint，非空时统一写入 tcp://host:port。"""
     if endpoint is None:
         return None
     ep = str(endpoint).strip()
     if not ep:
         return ""
-    if not _ENDPOINT_RE.match(ep):
-        # 也接受裸 host:port，入库时统一补 tcp://（与 serial_tcp 口径一致）
-        try:
-            host, port = parse_endpoint(ep)
-        except SerialConfigError as e:
-            raise DomainError("COMRES_BAD_ENDPOINT", f"endpoint 格式非法: {ep}") from e
-        return f"tcp://{host}:{port}"
     try:
-        parse_endpoint(ep)
+        host, port = parse_endpoint(ep)
     except SerialConfigError as e:
         raise DomainError("COMRES_BAD_ENDPOINT", f"endpoint 格式非法: {ep}") from e
-    return ep
+    return f"tcp://{host}:{port}"
 
 
 def _parse_ip_port(endpoint: str | None, fallback_ip: str | None):
@@ -634,7 +625,7 @@ def validate_comres_ports(ports_in, *, local_ip: str | None = None) -> list:
                     pass
             com_key = make_com_key(host, tcp_port)
         if com_key:
-            ck = com_key.lower()
+            ck = canonical_endpoint(com_key)
             if ck in seen_com_key:
                 raise DomainError(
                     "COMRES_DUP_PORT",
@@ -1200,7 +1191,9 @@ def _resolve_endpoint_exclusivity(session: Session, node: WireLogNode,
         return None
     others = (
         session.query(WireLogPortBinding)
-        .filter(WireLogPortBinding.com_key == com_key)
+        .filter((WireLogPortBinding.com_key == com_key)
+                | (WireLogPortBinding.tcp_port == tcp_port)
+                | WireLogPortBinding.tcp_port.is_(None))
         .filter(WireLogPortBinding.node_id != node.node_id)
         .all()
     )
@@ -1211,6 +1204,9 @@ def _resolve_endpoint_exclusivity(session: Session, node: WireLogNode,
     window = _endpoint_online_window_s()
     conflict = False
     for other in others:
+        if not (ownership.endpoint_match(other.com_key, com_key)
+                or ownership.endpoint_match(other.endpoint, com_key)):
+            continue
         hs = (other.health_state or "").lower()
         if hs == "superseded":
             continue
@@ -1300,9 +1296,8 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
         binding = next((p for p in session.query(WireLogPortBinding).filter_by(node_id=node.node_id)
                         if ownership.normalize(p.com_name) == ownership.normalize(com_name)), None)
     if binding is None and com_key:
-        binding = (session.query(WireLogPortBinding)
-                   .filter_by(node_id=node.node_id, com_key=com_key)
-                   .one_or_none())
+        binding = next((p for p in session.query(WireLogPortBinding).filter_by(node_id=node.node_id)
+                        if ownership.endpoint_match(p.com_key or p.endpoint, com_key)), None)
     if binding is None and slot_raw is not None:
         binding = (session.query(WireLogPortBinding)
                    .filter_by(node_id=node.node_id, slot=int(slot_raw))
@@ -1354,12 +1349,13 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     _persist_fingerprint(session, binding, port)
     _enrich_port_from_fingerprint(port)
     binding.last_checked_at = utcnow()
-    binding.link_checked_at = _link_timestamp(port, binding.last_checked_at)
+    binding.link_checked_at, binding.link_rejected_until = _link_observation(
+        port, binding.last_checked_at, binding)
 
     # 新建或 endpoint/tcp_port 变化 → 需要即时探测；变化时先清旧 reach_*，避免残留
     endpoint_changed = (
         is_new
-        or old_endpoint != binding.endpoint
+        or canonical_endpoint(old_endpoint) != canonical_endpoint(binding.endpoint)
         or old_tcp_port != binding.tcp_port
     )
     needs_probe = bool(endpoint_changed and (binding.endpoint or "").strip())
@@ -1370,12 +1366,17 @@ def _upsert_comres_binding(session, node: WireLogNode, port: dict,
     return binding, needs_probe
 
 
-def _link_timestamp(port, now):
+def _link_observation(port, now, binding):
     from app.domain.serial_link import _parse_ts
-    if "link_checked_at" not in port:
-        return None
-    stamp = _parse_ts(port["link_checked_at"])
-    return min(stamp, now) if stamp else datetime.min
+    stamp = None
+    if "link_checked_at" in port:
+        stamp = _parse_ts(port["link_checked_at"]) or datetime.min
+    # Even a small positive skew can straddle a grant. Remember the largest
+    # rejected stamp across missing fields and replays after wall-clock catch-up.
+    rejected = binding.link_rejected_until if binding else None
+    if stamp and stamp > now and (not rejected or stamp > rejected):
+        rejected = stamp
+    return stamp, rejected
 
 
 def _bulk_upsert_comres_bindings(
@@ -1409,8 +1410,8 @@ def _bulk_upsert_comres_bindings(
     for b in existing:
         if b.com_name:
             by_com[ownership.normalize(b.com_name).lower()] = b
-        if b.com_key:
-            by_key[str(b.com_key).lower()] = b
+        if b.com_key or b.endpoint:
+            by_key[canonical_endpoint(b.com_key or b.endpoint)] = b
         if b.slot is not None:
             by_slot[int(b.slot)] = b
             used_slots.add(int(b.slot))
@@ -1483,8 +1484,8 @@ def _bulk_upsert_comres_bindings(
         binding = None
         if com_name and com_name.lower() in by_com:
             binding = by_com[com_name.lower()]
-        elif com_key and com_key.lower() in by_key:
-            binding = by_key[com_key.lower()]
+        elif com_key and canonical_endpoint(com_key) in by_key:
+            binding = by_key[canonical_endpoint(com_key)]
         elif prefer_slot is not None and prefer_slot in by_slot:
             binding = by_slot[prefer_slot]
 
@@ -1492,7 +1493,7 @@ def _bulk_upsert_comres_bindings(
             port["_decision"] = "in_use"
             # 在租期间仅刷新链路，新 COM/端点/指纹不能替换当前资源。
             if ((com_name and com_name != binding.com_name)
-                    or ("endpoint" in port and ep_store != binding.endpoint)):
+                    or ("endpoint" in port and canonical_endpoint(ep_store) != canonical_endpoint(binding.endpoint))):
                 placeholders[idx] = binding
                 continue
             for field in ("fingerprint", "mac", "ip", "shell_mac", "shell_ip", "probe", "baud"):
@@ -1505,7 +1506,7 @@ def _bulk_upsert_comres_bindings(
             binding is not None
             and (
                 not binding.com_key
-                or str(binding.com_key).lower() != com_key.lower()
+                or binding.com_key != com_key
             )
         ):
             orm_indexes.append(idx)
@@ -1599,12 +1600,13 @@ def _bulk_upsert_comres_bindings(
         )
         endpoint_changed = (
             is_new
-            or old_endpoint != endpoint_for_row
+            or canonical_endpoint(old_endpoint) != canonical_endpoint(endpoint_for_row)
             or old_tcp_port != tcp_for_row
         )
         needs_probe = bool(endpoint_changed and (endpoint_for_row or "").strip())
         probe_flags[idx] = needs_probe
 
+        stamp, rejected = _link_observation(port, now, binding)
         upsert_rows.append({
             "node_id": node.node_id,
             "slot": slot,
@@ -1620,7 +1622,8 @@ def _bulk_upsert_comres_bindings(
             "shell_ip": shell_ip,
             "shell_reachable": shell_reachable,
             "link_state": link_state,
-            "link_checked_at": _link_timestamp(port, now),
+            "link_checked_at": stamp,
+            "link_rejected_until": rejected,
             "fingerprint_json": fingerprint_json,
             "last_checked_at": now,
             "bound_device_id": None if is_new else binding.bound_device_id,
@@ -1643,7 +1646,7 @@ def _bulk_upsert_comres_bindings(
         })
         upsert_indexes.append(idx)
         # 预占 slot / 索引，避免同批冲突
-        by_key[com_key.lower()] = binding  # type: ignore[assignment]
+        by_key[canonical_endpoint(com_key)] = binding  # type: ignore[assignment]
         if com_name:
             by_com[com_name.lower()] = binding  # type: ignore[assignment]
         by_slot[slot] = binding  # type: ignore[assignment]
@@ -1673,6 +1676,7 @@ def _bulk_upsert_comres_bindings(
                 "shell_reachable": excluded.shell_reachable,
                 "link_state": excluded.link_state,
                 "link_checked_at": excluded.link_checked_at,
+                "link_rejected_until": excluded.link_rejected_until,
                 "fingerprint_json": excluded.fingerprint_json,
                 "last_checked_at": excluded.last_checked_at,
                 "reach_ok": excluded.reach_ok,
@@ -2621,7 +2625,7 @@ def _plan_identity_batch(session, node, touched, ports):
             b.shell_ip = b.shell_mac = None
             b.shell_reachable = bool(p.get("shell_reachable"))
             b.link_state = p.get("link_state")
-            b.link_checked_at = _link_timestamp(p, utcnow())
+            b.link_checked_at, b.link_rejected_until = _link_observation(p, utcnow(), b)
             if decision:
                 b.fingerprint_json = b.probe_json = None
             else:

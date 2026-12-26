@@ -1,5 +1,6 @@
 """管理端清理失效资源。按节点 ID 隔离，同步、占用检查和删除共用事务。"""
 from app import serial_tcp
+from app.domain.serial_ownership import endpoint_match
 from app.domain import audit, comres, network_identity, node_res, powerreboot, powerres, serial
 from app.domain.catalog import DomainError
 from app.models import (DebugResourceBinding, DeviceSerialPort, PortIdentity, PowerResBinding,
@@ -50,7 +51,7 @@ def guard(session, node_id, power_dev=None):
     ports = []
     for b in bindings:
         port = session.query(DeviceSerialPort).filter_by(device_id=b.device_id, slot=b.slot).first()
-        if not port or port.role != "power" or port.endpoint != b.endpoint:
+        if not port or port.role != "power" or not endpoint_match(port.endpoint, b.endpoint):
             continue
         if serial_tcp.holder_of(serial._hold_key(port)):
             busy("关联电源端口正在使用")

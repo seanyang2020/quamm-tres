@@ -1,7 +1,8 @@
 """Shared transaction boundary for physical and virtual wiring mutations."""
 from functools import wraps
 
-from sqlalchemy import func, text, update
+from sqlalchemy import text, update
+from app.serial_tcp import canonical_endpoint
 from app.models import (DebugResourceBinding, DeviceSerialPort, PortIdentity, SerialAction,
                         WireLogNode, WireLogPortBinding as Port)
 
@@ -134,16 +135,25 @@ def require_free(session, b, did):
     network_identity.lock_idle(session, {b.bound_device_id, did} - {None})
 
 
-def endpoint_match(column, endpoint):
-    value = endpoint.strip().lower().removeprefix("tcp://").removeprefix("telnet://")
-    return func.lower(func.trim(column)).in_((value, "tcp://" + value, "telnet://" + value))
+def endpoint_match(left, right):
+    return bool(left and right and canonical_endpoint(left) == canonical_endpoint(right))
+
+
+def matching_endpoints(session, column, targets):
+    # Parse historical spellings with the connection parser on both dialects.
+    keys = {canonical_endpoint(ep) for ep in targets if ep}
+    if not keys:
+        return column.in_([])
+    values = session.query(column).filter(column.isnot(None)).distinct()
+    return column.in_([ep for ep, in values if canonical_endpoint(ep) in keys])
 
 
 def configurations(session, b, did):
     if not b.endpoint:
         return []
     return session.query(DeviceSerialPort).filter(
-        DeviceSerialPort.transport == "tcp", endpoint_match(DeviceSerialPort.endpoint, b.endpoint),
+        DeviceSerialPort.transport == "tcp",
+        matching_endpoints(session, DeviceSerialPort.endpoint, [b.endpoint]),
         DeviceSerialPort.device_id != did).populate_existing().all()
 
 
@@ -179,8 +189,7 @@ def derive_log(session, b, did):
     if session.query(PowerResBinding.id).filter_by(device_id=did, slot=b.slot).first():
         return
     ports = session.query(DeviceSerialPort).filter_by(device_id=did)
-    if ports.filter((DeviceSerialPort.slot == b.slot) |
-                    endpoint_match(DeviceSerialPort.endpoint, b.endpoint)).first():
+    if any(p.slot == b.slot or endpoint_match(p.endpoint, b.endpoint) for p in ports):
         return
     from app.utils import utcnow
     session.add(DeviceSerialPort(device_id=did, slot=b.slot, role="log", transport="tcp",

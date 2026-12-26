@@ -3,7 +3,7 @@
 import logging
 import time
 import re
-from urllib.parse import urlsplit
+from app.serial_tcp import canonical_endpoint, parse_endpoint, SerialConfigError
 import hashlib
 import hmac
 from app.domain import serial_ownership as ownership
@@ -105,7 +105,7 @@ def _resource(node, row):
         item["kind"],
         row.id,
         item["key"],
-        row.endpoint,
+        "tcp://" + canonical_endpoint(row.endpoint),
         item.get("slot"),
         item.get("tcp_port"),
         item.get("com"),
@@ -141,7 +141,7 @@ def _inventory(session, nodes=None, owner=None):
     if not live:
         return {}
     manual = {
-        ep
+        canonical_endpoint(ep)
         for (ep,) in session.query(DeviceSerialPort.endpoint).filter(
             DeviceSerialPort.enabled.is_(True), DeviceSerialPort.endpoint.isnot(None)
         )
@@ -156,7 +156,7 @@ def _inventory(session, nodes=None, owner=None):
         for b in power_rows
         if b.com and b.registered
     }
-    relay_endpoints = {b.endpoint for b in power_rows if b.registered}
+    relay_endpoints = {canonical_endpoint(b.endpoint) for b in power_rows if b.registered}
     result = {}
     for b in session.query(WireLogPortBinding).filter(
         WireLogPortBinding.node_id.in_(live)
@@ -165,8 +165,8 @@ def _inventory(session, nodes=None, owner=None):
             not b.com_name
             or not b.endpoint
             or not b.tcp_port
-            or b.endpoint in manual
-            or b.endpoint in relay_endpoints
+            or canonical_endpoint(b.endpoint) in manual
+            or canonical_endpoint(b.endpoint) in relay_endpoints
             or (b.node_id, b.com_name.strip().casefold()) in relay_coms
             or b.bound_device_id
             or b.detached_by_node
@@ -200,7 +200,7 @@ def _inventory(session, nodes=None, owner=None):
     for b in power_rows:
         if (
             not b.endpoint
-            or b.endpoint in manual
+            or canonical_endpoint(b.endpoint) in manual
             or not b.registered
             or b.detached_by_node
             or (b.node_id, b.power_dev, b.channel) in unavailable
@@ -243,7 +243,7 @@ def _select(inventory, ids, *, creating=True):
         "BAD_PARAM",
     )
     require(
-        len({r["endpoint"] for r, _ in selected}) == len(ids), "同一地址不可重复申请"
+        len({canonical_endpoint(r["endpoint"]) for r, _ in selected}) == len(ids), "同一地址不可重复申请"
     )
     return selected
 
@@ -286,8 +286,8 @@ def _send_guard(session, lease, release=False, *, force_target=None, pending=Non
         items = []
         for row in resources:
             try:
-                port = urlsplit(row["endpoint"]).port
-            except ValueError:
+                _, port = parse_endpoint(row["endpoint"])
+            except SerialConfigError:
                 port = None
             require(port, "资源监听地址无效")
             item = dict(kind=row["kind"], key=row["key"], port=port)

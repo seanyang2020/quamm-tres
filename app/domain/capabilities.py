@@ -961,12 +961,8 @@ def _powerres_binding_view(
 
 
 def _norm_endpoint(endpoint: str | None) -> str | None:
-    if not endpoint:
-        return None
-    ep = endpoint.strip().lower()
-    if ep.startswith("tcp://"):
-        ep = ep[6:]
-    return ep or None
+    from app.serial_tcp import canonical_endpoint
+    return canonical_endpoint(endpoint) or None
 
 
 def _transport_from(

@@ -73,9 +73,7 @@ def _hold_key(port: DeviceSerialPort) -> str:
     """占用键用物理通道而不是设备槽位：两台设备误配同一端点时也能防串台。"""
     if port.transport == "local":
         return f"local:{port.port_name or ('slot%s' % port.slot)}"
-    ep = (port.endpoint or "").strip().lower()
-    if ep.startswith("tcp://"):
-        ep = ep[6:]
+    ep = serial_tcp.canonical_endpoint(port.endpoint)
     return f"tcp:{ep or ('slot%s' % port.slot)}"
 
 
@@ -174,7 +172,8 @@ def upsert_ports(
             if not endpoint:
                 raise DomainError("SERIAL_CONFIG", f"slot {slot} 是 tcp，必须给 endpoint")
             try:
-                serial_tcp.parse_endpoint(endpoint)
+                host, number = serial_tcp.parse_endpoint(endpoint)
+                endpoint = f"tcp://{host}:{number}"
             except serial_tcp.SerialConfigError as e:
                 raise DomainError("SERIAL_CONFIG", e.message) from e
         elif not port_name:
@@ -325,9 +324,7 @@ def _dict_hold_key(port: dict) -> str:
     """dict 版占用键（与 _hold_key 同口径）。"""
     if port.get("transport") == "local":
         return f"local:{port.get('port_name') or ('slot%s' % port.get('slot'))}"
-    ep = (port.get("endpoint") or "").strip().lower()
-    if ep.startswith("tcp://"):
-        ep = ep[6:]
+    ep = serial_tcp.canonical_endpoint(port.get("endpoint"))
     return f"tcp:{ep or ('slot%s' % port.get('slot'))}"
 
 
@@ -920,6 +917,7 @@ def _touch_health(
     port.health_error = str(msg)[:400]
 
 
+@serial_ownership.guard_holders
 def release_device_ports(
     session: Session,
     device_id: str,
@@ -938,8 +936,12 @@ def release_device_ports(
     )
     if slot is not None:
         q = q.filter(DeviceSerialPort.slot == int(slot))
+    from app.domain import node_res as node_res_svc
+    ports = q.order_by(DeviceSerialPort.slot).populate_existing().all()
+    for p in ports:
+        node_res_svc.ensure_serial_port_accessible(session, device_id, p)
     released = []
-    for p in q.order_by(DeviceSerialPort.slot).all():
+    for p in ports:
         key = _hold_key(p)
         if serial_tcp.force_release(key):
             released.append({"slot": p.slot, "role": p.role, "key": key})
